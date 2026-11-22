@@ -1,0 +1,228 @@
+//! IELTS question document handling (PDF, DOCX, TXT validation, storage, and metadata).
+//! Owned by `@storage-dev`.
+
+pub mod validator;
+
+#[cfg(test)]
+pub mod tests;
+
+use crate::errors::StorageError;
+use crate::models::documents::DocumentMetadata;
+use crate::storage::cache::compute_sha256;
+use crate::storage::Database;
+use chrono::Utc;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Manages local storage, metadata validation, and retrieval of IELTS question documents.
+pub struct DocumentManager {
+    pub storage_dir: PathBuf,
+    db: Arc<Database>,
+}
+
+impl DocumentManager {
+    /// Creates a DocumentManager with an embedded SQLite database located at `storage_dir/documents.db`.
+    pub fn new<P: AsRef<Path>>(storage_dir: P) -> Self {
+        let storage_path = storage_dir.as_ref().to_path_buf();
+        let _ = fs::create_dir_all(&storage_path);
+        let _ = fs::create_dir_all(storage_path.join("documents"));
+
+        let db_path = storage_path.join("documents.db");
+        let db = Database::open(&db_path).unwrap_or_else(|_| {
+            Database::open_in_memory().expect("in-memory database fallback")
+        });
+
+        Self {
+            storage_dir: storage_path,
+            db: Arc::new(db),
+        }
+    }
+
+    /// Creates a DocumentManager sharing an existing `Database` instance.
+    pub fn with_database<P: AsRef<Path>>(storage_dir: P, db: Arc<Database>) -> Self {
+        let storage_path = storage_dir.as_ref().to_path_buf();
+        let _ = fs::create_dir_all(&storage_path);
+        let _ = fs::create_dir_all(storage_path.join("documents"));
+
+        Self {
+            storage_dir: storage_path,
+            db,
+        }
+    }
+
+    /// Creates an in-memory document manager for ephemeral testing.
+    pub fn in_memory<P: AsRef<Path>>(storage_dir: P) -> Result<Self, StorageError> {
+        let storage_path = storage_dir.as_ref().to_path_buf();
+        fs::create_dir_all(&storage_path)?;
+        fs::create_dir_all(storage_path.join("documents"))?;
+
+        let db = Database::open_in_memory()?;
+        Ok(Self {
+            storage_dir: storage_path,
+            db: Arc::new(db),
+        })
+    }
+
+    /// Returns the root storage directory.
+    pub fn storage_dir(&self) -> &Path {
+        &self.storage_dir
+    }
+
+    /// Returns the documents subfolder where files are safely stored.
+    pub fn documents_dir(&self) -> PathBuf {
+        self.storage_dir.join("documents")
+    }
+
+    /// Access the underlying Database.
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
+    /// Imports an IELTS question document from a local filesystem path.
+    /// Performs format validation, computes SHA-256, copies to safe storage, and records metadata in SQLite.
+    pub fn import_document<P: AsRef<Path>>(
+        &self,
+        file_path: P,
+        session_id: Option<Uuid>,
+    ) -> Result<DocumentMetadata, StorageError> {
+        let path_ref = file_path.as_ref();
+        let filename = path_ref
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document".to_string());
+
+        let bytes = fs::read(path_ref).map_err(|e| {
+            StorageError::DocumentIo(std::io::Error::new(
+                e.kind(),
+                format!("Failed to read source document '{}': {}", path_ref.display(), e),
+            ))
+        })?;
+
+        self.import_document_bytes(&filename, &bytes, session_id)
+    }
+
+    /// Imports document bytes directly.
+    /// Validates file magic bytes (PDF, DOCX, TXT), sanitizes original filename to prevent path traversal,
+    /// writes atomically to safe local storage, and inserts metadata in SQLite.
+    pub fn import_document_bytes(
+        &self,
+        original_filename: &str,
+        data: &[u8],
+        session_id: Option<Uuid>,
+    ) -> Result<DocumentMetadata, StorageError> {
+        // 1. Validate format & extract metadata
+        let (format, mime_type, page_count) =
+            validator::detect_and_validate(data, Some(original_filename))?;
+
+        // 2. Compute file hash and generate unique ID
+        let file_hash = compute_sha256(data);
+        let doc_id = Uuid::new_v4();
+
+        // 3. Safe stored filename sanitization
+        let sanitized = validator::sanitize_filename(original_filename);
+        let stored_filename = format!("{}_{}", doc_id, sanitized);
+
+        // 4. Atomic write to storage directory
+        let docs_dir = self.documents_dir();
+        fs::create_dir_all(&docs_dir)?;
+
+        let temp_filename = format!("{}.tmp", Uuid::new_v4());
+        let temp_path = docs_dir.join(&temp_filename);
+        let dest_path = docs_dir.join(&stored_filename);
+
+        fs::write(&temp_path, data)?;
+        if let Err(e) = fs::rename(&temp_path, &dest_path) {
+            // Fallback for cross-device renames if necessary
+            fs::copy(&temp_path, &dest_path)?;
+            let _ = fs::remove_file(&temp_path);
+            if e.kind() != std::io::ErrorKind::Other {
+                // If destination write still failed, report
+            }
+        }
+
+        // 5. Construct metadata object
+        let metadata = DocumentMetadata {
+            id: doc_id,
+            session_id,
+            original_filename: original_filename.to_string(),
+            stored_filename,
+            mime_type: mime_type.to_string(),
+            format,
+            file_size_bytes: data.len() as u64,
+            file_hash,
+            page_count,
+            created_at: Utc::now(),
+        };
+
+        // 6. Persist metadata in database
+        self.db.save_document_metadata(&metadata)?;
+
+        // 7. If linked to a session, record in association table
+        if let Some(sid) = session_id {
+            let _ = self.db.associate_document_with_session(doc_id, sid);
+        }
+
+        Ok(metadata)
+    }
+
+    /// Retrieves document metadata by UUID.
+    pub fn get_document_metadata(&self, id: Uuid) -> Result<DocumentMetadata, StorageError> {
+        self.db.get_document_metadata(id)
+    }
+
+    /// Resolves the absolute filesystem path of a stored document.
+    pub fn get_document_path(&self, id: Uuid) -> Result<PathBuf, StorageError> {
+        let meta = self.get_document_metadata(id)?;
+        let path = self.documents_dir().join(&meta.stored_filename);
+        if !path.exists() {
+            return Err(StorageError::NotFound(format!(
+                "Stored file for document {} ('{}') not found on disk",
+                id, meta.stored_filename
+            )));
+        }
+        Ok(path)
+    }
+
+    /// Reads document raw content bytes from safe storage.
+    pub fn read_document_bytes(&self, id: Uuid) -> Result<Vec<u8>, StorageError> {
+        let path = self.get_document_path(id)?;
+        fs::read(&path).map_err(StorageError::DocumentIo)
+    }
+
+    /// Deletes a document both from the filesystem and the database.
+    pub fn delete_document(&self, id: Uuid) -> Result<(), StorageError> {
+        // Fetch metadata first to find stored filename
+        let meta_res = self.get_document_metadata(id);
+
+        if let Ok(meta) = meta_res {
+            let file_path = self.documents_dir().join(&meta.stored_filename);
+            if file_path.exists() {
+                let _ = fs::remove_file(file_path);
+            }
+        }
+
+        self.db.delete_document_metadata(id)
+    }
+
+    /// Lists all documents managed in this storage.
+    pub fn list_documents(&self) -> Result<Vec<DocumentMetadata>, StorageError> {
+        self.db.list_documents()
+    }
+
+    /// Lists documents associated with a learning session.
+    pub fn list_documents_for_session(&self, session_id: Uuid) -> Result<Vec<DocumentMetadata>, StorageError> {
+        self.db.list_documents_for_session(session_id)
+    }
+
+    /// Associates an existing document with a learning session.
+    pub fn associate_session(&self, document_id: Uuid, session_id: Uuid) -> Result<(), StorageError> {
+        self.db.associate_document_with_session(document_id, session_id)
+    }
+
+    /// Disassociates a document from a learning session.
+    pub fn disassociate_session(&self, document_id: Uuid, session_id: Uuid) -> Result<(), StorageError> {
+        self.db.disassociate_document_from_session(document_id, session_id)
+    }
+}

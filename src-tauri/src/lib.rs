@@ -1,0 +1,72 @@
+//! Tauri 2 application integration and event orchestration for IELTS Speaking Studio.
+
+pub mod commands;
+pub mod events;
+pub mod state;
+
+use state::AppState;
+use tauri::Manager;
+
+/// Sets up background progress event forwarding to Tauri frontend windows.
+pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<dyn std::error::Error>> {
+    let app_handle = app.handle().clone();
+    let state = app.state::<AppState>();
+    let mut progress_rx = state.job_manager.subscribe_progress();
+
+    tauri::async_runtime::spawn(async move {
+        while let Ok(progress) = progress_rx.recv().await {
+            use events::{TranscriptionProgressPayload, EVENT_TRANSCRIPTION_PROGRESS};
+            use tauri::Emitter;
+
+            let payload = TranscriptionProgressPayload {
+                job_id: progress.job_id,
+                progress: progress.progress,
+                stage: progress.stage,
+                message: progress.message,
+                updated_at: progress.updated_at,
+            };
+
+            let _ = app_handle.emit(EVENT_TRANSCRIPTION_PROGRESS, &payload);
+        }
+    });
+
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app_dir = std::env::temp_dir().join("ielts_speaking_studio");
+    let _ = std::fs::create_dir_all(&app_dir);
+    let db_path = app_dir.join("studio.db");
+    let docs_dir = app_dir.join("documents");
+
+    let app_state = AppState::new(db_path, docs_dir, 2)
+        .expect("Failed to initialize application state");
+
+    tauri::Builder::default()
+        .manage(app_state)
+        .setup(|app| {
+            setup_app(app)?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::import_audio,
+            commands::start_transcription,
+            commands::get_transcription_status,
+            commands::cancel_transcription,
+            commands::get_transcript,
+            commands::get_full_script,
+            commands::get_timeline,
+            commands::get_word_at_time,
+            commands::seek_to_word,
+            commands::seek_to_sentence,
+            commands::import_document,
+            commands::get_document_metadata,
+            commands::list_learning_sessions,
+            commands::save_learning_session,
+            commands::delete_learning_session,
+            commands::export_transcript,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

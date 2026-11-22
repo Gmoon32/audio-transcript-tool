@@ -1,0 +1,96 @@
+use crate::audio::detect::detect_audio_format;
+use crate::errors::AudioError;
+use crate::models::audio::{AudioFormat, AudioMetadata};
+use std::fs::File;
+use std::path::Path;
+use symphonia::core::codecs::audio::{AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
+use symphonia::core::codecs::CodecParameters;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+
+/// Reads metadata (duration, sample rate, channels, codec, file size) from an audio file.
+pub fn read_audio_metadata<P: AsRef<Path>>(path: P) -> Result<AudioMetadata, AudioError> {
+    let path_ref = path.as_ref();
+    if !path_ref.exists() {
+        return Err(AudioError::FileNotFound(path_ref.display().to_string()));
+    }
+
+    let file_metadata = std::fs::metadata(path_ref).map_err(AudioError::IoError)?;
+    let file_size_bytes = file_metadata.len();
+
+    let format = detect_audio_format(path_ref)?;
+
+    let file = File::open(path_ref).map_err(AudioError::IoError)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path_ref.extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let reader = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .map_err(|e| AudioError::UnsupportedFormat(format!("Failed to probe audio container: {e}")))?;
+
+    // Find the primary audio track
+    let track = reader
+        .tracks()
+        .iter()
+        .find(|t| match &t.codec_params {
+            Some(CodecParameters::Audio(params)) => params.codec != CODEC_ID_NULL_AUDIO,
+            _ => false,
+        })
+        .ok_or(AudioError::EmptyAudio)?;
+
+    let audio_params = match &track.codec_params {
+        Some(CodecParameters::Audio(p)) => p,
+        _ => unreachable!(),
+    };
+
+    let sample_rate = audio_params.sample_rate.unwrap_or(0);
+    let channels = audio_params
+        .channels
+        .as_ref()
+        .map(|c| c.count() as u16)
+        .unwrap_or(0);
+
+    let codec_desc = if let Ok(decoder) = symphonia::default::get_codecs()
+        .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
+    {
+        decoder.codec_info().long_name.to_string()
+    } else {
+        format!("{:?}", audio_params.codec)
+    };
+
+    // Duration calculation
+    let mut duration_secs = 0.0;
+    if let (Some(num_frames), Some(tb)) = (track.num_frames, track.time_base) {
+        if let Some(time) = tb.calc_duration(num_frames.into()) {
+            duration_secs = time.as_secs_f64();
+        }
+    } else if let Some(num_frames) = track.num_frames {
+        if sample_rate > 0 {
+            duration_secs = num_frames as f64 / sample_rate as f64;
+        }
+    }
+
+    // Fallback: estimate for uncompressed PCM if size is known
+    if duration_secs <= 0.0 && sample_rate > 0 && channels > 0 {
+        if format == AudioFormat::Wav && file_size_bytes > 44 {
+            let data_bytes = file_size_bytes.saturating_sub(44);
+            let bytes_per_sample = 2; // typical 16-bit
+            duration_secs = data_bytes as f64 / (sample_rate as f64 * channels as f64 * bytes_per_sample as f64);
+        }
+    }
+
+    Ok(AudioMetadata {
+        duration_secs,
+        sample_rate,
+        channels,
+        codec: codec_desc,
+        format,
+        file_size_bytes,
+    })
+}

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/speaking-core",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["IELTS Speaking Studio Team"]
+license = "MIT OR Apache-2.0"
+
+[patch.crates-io]
+whisper-rs-sys = { path = "crates/whisper-rs-sys" }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
