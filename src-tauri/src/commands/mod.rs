@@ -3,7 +3,7 @@
 use crate::state::AppState;
 use speaking_core::audio::read_audio_metadata;
 use speaking_core::models::audio::AudioMetadata;
-use speaking_core::models::documents::DocumentMetadata;
+use speaking_core::models::documents::{DocumentAnnotation, DocumentAnnotationInput, DocumentMetadata};
 use speaking_core::models::jobs::JobState;
 use speaking_core::models::storage::LearningSession;
 use speaking_core::models::transcript::{
@@ -154,6 +154,107 @@ pub async fn get_document_metadata(
     state
         .document_manager
         .get_document_metadata(document_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Reads raw binary bytes of a document (for PDF rendering in pdfjs-dist or DOCX in docx-preview).
+#[tauri::command]
+pub async fn read_document_content(
+    document_id: Uuid,
+    state: State<'_, AppState>,
+) -> Result<Vec<u8>, String> {
+    state
+        .document_manager
+        .read_document_bytes(document_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Reads document text content as a UTF-8 string (specifically for TXT IELTS prompt files).
+#[tauri::command]
+pub async fn read_document_text(
+    document_id: Uuid,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    state
+        .document_manager
+        .read_document_text(document_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Saves updated text content to a document, recording a new revision and updating metadata.
+#[tauri::command]
+pub async fn save_document_text(
+    document_id: Uuid,
+    content: String,
+    summary: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<DocumentMetadata, String> {
+    state
+        .document_manager
+        .save_document_text(document_id, &content, summary.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// Saves updated raw bytes to a document, recording a new revision and updating metadata.
+#[tauri::command]
+pub async fn save_document_bytes(
+    document_id: Uuid,
+    bytes: Vec<u8>,
+    summary: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<DocumentMetadata, String> {
+    state
+        .document_manager
+        .save_document_bytes(document_id, &bytes, summary.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// Retrieves all annotations (highlights, freetext, pen drawings) for a document.
+#[tauri::command]
+pub async fn get_document_annotations(
+    document_id: Uuid,
+    state: State<'_, AppState>,
+) -> Result<Vec<DocumentAnnotation>, String> {
+    state
+        .document_manager
+        .get_document_annotations(document_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Saves or updates annotations for a document, returning the complete current list.
+#[tauri::command]
+pub async fn save_document_annotations(
+    document_id: Uuid,
+    annotations: Vec<DocumentAnnotationInput>,
+    state: State<'_, AppState>,
+) -> Result<Vec<DocumentAnnotation>, String> {
+    state
+        .document_manager
+        .save_document_annotations(document_id, &annotations)
+        .map_err(|e| e.to_string())
+}
+
+/// Deletes a document from both local storage and database.
+#[tauri::command]
+pub async fn delete_document(
+    document_id: Uuid,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .document_manager
+        .delete_document(document_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Lists all documents associated with a learning session.
+#[tauri::command]
+pub async fn list_documents_for_session(
+    session_id: Uuid,
+    state: State<'_, AppState>,
+) -> Result<Vec<DocumentMetadata>, String> {
+    state
+        .document_manager
+        .list_documents_for_session(session_id)
         .map_err(|e| e.to_string())
 }
 

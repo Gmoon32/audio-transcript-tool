@@ -8,7 +8,10 @@ pub mod migrations;
 pub mod tests;
 
 use crate::errors::StorageError;
-use crate::models::documents::{DocumentFormat, DocumentMetadata};
+use crate::models::documents::{
+    CueCardPrompt, DocumentAnnotation, DocumentAnnotationInput, DocumentFormat, DocumentMetadata,
+    DocumentRevision,
+};
 use crate::models::jobs::TranscriptionJob;
 use crate::models::storage::{CacheEntry, CacheKey, LearningSession, SessionStatus};
 use crate::models::transcript::{Sentence, Transcript, TranscriptMode, Word};
@@ -957,6 +960,400 @@ impl Database {
         )?;
 
         tx.commit()?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // DOCUMENT ANNOTATIONS & REVISIONS
+    // =========================================================================
+
+    /// Saves or updates a single document annotation.
+    pub fn save_document_annotation(&self, annotation: &DocumentAnnotation) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        let id_str = annotation.id.to_string();
+        let doc_id_str = annotation.document_id.to_string();
+        let page_num = annotation.page_number as i64;
+        let created_at_str = annotation.created_at.to_rfc3339();
+        let updated_at_str = annotation.updated_at.to_rfc3339();
+
+        conn.execute(
+            r#"
+            INSERT INTO document_annotations (
+                id, document_id, page_number, annotation_type, data_json, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(id) DO UPDATE SET
+                page_number = excluded.page_number,
+                annotation_type = excluded.annotation_type,
+                data_json = excluded.data_json,
+                updated_at = excluded.updated_at;
+            "#,
+            params![
+                id_str,
+                doc_id_str,
+                page_num,
+                annotation.annotation_type,
+                annotation.data_json,
+                created_at_str,
+                updated_at_str,
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    /// Batch saves or updates document annotations for a document, returning the current complete list.
+    pub fn save_document_annotations(
+        &self,
+        doc_id: Uuid,
+        annotations: &[DocumentAnnotationInput],
+    ) -> Result<Vec<DocumentAnnotation>, StorageError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let doc_id_str = doc_id.to_string();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+
+        for input in annotations {
+            let id = input.id.unwrap_or_else(Uuid::new_v4);
+            let id_str = id.to_string();
+            let page_num = input.page_number as i64;
+
+            tx.execute(
+                r#"
+                INSERT INTO document_annotations (
+                    id, document_id, page_number, annotation_type, data_json, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(id) DO UPDATE SET
+                    page_number = excluded.page_number,
+                    annotation_type = excluded.annotation_type,
+                    data_json = excluded.data_json,
+                    updated_at = excluded.updated_at;
+                "#,
+                params![
+                    id_str,
+                    doc_id_str,
+                    page_num,
+                    input.annotation_type,
+                    input.data_json,
+                    now_str,
+                    now_str,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        drop(conn);
+
+        self.get_document_annotations(doc_id)
+    }
+
+    /// Retrieves all annotations for a document, ordered by page and creation time.
+    pub fn get_document_annotations(&self, doc_id: Uuid) -> Result<Vec<DocumentAnnotation>, StorageError> {
+        let conn = self.conn()?;
+        let doc_id_str = doc_id.to_string();
+
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, document_id, page_number, annotation_type, data_json, created_at, updated_at
+            FROM document_annotations
+            WHERE document_id = ?1
+            ORDER BY page_number ASC, created_at ASC
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![doc_id_str], |row| {
+            let id_raw: String = row.get(0)?;
+            let doc_id_raw: String = row.get(1)?;
+            let page_number_raw: i64 = row.get(2)?;
+            let annotation_type: String = row.get(3)?;
+            let data_json: String = row.get(4)?;
+            let created_at_raw: String = row.get(5)?;
+            let updated_at_raw: String = row.get(6)?;
+
+            Ok((
+                id_raw,
+                doc_id_raw,
+                page_number_raw,
+                annotation_type,
+                data_json,
+                created_at_raw,
+                updated_at_raw,
+            ))
+        })?;
+
+        let mut annotations = Vec::new();
+        for r in rows {
+            let (
+                id_raw,
+                doc_id_raw,
+                page_number_raw,
+                annotation_type,
+                data_json,
+                created_at_raw,
+                updated_at_raw,
+            ) = r.map_err(StorageError::DatabaseError)?;
+
+            let id = Uuid::parse_str(&id_raw).unwrap_or_else(|_| Uuid::new_v4());
+            let document_id = Uuid::parse_str(&doc_id_raw).unwrap_or(doc_id);
+            let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+
+            annotations.push(DocumentAnnotation {
+                id,
+                document_id,
+                page_number: page_number_raw as usize,
+                annotation_type,
+                data_json,
+                created_at,
+                updated_at,
+            });
+        }
+
+        Ok(annotations)
+    }
+
+    /// Deletes a document annotation by UUID.
+    pub fn delete_document_annotation(&self, id: Uuid) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        let id_str = id.to_string();
+        let rows = conn.execute("DELETE FROM document_annotations WHERE id = ?1", params![id_str])?;
+        if rows == 0 {
+            return Err(StorageError::NotFound(format!("Annotation {} not found", id)));
+        }
+        Ok(())
+    }
+
+    /// Saves a document revision history entry.
+    pub fn save_document_revision(&self, rev: &DocumentRevision) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        let id_str = rev.id.to_string();
+        let doc_id_str = rev.document_id.to_string();
+        let created_at_str = rev.created_at.to_rfc3339();
+
+        conn.execute(
+            r#"
+            INSERT INTO document_revisions (
+                id, document_id, revision_number, file_hash, file_size_bytes, summary, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(id) DO UPDATE SET
+                revision_number = excluded.revision_number,
+                file_hash = excluded.file_hash,
+                file_size_bytes = excluded.file_size_bytes,
+                summary = excluded.summary;
+            "#,
+            params![
+                id_str,
+                doc_id_str,
+                rev.revision_number as i64,
+                rev.file_hash,
+                rev.file_size_bytes as i64,
+                rev.summary,
+                created_at_str,
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    /// Gets the highest revision number recorded for a document.
+    pub fn get_latest_revision_number(&self, doc_id: Uuid) -> Result<u32, StorageError> {
+        let conn = self.conn()?;
+        let doc_id_str = doc_id.to_string();
+        let rev: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(revision_number), 0) FROM document_revisions WHERE document_id = ?1",
+            params![doc_id_str],
+            |row| row.get(0),
+        ).unwrap_or(0);
+        Ok(rev as u32)
+    }
+
+    /// Gets all revision records for a document in descending order.
+    pub fn get_document_revisions(&self, doc_id: Uuid) -> Result<Vec<DocumentRevision>, StorageError> {
+        let conn = self.conn()?;
+        let doc_id_str = doc_id.to_string();
+
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, document_id, revision_number, file_hash, file_size_bytes, summary, created_at
+            FROM document_revisions
+            WHERE document_id = ?1
+            ORDER BY revision_number DESC
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![doc_id_str], |row| {
+            let id_raw: String = row.get(0)?;
+            let doc_id_raw: String = row.get(1)?;
+            let rev_num: i64 = row.get(2)?;
+            let file_hash: String = row.get(3)?;
+            let file_size: i64 = row.get(4)?;
+            let summary: Option<String> = row.get(5)?;
+            let created_at_raw: String = row.get(6)?;
+
+            Ok((id_raw, doc_id_raw, rev_num, file_hash, file_size, summary, created_at_raw))
+        })?;
+
+        let mut revisions = Vec::new();
+        for r in rows {
+            let (id_raw, doc_id_raw, rev_num, file_hash, file_size, summary, created_at_raw) =
+                r.map_err(StorageError::DatabaseError)?;
+            let id = Uuid::parse_str(&id_raw).unwrap_or_else(|_| Uuid::new_v4());
+            let document_id = Uuid::parse_str(&doc_id_raw).unwrap_or(doc_id);
+            let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+
+            revisions.push(DocumentRevision {
+                id,
+                document_id,
+                revision_number: rev_num as u32,
+                file_hash,
+                file_size_bytes: file_size as u64,
+                summary,
+                created_at,
+            });
+        }
+
+        Ok(revisions)
+    }
+
+    /// Saves or updates an IELTS Cue Card prompt.
+    pub fn save_cue_card_prompt(&self, prompt: &CueCardPrompt) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        let id_str = prompt.id.to_string();
+        let doc_id_str = prompt.document_id.map(|u| u.to_string());
+        let session_id_str = prompt.session_id.map(|u| u.to_string());
+        let cue_questions_json = serde_json::to_string(&prompt.cue_questions)?;
+        let created_at_str = prompt.created_at.to_rfc3339();
+        let updated_at_str = prompt.updated_at.to_rfc3339();
+
+        conn.execute(
+            r#"
+            INSERT INTO cue_card_prompts (
+                id, document_id, session_id, part, topic, cue_questions, preparation_notes, candidate_notes, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(id) DO UPDATE SET
+                document_id = excluded.document_id,
+                session_id = excluded.session_id,
+                part = excluded.part,
+                topic = excluded.topic,
+                cue_questions = excluded.cue_questions,
+                preparation_notes = excluded.preparation_notes,
+                candidate_notes = excluded.candidate_notes,
+                updated_at = excluded.updated_at;
+            "#,
+            params![
+                id_str,
+                doc_id_str,
+                session_id_str,
+                prompt.part as i64,
+                prompt.topic,
+                cue_questions_json,
+                prompt.preparation_notes,
+                prompt.candidate_notes,
+                created_at_str,
+                updated_at_str,
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    /// Retrieves cue card prompts associated with a document.
+    pub fn get_cue_card_prompts_for_document(&self, doc_id: Uuid) -> Result<Vec<CueCardPrompt>, StorageError> {
+        let conn = self.conn()?;
+        let doc_id_str = doc_id.to_string();
+
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, document_id, session_id, part, topic, cue_questions, preparation_notes, candidate_notes, created_at, updated_at
+            FROM cue_card_prompts
+            WHERE document_id = ?1
+            ORDER BY part ASC, created_at ASC
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![doc_id_str], |row| {
+            let id_raw: String = row.get(0)?;
+            let doc_id_raw: Option<String> = row.get(1)?;
+            let session_id_raw: Option<String> = row.get(2)?;
+            let part_raw: i64 = row.get(3)?;
+            let topic: String = row.get(4)?;
+            let cue_questions_raw: String = row.get(5)?;
+            let prep_notes: Option<String> = row.get(6)?;
+            let cand_notes: Option<String> = row.get(7)?;
+            let created_at_raw: String = row.get(8)?;
+            let updated_at_raw: String = row.get(9)?;
+
+            Ok((
+                id_raw,
+                doc_id_raw,
+                session_id_raw,
+                part_raw,
+                topic,
+                cue_questions_raw,
+                prep_notes,
+                cand_notes,
+                created_at_raw,
+                updated_at_raw,
+            ))
+        })?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            let (
+                id_raw,
+                doc_id_raw,
+                session_id_raw,
+                part_raw,
+                topic,
+                cue_questions_raw,
+                prep_notes,
+                cand_notes,
+                created_at_raw,
+                updated_at_raw,
+            ) = r.map_err(StorageError::DatabaseError)?;
+
+            let id = Uuid::parse_str(&id_raw).unwrap_or_else(|_| Uuid::new_v4());
+            let document_id = doc_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
+            let session_id = session_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
+            let cue_questions: Vec<String> = serde_json::from_str(&cue_questions_raw).unwrap_or_default();
+            let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+
+            list.push(CueCardPrompt {
+                id,
+                document_id,
+                session_id,
+                part: part_raw as u8,
+                topic,
+                cue_questions,
+                preparation_notes: prep_notes,
+                candidate_notes: cand_notes,
+                created_at,
+                updated_at,
+            });
+        }
+
+        Ok(list)
+    }
+
+    /// Deletes a cue card prompt by UUID.
+    pub fn delete_cue_card_prompt(&self, id: Uuid) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        let id_str = id.to_string();
+        let rows = conn.execute("DELETE FROM cue_card_prompts WHERE id = ?1", params![id_str])?;
+        if rows == 0 {
+            return Err(StorageError::NotFound(format!("Cue card prompt {} not found", id)));
+        }
         Ok(())
     }
 
