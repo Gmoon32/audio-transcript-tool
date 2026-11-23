@@ -4,6 +4,7 @@ pub mod jobs;
 pub mod storage;
 pub mod transcript;
 pub mod transcription;
+pub mod translation;
 
 pub use audio::{AudioFormat, AudioMetadata, PcmAudio};
 pub use documents::{DocumentFormat, DocumentMetadata};
@@ -16,4 +17,8 @@ pub use transcript::{
 pub use transcription::{
     ModelConfig, ModelKind, ModelStatus, RawSegment, RawToken, TranscriptionOptions,
     TranscriptionResult, TranscriptionTask,
+};
+pub use translation::{
+    CachedTranslation, IdiomMatch, ModelMemoryStatus, TranslatedSentence, TranscriptTranslation,
+    TranslationOptions, TranslationResult,
 };

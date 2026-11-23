@@ -15,7 +15,10 @@ pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<d
 
     tauri::async_runtime::spawn(async move {
         while let Ok(progress) = progress_rx.recv().await {
-            use events::{TranscriptionProgressPayload, EVENT_TRANSCRIPTION_PROGRESS};
+            use events::{
+                TranscriptionProgressPayload, EVENT_TRANSCRIPTION_PROGRESS,
+                EVENT_TRANSCRIPTION_PROGRESS_LEGACY,
+            };
             use tauri::Emitter;
 
             let payload = TranscriptionProgressPayload {
@@ -27,6 +30,7 @@ pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<d
             };
 
             let _ = app_handle.emit(EVENT_TRANSCRIPTION_PROGRESS, &payload);
+            let _ = app_handle.emit(EVENT_TRANSCRIPTION_PROGRESS_LEGACY, &payload);
         }
     });
 
@@ -66,6 +70,13 @@ pub fn run() {
             commands::save_learning_session,
             commands::delete_learning_session,
             commands::export_transcript,
+            commands::translate_text,
+            commands::translate_transcript,
+            commands::get_transcript_translation,
+            commands::unload_translation_model,
+            commands::unload_transcription_model,
+            commands::get_model_status,
+            commands::clear_translation_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

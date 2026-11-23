@@ -233,3 +233,23 @@ fn test_error_corrupt_file() {
     let res = decode_and_resample(temp.path());
     assert!(res.is_err());
 }
+
+#[test]
+fn test_bounded_buffer_allocation_and_max_frames_constant() {
+    use crate::audio::decode::MAX_AUDIO_FRAMES;
+    // Verify 12 hours at 48kHz
+    assert_eq!(MAX_AUDIO_FRAMES, 48_000 * 3600 * 12);
+    assert_eq!(MAX_AUDIO_FRAMES, 2_073_600_000);
+}
+
+#[test]
+fn test_detect_m4a_aac_and_flac_formats() {
+    let m4a_bytes = b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00M4A mp42isom\x00\x00";
+    assert_eq!(detect_audio_format_from_bytes(m4a_bytes), AudioFormat::M4a);
+
+    let adts_aac_bytes = [0xFF, 0xF1, 0x50, 0x80];
+    assert_eq!(detect_audio_format_from_bytes(&adts_aac_bytes), AudioFormat::Aac);
+
+    let flac_bytes = b"fLaC\x00\x00\x00\x22\x10\x00\x10\x00";
+    assert_eq!(detect_audio_format_from_bytes(flac_bytes), AudioFormat::Flac);
+}

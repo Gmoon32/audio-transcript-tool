@@ -133,13 +133,11 @@ impl DocumentManager {
         let dest_path = docs_dir.join(&stored_filename);
 
         fs::write(&temp_path, data)?;
-        if let Err(e) = fs::rename(&temp_path, &dest_path) {
-            // Fallback for cross-device renames if necessary
-            fs::copy(&temp_path, &dest_path)?;
+        if let Err(_rename_err) = fs::rename(&temp_path, &dest_path) {
+            // Fallback for cross-device moves
+            let copy_res = fs::copy(&temp_path, &dest_path);
             let _ = fs::remove_file(&temp_path);
-            if e.kind() != std::io::ErrorKind::Other {
-                // If destination write still failed, report
-            }
+            copy_res?;
         }
 
         // 5. Construct metadata object
@@ -175,13 +173,25 @@ impl DocumentManager {
     /// Resolves the absolute filesystem path of a stored document.
     pub fn get_document_path(&self, id: Uuid) -> Result<PathBuf, StorageError> {
         let meta = self.get_document_metadata(id)?;
-        let path = self.documents_dir().join(&meta.stored_filename);
+        let docs_dir = self.documents_dir();
+        let path = docs_dir.join(&meta.stored_filename);
+
         if !path.exists() {
             return Err(StorageError::NotFound(format!(
                 "Stored file for document {} ('{}') not found on disk",
                 id, meta.stored_filename
             )));
         }
+
+        // Verify sandbox confinement: canonical path must reside within canonical docs_dir
+        if let (Ok(canon_path), Ok(canon_dir)) = (path.canonicalize(), docs_dir.canonicalize()) {
+            if !canon_path.starts_with(&canon_dir) {
+                return Err(StorageError::InvalidDocument(
+                    "Document path escapes storage sandbox".into(),
+                ));
+            }
+        }
+
         Ok(path)
     }
 
@@ -197,9 +207,16 @@ impl DocumentManager {
         let meta_res = self.get_document_metadata(id);
 
         if let Ok(meta) = meta_res {
-            let file_path = self.documents_dir().join(&meta.stored_filename);
+            let docs_dir = self.documents_dir();
+            let file_path = docs_dir.join(&meta.stored_filename);
             if file_path.exists() {
-                let _ = fs::remove_file(file_path);
+                if let (Ok(canon_path), Ok(canon_dir)) = (file_path.canonicalize(), docs_dir.canonicalize()) {
+                    if canon_path.starts_with(&canon_dir) {
+                        let _ = fs::remove_file(file_path);
+                    }
+                } else {
+                    let _ = fs::remove_file(file_path);
+                }
             }
         }
 

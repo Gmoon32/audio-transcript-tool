@@ -34,6 +34,7 @@ pub struct JobManager {
     concurrency_semaphore: Arc<Semaphore>,
     jobs: Arc<RwLock<HashMap<Uuid, JobRecord>>>,
     progress_tx: broadcast::Sender<JobProgress>,
+    db: Option<Arc<crate::storage::Database>>,
 }
 
 impl JobManager {
@@ -45,7 +46,38 @@ impl JobManager {
             concurrency_semaphore: Arc::new(Semaphore::new(limit)),
             jobs: Arc::new(RwLock::new(HashMap::new())),
             progress_tx,
+            db: None,
         }
+    }
+
+    /// Creates a new `JobManager` integrated with SQLite persistence.
+    /// All job state transitions (queued, running, completed, failed, cancelled) are automatically mirrored to SQLite.
+    pub fn with_database(concurrency_limit: usize, db: Arc<crate::storage::Database>) -> Self {
+        let mut manager = Self::new(concurrency_limit);
+        manager.db = Some(db);
+        manager
+    }
+
+    /// Access the underlying database instance, if configured.
+    pub fn database(&self) -> Option<&Arc<crate::storage::Database>> {
+        self.db.as_ref()
+    }
+
+    /// Prunes finished (Completed, Failed, Cancelled) jobs from memory to prevent unbounded memory growth.
+    /// Returns the number of pruned jobs.
+    pub async fn prune_finished_jobs(&self) -> usize {
+        let mut guard = self.jobs.write().await;
+        let before = guard.len();
+        guard.retain(|_, record| {
+            matches!(record.job.state, JobState::Queued | JobState::Running { .. })
+        });
+        before - guard.len()
+    }
+
+    /// Returns the total number of jobs currently tracked in memory.
+    pub async fn job_count(&self) -> usize {
+        let guard = self.jobs.read().await;
+        guard.len()
     }
 
     /// Subscribes to the real-time progress broadcast channel.
@@ -60,6 +92,12 @@ impl JobManager {
         model: String,
         session_id: Option<Uuid>,
     ) -> Result<Uuid, JobError> {
+        if audio_path.trim().is_empty() || model.trim().is_empty() {
+            return Err(JobError::Internal(
+                "audio_path and model must not be empty".to_string(),
+            ));
+        }
+
         let job_id = Uuid::new_v4();
         let now = Utc::now();
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -83,6 +121,10 @@ impl JobManager {
             finished_at: None,
         };
 
+        if let Some(ref db) = self.db {
+            let _ = db.save_job(&job);
+        }
+
         {
             let mut jobs_guard = self.jobs.write().await;
             jobs_guard.insert(
@@ -101,6 +143,7 @@ impl JobManager {
         let jobs_map = self.jobs.clone();
         let semaphore = self.concurrency_semaphore.clone();
         let progress_tx = self.progress_tx.clone();
+        let db = self.db.clone();
 
         tokio::spawn(async move {
             // Wait for concurrency permit
@@ -110,6 +153,7 @@ impl JobManager {
                     Self::mark_failed(
                         &jobs_map,
                         &progress_tx,
+                        &db,
                         job_id,
                         "Semaphore closed unexpectedly".to_string(),
                     )
@@ -120,7 +164,7 @@ impl JobManager {
 
             // Check if cancelled while waiting in queue
             if cancel_flag.load(Ordering::SeqCst) {
-                Self::mark_cancelled(&jobs_map, &progress_tx, job_id).await;
+                Self::mark_cancelled(&jobs_map, &progress_tx, &db, job_id).await;
                 return;
             }
 
@@ -128,6 +172,7 @@ impl JobManager {
             Self::update_progress(
                 &jobs_map,
                 &progress_tx,
+                &db,
                 job_id,
                 0.05,
                 "Initializing".to_string(),
@@ -145,7 +190,7 @@ impl JobManager {
 
             for (progress, stage, msg) in stages {
                 if cancel_flag.load(Ordering::SeqCst) {
-                    Self::mark_cancelled(&jobs_map, &progress_tx, job_id).await;
+                    Self::mark_cancelled(&jobs_map, &progress_tx, &db, job_id).await;
                     return;
                 }
 
@@ -153,13 +198,14 @@ impl JobManager {
                 tokio::time::sleep(tokio::time::Duration::from_millis(15)).await;
 
                 if cancel_flag.load(Ordering::SeqCst) {
-                    Self::mark_cancelled(&jobs_map, &progress_tx, job_id).await;
+                    Self::mark_cancelled(&jobs_map, &progress_tx, &db, job_id).await;
                     return;
                 }
 
                 Self::update_progress(
                     &jobs_map,
                     &progress_tx,
+                    &db,
                     job_id,
                     progress,
                     stage.to_string(),
@@ -169,12 +215,12 @@ impl JobManager {
             }
 
             if cancel_flag.load(Ordering::SeqCst) {
-                Self::mark_cancelled(&jobs_map, &progress_tx, job_id).await;
+                Self::mark_cancelled(&jobs_map, &progress_tx, &db, job_id).await;
                 return;
             }
 
             // Mark completed
-            Self::mark_completed(&jobs_map, &progress_tx, job_id).await;
+            Self::mark_completed(&jobs_map, &progress_tx, &db, job_id).await;
         });
 
         Ok(job_id)
@@ -214,6 +260,10 @@ impl JobManager {
             finished_at: None,
         };
 
+        if let Some(ref db) = self.db {
+            let _ = db.save_job(&job);
+        }
+
         {
             let mut jobs_guard = self.jobs.write().await;
             jobs_guard.insert(
@@ -231,6 +281,7 @@ impl JobManager {
         let semaphore = self.concurrency_semaphore.clone();
         let progress_tx = self.progress_tx.clone();
         let flag = cancel_flag.clone();
+        let db = self.db.clone();
 
         tokio::spawn(async move {
             let _permit = match semaphore.acquire().await {
@@ -239,6 +290,7 @@ impl JobManager {
                     Self::mark_failed(
                         &jobs_map,
                         &progress_tx,
+                        &db,
                         job_id,
                         "Semaphore acquire failed".to_string(),
                     )
@@ -248,13 +300,14 @@ impl JobManager {
             };
 
             if flag.load(Ordering::SeqCst) {
-                Self::mark_cancelled(&jobs_map, &progress_tx, job_id).await;
+                Self::mark_cancelled(&jobs_map, &progress_tx, &db, job_id).await;
                 return;
             }
 
             Self::update_progress(
                 &jobs_map,
                 &progress_tx,
+                &db,
                 job_id,
                 0.01,
                 "Running".to_string(),
@@ -265,16 +318,16 @@ impl JobManager {
             let result = worker_fn(flag.clone(), progress_tx.clone(), job_id).await;
 
             if flag.load(Ordering::SeqCst) {
-                Self::mark_cancelled(&jobs_map, &progress_tx, job_id).await;
+                Self::mark_cancelled(&jobs_map, &progress_tx, &db, job_id).await;
                 return;
             }
 
             match result {
                 Ok(()) => {
-                    Self::mark_completed(&jobs_map, &progress_tx, job_id).await;
+                    Self::mark_completed(&jobs_map, &progress_tx, &db, job_id).await;
                 }
                 Err(err) => {
-                    Self::mark_failed(&jobs_map, &progress_tx, job_id, err).await;
+                    Self::mark_failed(&jobs_map, &progress_tx, &db, job_id, err).await;
                 }
             }
         });
@@ -330,6 +383,9 @@ impl JobManager {
                     updated_at: now,
                 };
                 record.job.progress = progress.clone();
+                if let Some(ref db) = self.db {
+                    let _ = db.save_job(&record.job);
+                }
                 let _ = self.progress_tx.send(progress);
                 Ok(())
             }
@@ -356,6 +412,7 @@ impl JobManager {
     async fn update_progress(
         jobs_map: &Arc<RwLock<HashMap<Uuid, JobRecord>>>,
         progress_tx: &broadcast::Sender<JobProgress>,
+        db: &Option<Arc<crate::storage::Database>>,
         job_id: Uuid,
         progress_val: f32,
         stage: String,
@@ -378,6 +435,9 @@ impl JobManager {
                     stage,
                 };
                 record.job.progress = progress.clone();
+                if let Some(db_ref) = db {
+                    let _ = db_ref.save_job(&record.job);
+                }
             }
         }
 
@@ -387,6 +447,7 @@ impl JobManager {
     async fn mark_completed(
         jobs_map: &Arc<RwLock<HashMap<Uuid, JobRecord>>>,
         progress_tx: &broadcast::Sender<JobProgress>,
+        db: &Option<Arc<crate::storage::Database>>,
         job_id: Uuid,
     ) {
         let now = Utc::now();
@@ -404,6 +465,9 @@ impl JobManager {
                 record.job.state = JobState::Completed;
                 record.job.finished_at = Some(now);
                 record.job.progress = progress.clone();
+                if let Some(db_ref) = db {
+                    let _ = db_ref.save_job(&record.job);
+                }
             }
         }
 
@@ -413,6 +477,7 @@ impl JobManager {
     async fn mark_cancelled(
         jobs_map: &Arc<RwLock<HashMap<Uuid, JobRecord>>>,
         progress_tx: &broadcast::Sender<JobProgress>,
+        db: &Option<Arc<crate::storage::Database>>,
         job_id: Uuid,
     ) {
         let now = Utc::now();
@@ -430,6 +495,9 @@ impl JobManager {
                 record.job.state = JobState::Cancelled;
                 record.job.finished_at = Some(now);
                 record.job.progress = progress.clone();
+                if let Some(db_ref) = db {
+                    let _ = db_ref.save_job(&record.job);
+                }
             }
         }
 
@@ -439,6 +507,7 @@ impl JobManager {
     async fn mark_failed(
         jobs_map: &Arc<RwLock<HashMap<Uuid, JobRecord>>>,
         progress_tx: &broadcast::Sender<JobProgress>,
+        db: &Option<Arc<crate::storage::Database>>,
         job_id: Uuid,
         error: String,
     ) {
@@ -457,6 +526,9 @@ impl JobManager {
                 record.job.state = JobState::Failed { error };
                 record.job.finished_at = Some(now);
                 record.job.progress = progress.clone();
+                if let Some(db_ref) = db {
+                    let _ = db_ref.save_job(&record.job);
+                }
             }
         }
 
@@ -620,5 +692,63 @@ mod tests {
 
         let cancel_completed = manager.cancel_job(id).await;
         assert!(matches!(cancel_completed, Err(JobError::AlreadyFinished(_))));
+    }
+
+    #[tokio::test]
+    async fn test_job_manager_with_database_persistence() {
+        let db = Arc::new(crate::storage::Database::open_in_memory().expect("db open"));
+        let manager = JobManager::with_database(2, db.clone());
+        assert!(manager.database().is_some());
+
+        let job_id = manager
+            .submit_transcription_job("audio_sample.wav".to_string(), "base.en".to_string(), None)
+            .await
+            .expect("submit succeeds");
+
+        // Immediately check database contains queued job
+        let loaded_initial = db.get_job(job_id).expect("job in db");
+        assert_eq!(loaded_initial.id, job_id);
+        assert_eq!(loaded_initial.state, JobState::Queued);
+
+        // Wait for completion
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let loaded_finished = db.get_job(job_id).expect("job in db finished");
+        assert_eq!(loaded_finished.state, JobState::Completed);
+        assert!(loaded_finished.finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_job_manager_pruning_and_count() {
+        let manager = JobManager::new(2);
+        assert_eq!(manager.job_count().await, 0);
+
+        let _id = manager
+            .submit_custom_job("quick_prune".to_string(), |_flag, _tx, _id| {
+                Box::pin(async move { Ok(()) })
+            })
+            .await
+            .expect("Submit succeeds");
+
+        assert_eq!(manager.job_count().await, 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let pruned = manager.prune_finished_jobs().await;
+        assert_eq!(pruned, 1);
+        assert_eq!(manager.job_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_job_manager_input_validation() {
+        let manager = JobManager::new(1);
+        let err_empty_path = manager
+            .submit_transcription_job("   ".to_string(), "base.en".to_string(), None)
+            .await;
+        assert!(matches!(err_empty_path, Err(JobError::Internal(_))));
+
+        let err_empty_model = manager
+            .submit_transcription_job("valid.wav".to_string(), "".to_string(), None)
+            .await;
+        assert!(matches!(err_empty_model, Err(JobError::Internal(_))));
     }
 }

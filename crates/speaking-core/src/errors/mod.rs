@@ -3,12 +3,14 @@ pub mod jobs;
 pub mod storage;
 pub mod transcript;
 pub mod transcription;
+pub mod translation;
 
 pub use audio::AudioError;
 pub use jobs::JobError;
 pub use storage::StorageError;
 pub use transcript::TranscriptError;
 pub use transcription::{AlignmentError, TranscriptionError};
+pub use translation::TranslationError;
 
 use thiserror::Error;
 
@@ -31,6 +33,9 @@ pub enum CoreError {
 
     #[error("Job error: {0}")]
     Job(#[from] JobError),
+
+    #[error("Translation error: {0}")]
+    Translation(#[from] TranslationError),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

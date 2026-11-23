@@ -320,3 +320,84 @@ fn test_file_hashing_helper() {
     let expected = compute_sha256(b"Hello IELTS Speaking Core Engine!");
     assert_eq!(hash, expected);
 }
+
+#[test]
+fn test_cache_key_string_roundtrip_and_display() {
+    use crate::models::storage::CacheKey;
+
+    let key = CacheKey::new("audio123", "whisper-base.en", "settings456");
+    let key_str = key.to_key_string();
+    assert_eq!(key_str, "audio123:whisper-base.en:settings456");
+    assert_eq!(format!("{}", key), "audio123:whisper-base.en:settings456");
+
+    let parsed = CacheKey::from_key_string(&key_str).expect("parse key string");
+    assert_eq!(parsed, key);
+
+    let invalid = CacheKey::from_key_string("audio123:model_only");
+    assert!(invalid.is_none());
+}
+
+#[test]
+fn test_build_cache_key_from_file_and_hash() {
+    use crate::storage::cache::{build_cache_key_from_file, build_cache_key_from_hash};
+
+    let mut temp = NamedTempFile::new().expect("temp file");
+    write!(temp, "Sample audio PCM stream bytes").expect("write temp");
+    let path = temp.path();
+
+    let settings = serde_json::json!({ "language": "en", "temperature": 0.0 });
+
+    let key_from_file = build_cache_key_from_file(path, "base.en", &settings).expect("key from file");
+    let key_from_hash = build_cache_key_from_hash(&key_from_file.audio_hash, "base.en", &settings)
+        .expect("key from hash");
+
+    assert_eq!(key_from_file, key_from_hash);
+    assert_eq!(key_from_file.model_name, "base.en");
+    assert_eq!(key_from_file.audio_hash, compute_sha256(b"Sample audio PCM stream bytes"));
+}
+
+#[test]
+fn test_session_delete_cascades_transcripts() {
+    let db = Database::open_in_memory().expect("db open");
+    let session_id = Uuid::new_v4();
+    let transcript_id = Uuid::new_v4();
+    let now = Utc::now();
+
+    let session = LearningSession {
+        id: session_id,
+        title: "Session to delete with transcript".to_string(),
+        audio_file_path: None,
+        audio_hash: None,
+        document_ids: Vec::new(),
+        transcript_id: Some(transcript_id),
+        status: SessionStatus::Created,
+        created_at: now,
+        updated_at: now,
+        metadata: serde_json::json!({}),
+    };
+    db.save_session(&session).expect("save session");
+
+    let transcript = Transcript {
+        id: transcript_id,
+        session_id: Some(session_id),
+        audio_hash: "hash123".to_string(),
+        mode: TranscriptMode::RawAsr,
+        language: "en".to_string(),
+        full_text: "Transcript to be cascade deleted.".to_string(),
+        words: Vec::new(),
+        sentences: Vec::new(),
+        version: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    db.save_transcript(&transcript).expect("save transcript");
+
+    assert!(db.get_transcript(transcript_id).is_ok());
+
+    // Delete session
+    db.delete_session(session_id).expect("delete session");
+
+    // Verify session and transcript are both deleted
+    assert!(db.get_session(session_id).is_err());
+    assert!(db.get_transcript(transcript_id).is_err());
+}

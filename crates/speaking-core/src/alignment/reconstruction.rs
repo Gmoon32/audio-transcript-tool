@@ -6,6 +6,8 @@ use crate::models::transcript::Word;
 pub fn is_special_token(text: &str) -> bool {
     let trimmed = text.trim();
     (trimmed.starts_with("<|") && trimmed.ends_with("|>"))
+        || (trimmed.starts_with("[_") && trimmed.ends_with("_]"))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
         || trimmed == "[BLANK_AUDIO]"
         || trimmed == "<|endoftext|>"
 }

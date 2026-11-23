@@ -302,7 +302,7 @@ impl Database {
         Ok(sessions)
     }
 
-    /// Deletes a learning session and its document links transactionally.
+    /// Deletes a learning session and its document links and transcripts transactionally.
     pub fn delete_session(&self, id: Uuid) -> Result<(), StorageError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
@@ -310,6 +310,10 @@ impl Database {
 
         tx.execute(
             "DELETE FROM session_documents WHERE session_id = ?1",
+            params![id_str],
+        )?;
+        tx.execute(
+            "DELETE FROM transcripts WHERE session_id = ?1",
             params![id_str],
         )?;
         let rows_affected = tx.execute(
@@ -1116,5 +1120,103 @@ impl Database {
             return Err(StorageError::NotFound(format!("Job {} not found", id)));
         }
         Ok(())
+    }
+
+    // --- Translation Cache & Sentence Translations ---
+
+    /// Retrieves a cached translation by source hash.
+    pub fn get_cached_translation(&self, source_hash: &str) -> Result<Option<crate::models::translation::CachedTranslation>, StorageError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_hash, source_text, translated_text, model_name, metadata, created_at \
+             FROM translation_cache WHERE source_hash = ?1"
+        )?;
+
+        let mut rows = stmt.query(params![source_hash])?;
+        if let Some(row) = rows.next()? {
+            let entry = crate::models::translation::CachedTranslation {
+                source_hash: row.get(0)?,
+                source_text: row.get(1)?,
+                translated_text: row.get(2)?,
+                model_name: row.get(3)?,
+                metadata: row.get(4)?,
+                created_at: row.get(5)?,
+            };
+            Ok(Some(entry))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Saves a translation entry into the persistent SQLite cache.
+    pub fn save_translation(&self, entry: &crate::models::translation::CachedTranslation) -> Result<(), StorageError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO translation_cache (source_hash, source_text, translated_text, model_name, metadata, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                entry.source_hash,
+                entry.source_text,
+                entry.translated_text,
+                entry.model_name,
+                entry.metadata,
+                entry.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Clears the translation cache. Returns the number of cleared entries.
+    pub fn clear_translation_cache(&self) -> Result<usize, StorageError> {
+        let conn = self.conn()?;
+        let count = conn.execute("DELETE FROM translation_cache", [])?;
+        Ok(count)
+    }
+
+    /// Saves sentence-level translations for a transcript session.
+    pub fn save_transcript_translations(
+        &self,
+        session_id: &str,
+        translations: &[(usize, String, String)],
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let now = chrono::Utc::now().to_rfc3339();
+
+        for (idx, src, trans) in translations {
+            tx.execute(
+                "INSERT OR REPLACE INTO transcript_translations (session_id, sentence_index, source_sentence, translated_sentence, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![session_id, *idx as i64, src, trans, now],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retrieves all sentence translations for a given session, ordered by sentence index.
+    pub fn get_transcript_translations(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(usize, String, String)>, StorageError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT sentence_index, source_sentence, translated_sentence \
+             FROM transcript_translations WHERE session_id = ?1 ORDER BY sentence_index ASC"
+        )?;
+
+        let rows = stmt.query_map(params![session_id], |row| {
+            let idx: i64 = row.get(0)?;
+            let src: String = row.get(1)?;
+            let trans: String = row.get(2)?;
+            Ok((idx as usize, src, trans))
+        })?;
+
+        let mut result = Vec::new();
+        for r in rows {
+            result.push(r?);
+        }
+        Ok(result)
     }
 }

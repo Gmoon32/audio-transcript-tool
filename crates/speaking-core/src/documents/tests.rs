@@ -168,3 +168,48 @@ fn test_document_manager_with_shared_database() {
     assert_eq!(from_db.id, meta.id);
     assert_eq!(from_db.original_filename, "prompt.txt");
 }
+
+#[test]
+fn test_cross_platform_path_traversal_sanitization() {
+    assert_eq!(sanitize_filename(".."), "document");
+    assert_eq!(sanitize_filename("."), "document");
+    assert_eq!(sanitize_filename("..."), "file...");
+    assert_eq!(
+        sanitize_filename("dir1/dir2\\..\\..\\secret.pdf"),
+        "secret.pdf"
+    );
+    assert_eq!(
+        sanitize_filename("/var/root/../../etc/shadow.txt"),
+        "shadow.txt"
+    );
+}
+
+#[test]
+fn test_sandbox_path_traversal_prevention_on_read() {
+    let dir = tempdir().expect("tempdir");
+    let manager = DocumentManager::new(dir.path());
+
+    // Import a normal document
+    let meta = manager
+        .import_document_bytes("normal.txt", b"safe content", None)
+        .expect("import");
+
+    // Artificially modify database entry to point outside the sandbox directory
+    let tampered_meta = crate::models::documents::DocumentMetadata {
+        id: meta.id,
+        session_id: None,
+        original_filename: "tampered.txt".to_string(),
+        stored_filename: "../../outside.txt".to_string(),
+        mime_type: "text/plain".to_string(),
+        format: DocumentFormat::Txt,
+        file_size_bytes: 12,
+        file_hash: "fakehash".to_string(),
+        page_count: Some(1),
+        created_at: chrono::Utc::now(),
+    };
+    manager.database().save_document_metadata(&tampered_meta).expect("save tampered");
+
+    // Reading or getting path for the tampered document should fail (NotFound or InvalidDocument)
+    let path_res = manager.get_document_path(meta.id);
+    assert!(path_res.is_err(), "path traversal should be blocked");
+}

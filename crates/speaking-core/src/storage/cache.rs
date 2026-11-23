@@ -31,8 +31,10 @@ pub fn compute_file_sha256<P: AsRef<Path>>(path: P) -> IoResult<String> {
 }
 
 /// Computes a deterministic SHA-256 hash of transcription settings from a serializable struct or JSON value.
+/// Normalizes keys via serde_json::Value to ensure strict canonical BTreeMap key ordering.
 pub fn compute_settings_hash<T: serde::Serialize>(settings: &T) -> Result<String, serde_json::Error> {
-    let json_bytes = serde_json::to_vec(settings)?;
+    let value = serde_json::to_value(settings)?;
+    let json_bytes = serde_json::to_vec(&value)?;
     Ok(compute_sha256(&json_bytes))
 }
 
@@ -43,6 +45,27 @@ pub fn build_cache_key<T: serde::Serialize>(
     settings: &T,
 ) -> Result<CacheKey, serde_json::Error> {
     let audio_hash = compute_sha256(audio_data);
+    let settings_hash = compute_settings_hash(settings)?;
+    Ok(CacheKey::new(audio_hash, model_name, settings_hash))
+}
+
+/// Builds a `CacheKey` from a pre-calculated audio content SHA-256 hash, model name, and settings.
+pub fn build_cache_key_from_hash<T: serde::Serialize>(
+    audio_hash: &str,
+    model_name: &str,
+    settings: &T,
+) -> Result<CacheKey, serde_json::Error> {
+    let settings_hash = compute_settings_hash(settings)?;
+    Ok(CacheKey::new(audio_hash, model_name, settings_hash))
+}
+
+/// Builds a `CacheKey` from an audio file on disk streaming chunks, avoiding full memory buffering.
+pub fn build_cache_key_from_file<P: AsRef<Path>, T: serde::Serialize>(
+    path: P,
+    model_name: &str,
+    settings: &T,
+) -> Result<CacheKey, crate::errors::StorageError> {
+    let audio_hash = compute_file_sha256(path).map_err(crate::errors::StorageError::DocumentIo)?;
     let settings_hash = compute_settings_hash(settings)?;
     Ok(CacheKey::new(audio_hash, model_name, settings_hash))
 }

@@ -5,11 +5,14 @@ use serde::{Deserialize, Serialize};
 use speaking_core::models::jobs::JobState;
 use uuid::Uuid;
 
-pub const EVENT_TRANSCRIPTION_PROGRESS: &str = "transcription-progress";
-pub const EVENT_TRANSCRIPTION_STATE_CHANGED: &str = "transcription-state-changed";
+pub const EVENT_TRANSCRIPTION_PROGRESS: &str = "transcription://progress";
+pub const EVENT_TRANSCRIPTION_PROGRESS_LEGACY: &str = "transcription-progress";
+pub const EVENT_TRANSCRIPTION_STATE_CHANGED: &str = "transcription://state-changed";
+pub const EVENT_TRANSCRIPTION_STATE_CHANGED_LEGACY: &str = "transcription-state-changed";
 
 /// Event payload for real-time transcription progress updates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct TranscriptionProgressPayload {
     pub job_id: Uuid,
     pub progress: f32, // 0.0 to 1.0
@@ -20,6 +23,7 @@ pub struct TranscriptionProgressPayload {
 
 /// Event payload for transcription job state transitions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct TranscriptionStateChangedPayload {
     pub job_id: Uuid,
     pub state: JobState,

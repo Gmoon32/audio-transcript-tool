@@ -45,6 +45,21 @@ impl CacheKey {
     pub fn to_key_string(&self) -> String {
         format!("{}:{}:{}", self.audio_hash, self.model_name, self.settings_hash)
     }
+
+    pub fn from_key_string(s: &str) -> Option<Self> {
+        let parts: Vec<&str> = s.splitn(3, ':').collect();
+        if parts.len() == 3 {
+            Some(Self::new(parts[0], parts[1], parts[2]))
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for CacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}:{}", self.audio_hash, self.model_name, self.settings_hash)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -112,6 +112,31 @@ CREATE INDEX IF NOT EXISTS idx_transcripts_audio_hash ON transcripts(audio_hash)
 CREATE INDEX IF NOT EXISTS idx_documents_file_hash ON documents(file_hash);
 "#,
     },
+    Migration {
+        version: 3,
+        description: "Translation cache and transcript sentence translation tables",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS translation_cache (
+    source_hash TEXT PRIMARY KEY,
+    source_text TEXT NOT NULL,
+    translated_text TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    metadata TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_translation_cache_source_hash ON translation_cache(source_hash);
+
+CREATE TABLE IF NOT EXISTS transcript_translations (
+    session_id TEXT NOT NULL,
+    sentence_index INTEGER NOT NULL,
+    source_sentence TEXT NOT NULL,
+    translated_sentence TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, sentence_index)
+);
+CREATE INDEX IF NOT EXISTS idx_transcript_translations_session ON transcript_translations(session_id);
+"#,
+    },
 ];
 
 /// Runs all pending schema migrations inside atomic transactions.

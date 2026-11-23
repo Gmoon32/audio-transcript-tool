@@ -81,8 +81,9 @@ pub fn detect_and_validate(
 
 /// Sanitizes a filename to protect against path traversal and forbidden filesystem characters.
 pub fn sanitize_filename(original: &str) -> String {
-    // Extract base filename without any parent directory components
-    let base = Path::new(original)
+    // Normalize both Windows backslashes and Unix slashes so directory components are cleanly separated across all platforms
+    let normalized = original.replace('\\', "/");
+    let base = Path::new(&normalized)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "document".to_string());
@@ -98,8 +99,10 @@ pub fn sanitize_filename(original: &str) -> String {
         })
         .collect();
 
-    // Prevent hidden files (starting with dot) or empty filenames
-    if sanitized.starts_with('.') {
+    // Prevent hidden files (starting with dot), relative traversal markers, or empty filenames
+    if sanitized == ".." || sanitized == "." {
+        sanitized = "document".to_string();
+    } else if sanitized.starts_with('.') {
         sanitized = format!("file{}", sanitized);
     }
     if sanitized.is_empty() {

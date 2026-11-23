@@ -270,3 +270,82 @@ fn test_sentence_segmentation_punctuation_and_pauses() {
     assert_eq!(sentences[1].start_ms, 1500);
     assert_eq!(sentences[1].end_ms, 2100);
 }
+
+#[test]
+fn test_contractions_token_reconstruction() {
+    let tokens = vec![
+        RawToken { id: 1, text: " I".to_string(), start_ms: 100, end_ms: 250, probability: 0.99 },
+        RawToken { id: 2, text: "'m".to_string(), start_ms: 250, end_ms: 400, probability: 0.98 },
+        RawToken { id: 3, text: " don".to_string(), start_ms: 450, end_ms: 600, probability: 0.95 },
+        RawToken { id: 4, text: "'t".to_string(), start_ms: 600, end_ms: 750, probability: 0.96 },
+        RawToken { id: 5, text: " it".to_string(), start_ms: 800, end_ms: 950, probability: 0.99 },
+        RawToken { id: 6, text: "'s".to_string(), start_ms: 950, end_ms: 1100, probability: 0.97 },
+        RawToken { id: 7, text: " they".to_string(), start_ms: 1150, end_ms: 1300, probability: 0.95 },
+        RawToken { id: 8, text: "'ll".to_string(), start_ms: 1300, end_ms: 1450, probability: 0.94 },
+    ];
+
+    let words = reconstruct_words_from_tokens(&tokens).unwrap();
+    assert_eq!(words.len(), 4);
+    assert_eq!(words[0].text, "I'm");
+    assert_eq!(words[0].start_ms, 100);
+    assert_eq!(words[0].end_ms, 400);
+
+    assert_eq!(words[1].text, "don't");
+    assert_eq!(words[1].start_ms, 450);
+    assert_eq!(words[1].end_ms, 750);
+
+    assert_eq!(words[2].text, "it's");
+    assert_eq!(words[2].start_ms, 800);
+    assert_eq!(words[2].end_ms, 1100);
+
+    assert_eq!(words[3].text, "they'll");
+    assert_eq!(words[3].start_ms, 1150);
+    assert_eq!(words[3].end_ms, 1450);
+
+    validate_monotonic(&words).expect("Contraction tokens must reconstruct monotonically");
+}
+
+#[test]
+fn test_all_spoken_reductions_expansion_monotonicity() {
+    let test_reductions = [
+        "wanna", "gonna", "gotta", "kinda", "sorta", "lemme", "gimme",
+        "outta", "hafta", "hasta", "dunno", "shoulda", "coulda", "woulda",
+        "musta", "cuz", "cause", "ya", "ain't", "whatcha", "betcha",
+    ];
+
+    let mut start_time = 1000u64;
+    let mut words = Vec::new();
+
+    for reduction in &test_reductions {
+        let duration = 300u64;
+        let end_time = start_time + duration;
+        words.push(Word::new(*reduction, start_time, end_time, 0.92));
+        start_time = end_time + 50;
+    }
+
+    let expanded = process_spoken_english(words, SpokenEnglishMode::ExpandCanonical);
+    assert!(expanded.len() > test_reductions.len());
+    validate_monotonic(&expanded).expect("All expanded reductions must satisfy strict monotonicity");
+
+    for w in &expanded {
+        assert!(w.end_ms >= w.start_ms, "Expanded word must have non-negative duration");
+        assert!(!w.text.is_empty(), "Expanded word must not be empty");
+    }
+}
+
+#[test]
+fn test_jitter_flooring_and_acoustic_inversions() {
+    let mut words = vec![
+        Word::new("zero_duration", 500, 500, 0.9),       // zero duration -> floored to MIN_WORD_DURATION_MS
+        Word::new("micro_duration", 600, 610, 0.9),     // 10ms < 40ms -> floored
+        Word::new("inverted_bounds", 900, 700, 0.9),    // inverted start/end
+        Word::new("backwards_jump", 650, 850, 0.9),     // start backwards from 700
+    ];
+
+    enforce_monotonic_alignment(&mut words).expect("Enforcing monotonic alignment should succeed");
+    validate_monotonic(&words).expect("Alignment must be valid monotonic after enforcement");
+
+    for w in &words {
+        assert!(w.end_ms - w.start_ms >= MIN_WORD_DURATION_MS);
+    }
+}

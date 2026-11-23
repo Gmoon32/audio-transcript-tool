@@ -1,4 +1,14 @@
 use chrono::Utc;
+use ielts_speaking_studio_lib::commands::{
+    resolve_transcript_inner, CommandError, ExportTranscriptResponse, FullScriptResponse,
+    FullScriptSentencePayload, ImportAudioResponse, ImportDocumentResponse,
+    StartTranscriptionResponse, TimelineBlockPayload, TimelineResponse,
+    TimelineWordPayload, TranscriptionStatusResponse, WordAtTimeResponse,
+};
+use ielts_speaking_studio_lib::events::{
+    TranscriptionProgressPayload, TranscriptionStateChangedPayload, EVENT_TRANSCRIPTION_PROGRESS,
+    EVENT_TRANSCRIPTION_PROGRESS_LEGACY,
+};
 use ielts_speaking_studio_lib::state::AppState;
 use speaking_core::models::documents::DocumentFormat;
 use speaking_core::models::jobs::JobState;
@@ -220,3 +230,324 @@ async fn test_background_transcription_jobs_and_cancellation() {
         .expect("Get status");
     assert_eq!(post_cancel_status, JobState::Cancelled);
 }
+
+#[tokio::test]
+async fn test_ipc_payload_serialization_matches_api_contract() {
+    let now = Utc::now();
+    let job_id = Uuid::new_v4();
+
+    // 1. Transcription progress payload
+    let progress_payload = TranscriptionProgressPayload {
+        job_id,
+        progress: 0.65,
+        stage: "Inferring".to_string(),
+        message: Some("Processing segment".to_string()),
+        updated_at: now,
+    };
+    let json_str = serde_json::to_string(&progress_payload).unwrap();
+    assert!(json_str.contains("\"jobId\""));
+    assert!(json_str.contains("\"updatedAt\""));
+    assert!(json_str.contains("\"progress\":0.65"));
+    assert_eq!(EVENT_TRANSCRIPTION_PROGRESS, "transcription://progress");
+    assert_eq!(EVENT_TRANSCRIPTION_PROGRESS_LEGACY, "transcription-progress");
+
+    // 2. Transcription state changed payload
+    let state_payload = TranscriptionStateChangedPayload {
+        job_id,
+        state: JobState::Completed,
+        timestamp: now,
+    };
+    let json_str = serde_json::to_string(&state_payload).unwrap();
+    assert!(json_str.contains("\"jobId\""));
+    assert!(json_str.contains("\"timestamp\""));
+
+    // 3. ImportAudioResponse
+    let audio_resp = ImportAudioResponse {
+        id: Uuid::new_v4(),
+        file_name: "test.wav".to_string(),
+        format: "Wav".to_string(),
+        duration_ms: 12500,
+        sample_rate: 16000,
+        channels: 1,
+        file_size_bytes: 400000,
+        sha256: "abc123hash".to_string(),
+        created_at: now,
+    };
+    let json_str = serde_json::to_string(&audio_resp).unwrap();
+    assert!(json_str.contains("\"fileName\""));
+    assert!(json_str.contains("\"durationMs\""));
+    assert!(json_str.contains("\"sampleRate\""));
+    assert!(json_str.contains("\"fileSizeBytes\""));
+
+    // 4. StartTranscriptionResponse
+    let start_resp = StartTranscriptionResponse {
+        job_id,
+        status: "Queued".to_string(),
+        is_cached: false,
+        transcript_id: None,
+    };
+    let json_str = serde_json::to_string(&start_resp).unwrap();
+    assert!(json_str.contains("\"jobId\""));
+    assert!(json_str.contains("\"isCached\""));
+
+    // 5. TranscriptionStatusResponse
+    let status_resp = TranscriptionStatusResponse {
+        job_id,
+        status: "Running".to_string(),
+        progress: 0.45,
+        stage: "Inferring".to_string(),
+        message: Some("Decoding".to_string()),
+        transcript_id: None,
+        error: None,
+        updated_at: now,
+    };
+    let json_str = serde_json::to_string(&status_resp).unwrap();
+    assert!(json_str.contains("\"jobId\""));
+    assert!(json_str.contains("\"stage\""));
+
+    // 6. FullScriptResponse
+    let full_script_resp = FullScriptResponse {
+        transcript_id: Uuid::new_v4(),
+        full_text: "Hello world".to_string(),
+        sentences: vec![FullScriptSentencePayload {
+            index: 0,
+            id: Uuid::new_v4(),
+            text: "Hello world".to_string(),
+            start_ms: 100,
+            end_ms: 800,
+            word_count: 2,
+        }],
+        total_duration_ms: 800,
+    };
+    let json_str = serde_json::to_string(&full_script_resp).unwrap();
+    assert!(json_str.contains("\"transcriptId\""));
+    assert!(json_str.contains("\"fullText\""));
+    assert!(json_str.contains("\"startMs\""));
+    assert!(json_str.contains("\"wordCount\""));
+
+    // 7. TimelineResponse
+    let timeline_resp = TimelineResponse {
+        transcript_id: Uuid::new_v4(),
+        blocks: vec![TimelineBlockPayload {
+            block_index: 0,
+            formatted_time: "[00:00 - 00:01]".to_string(),
+            start_ms: 0,
+            end_ms: 1000,
+            text: "Hello".to_string(),
+            words: vec![TimelineWordPayload {
+                id: "w1".to_string(),
+                text: "Hello".to_string(),
+                start_ms: 0,
+                end_ms: 500,
+                confidence: 0.99,
+            }],
+            is_silence: false,
+        }],
+        total_duration_ms: 1000,
+    };
+    let json_str = serde_json::to_string(&timeline_resp).unwrap();
+    assert!(json_str.contains("\"formattedTime\""));
+    assert!(json_str.contains("\"blockIndex\""));
+
+    // 8. WordAtTimeResponse
+    let word_time_resp = WordAtTimeResponse {
+        time_ms: 500,
+        is_silence: false,
+        current_word: None,
+        current_sentence: None,
+        current_segment_index: Some(0),
+        next_word_start_ms: Some(800),
+    };
+    let json_str = serde_json::to_string(&word_time_resp).unwrap();
+    assert!(json_str.contains("\"timeMs\""));
+    assert!(json_str.contains("\"isSilence\""));
+    assert!(json_str.contains("\"nextWordStartMs\""));
+
+    // 9. ImportDocumentResponse
+    let doc_resp = ImportDocumentResponse {
+        id: Uuid::new_v4(),
+        file_name: "cuecard.pdf".to_string(),
+        file_type: "Pdf".to_string(),
+        file_size_bytes: 12000,
+        page_count: 2,
+        paragraph_count: 8,
+        storage_path: "documents/cuecard.pdf".to_string(),
+        created_at: now,
+    };
+    let json_str = serde_json::to_string(&doc_resp).unwrap();
+    assert!(json_str.contains("\"fileName\""));
+    assert!(json_str.contains("\"pageCount\""));
+    assert!(json_str.contains("\"storagePath\""));
+
+    // 10. ExportTranscriptResponse
+    let export_resp = ExportTranscriptResponse {
+        success: true,
+        format: ExportFormat::Srt,
+        output_path: Some("C:/Exports/test.srt".to_string()),
+        bytes_written: 120,
+        content: Some("1\n00:00:00,100 --> 00:00:00,800\nHello".to_string()),
+    };
+    let json_str = serde_json::to_string(&export_resp).unwrap();
+    assert!(json_str.contains("\"outputPath\""));
+    assert!(json_str.contains("\"bytesWritten\""));
+
+    // 11. CommandError matching API_CONTRACT.md § 4
+    let err = CommandError::new("AUDIO_CORRUPTED", "Invalid header", Some("RIFF 0 bytes".to_string()));
+    let json_str = serde_json::to_string(&err).unwrap();
+    assert!(json_str.contains("\"code\":\"AUDIO_CORRUPTED\""));
+    assert!(json_str.contains("\"message\":\"Invalid header\""));
+    assert!(json_str.contains("\"details\":\"RIFF 0 bytes\""));
+}
+
+#[tokio::test]
+async fn test_resolve_transcript_inner_helpers() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let session_id = Uuid::new_v4();
+    let (transcript, _, _) = create_sample_transcript(session_id);
+    let transcript_id = transcript.id;
+
+    state.database.save_transcript(&transcript).expect("Save transcript");
+
+    // Resolve by transcript_id
+    let resolved_by_t_id = resolve_transcript_inner(None, Some(transcript_id), &state)
+        .await
+        .expect("Resolve by transcript_id");
+    assert_eq!(resolved_by_t_id.id, transcript_id);
+
+    // Resolve by session_id
+    let resolved_by_s_id = resolve_transcript_inner(Some(session_id), None, &state)
+        .await
+        .expect("Resolve by session_id");
+    assert_eq!(resolved_by_s_id.id, transcript_id);
+
+    // Resolve with neither should return error
+    let err = resolve_transcript_inner(None, None, &state).await;
+    assert!(err.is_err());
+    assert_eq!(err.unwrap_err().error.code, "INVALID_ARGUMENT");
+}
+
+#[tokio::test]
+async fn test_event_orchestration_subscription() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let mut rx = state.job_manager.subscribe_progress();
+
+    // Submit a job which triggers initial progress broadcast
+    let job_id = state
+        .job_manager
+        .submit_transcription_job("test_audio.wav".to_string(), "base.en".to_string(), None)
+        .await
+        .expect("Submit job");
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .expect("Progress timeout")
+        .expect("Receive progress");
+
+    assert_eq!(received.job_id, job_id);
+    assert_eq!(received.stage, "Queued");
+}
+
+#[tokio::test]
+async fn test_translation_ipc_commands_and_payloads() {
+    use speaking_core::models::translation::TranslationOptions;
+    use speaking_core::translation::TranslationEngine;
+
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    // 1. Initial model memory status
+    let status = state.resource_manager.get_memory_status().await;
+    assert!(!status.whisper_loaded);
+    assert!(!status.translation_loaded);
+
+    // 2. Translate text (using cache / mock fallback)
+    let opts = TranslationOptions {
+        use_cache: Some(true),
+        normalize_spoken_reductions: Some(true),
+        adapt_ielts_idioms: Some(true),
+        ..Default::default()
+    };
+
+    // Pre-populate a cached translation in SQLite
+    let cache_entry = speaking_core::models::translation::CachedTranslation {
+        source_hash: speaking_core::translation::OpusMtEngine::compute_cache_hash(
+            "I want to tell you about my hometown.",
+            "opus-mt-en-vi-int8",
+        ),
+        source_text: "I want to tell you about my hometown.".to_string(),
+        translated_text: "Tôi muốn kể cho bạn về quê hương tôi.".to_string(),
+        model_name: "opus-mt-en-vi-int8".to_string(),
+        metadata: None,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    state.database.save_translation(&cache_entry).expect("Save cache entry");
+
+    // Query translation via engine
+    let res = state.translation_engine.translate("I wanna tell you about my hometown.", &opts)
+        .expect("Translate text");
+    assert_eq!(res.translated_text, "Tôi muốn kể cho bạn về quê hương tôi.");
+    assert_eq!(res.normalized_text, "I want to tell you about my hometown.");
+    assert!(res.cached);
+
+    // 3. Transcript translation
+    let session_id = Uuid::new_v4();
+    let (transcript, _, _) = create_sample_transcript(session_id);
+    state.database.save_transcript(&transcript).expect("Save transcript");
+
+    // Pre-cache sentence translations
+    let hash_s1 = speaking_core::translation::OpusMtEngine::compute_cache_hash(
+        "Hello world.",
+        "opus-mt-en-vi-int8",
+    );
+    let hash_s2 = speaking_core::translation::OpusMtEngine::compute_cache_hash(
+        "this is IELTS.",
+        "opus-mt-en-vi-int8",
+    );
+    state.database.save_translation(&speaking_core::models::translation::CachedTranslation {
+        source_hash: hash_s1,
+        source_text: "Hello world.".to_string(),
+        translated_text: "Chào thế giới.".to_string(),
+        model_name: "opus-mt-en-vi-int8".to_string(),
+        metadata: None,
+        created_at: Utc::now().to_rfc3339(),
+    }).expect("Save s1");
+    state.database.save_translation(&speaking_core::models::translation::CachedTranslation {
+        source_hash: hash_s2,
+        source_text: "this is IELTS.".to_string(),
+        translated_text: "đây là IELTS.".to_string(),
+        model_name: "opus-mt-en-vi-int8".to_string(),
+        metadata: None,
+        created_at: Utc::now().to_rfc3339(),
+    }).expect("Save s2");
+
+    // Translate entire transcript
+    let rows = vec![
+        (0, "Hello world.".to_string(), "Chào thế giới.".to_string()),
+        (1, "this is IELTS.".to_string(), "đây là IELTS.".to_string()),
+    ];
+    state.database.save_transcript_translations(&session_id.to_string(), &rows)
+        .expect("Save transcript translations");
+
+    let retrieved = state.database.get_transcript_translations(&session_id.to_string())
+        .expect("Get transcript translations");
+    assert_eq!(retrieved.len(), 2);
+    assert_eq!(retrieved[0].2, "Chào thế giới.");
+
+    // 4. Memory unload
+    state.translation_engine.unload();
+    state.resource_manager.on_translation_unloaded().await;
+    let final_status = state.resource_manager.get_memory_status().await;
+    assert!(!final_status.translation_loaded);
+
+    // 5. Clear translation cache
+    let cleared = state.database.clear_translation_cache().expect("Clear cache");
+    assert!(cleared >= 2);
+}
+

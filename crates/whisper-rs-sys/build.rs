@@ -192,6 +192,8 @@ fn main() {
 
     if cfg!(target_os = "windows") {
         config.cxxflag("/utf-8");
+        config.static_crt(false);
+        config.define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL");
         println!("cargo:rustc-link-lib=advapi32");
     }
 

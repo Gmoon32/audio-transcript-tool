@@ -12,6 +12,7 @@ pub mod transcript;
 pub mod storage;
 pub mod documents;
 pub mod jobs;
+pub mod translation;
 
 pub mod errors;
 pub mod models;
