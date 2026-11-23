@@ -1186,3 +1186,21 @@ pub async fn clear_translation_cache(
     state.database.clear_translation_cache().map_err(CommandError::from)
 }
 
+/// 24. `preload_translation_model`: Eagerly warms up OPUS-MT ONNX models into RAM ahead of time.
+#[tauri::command]
+pub async fn preload_translation_model(
+    state: State<'_, AppState>,
+) -> Result<bool, CommandError> {
+    let engine = state.translation_engine.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        engine.preload()
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
+
+    res.map_err(CommandError::from)?;
+    state.resource_manager.on_translation_loaded("opus-mt-en-vi-int8").await;
+    Ok(true)
+}
+
+
