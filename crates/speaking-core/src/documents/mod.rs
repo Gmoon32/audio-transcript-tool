@@ -7,7 +7,9 @@ pub mod validator;
 pub mod tests;
 
 use crate::errors::StorageError;
-use crate::models::documents::DocumentMetadata;
+use crate::models::documents::{
+    DocumentAnnotation, DocumentAnnotationInput, DocumentFormat, DocumentMetadata, DocumentRevision,
+};
 use crate::storage::cache::compute_sha256;
 use crate::storage::Database;
 use chrono::Utc;
@@ -92,6 +94,30 @@ impl DocumentManager {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "document".to_string());
+
+        let ext = path_ref
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        if let Some(ref e) = ext {
+            validator::validate_extension(e, &filename)?;
+        }
+
+        let file_meta = fs::metadata(path_ref).map_err(|e| {
+            StorageError::DocumentIo(std::io::Error::new(
+                e.kind(),
+                format!("Failed to stat source document '{}': {}", path_ref.display(), e),
+            ))
+        })?;
+
+        if file_meta.len() > validator::MAX_DOCUMENT_SIZE_BYTES as u64 {
+            return Err(StorageError::InvalidDocument(format!(
+                "Document '{}' exceeds maximum allowed size of 50 MB (got {:.2} MB).",
+                filename,
+                file_meta.len() as f64 / (1024.0 * 1024.0)
+            )));
+        }
 
         let bytes = fs::read(path_ref).map_err(|e| {
             StorageError::DocumentIo(std::io::Error::new(
@@ -199,6 +225,94 @@ impl DocumentManager {
     pub fn read_document_bytes(&self, id: Uuid) -> Result<Vec<u8>, StorageError> {
         let path = self.get_document_path(id)?;
         fs::read(&path).map_err(StorageError::DocumentIo)
+    }
+
+    /// Reads document text content (specifically for plain text .txt IELTS prompts).
+    pub fn read_document_text(&self, id: Uuid) -> Result<String, StorageError> {
+        let bytes = self.read_document_bytes(id)?;
+        String::from_utf8(bytes).map_err(|e| {
+            StorageError::InvalidDocument(format!("Document {} is not valid UTF-8 text: {}", id, e))
+        })
+    }
+
+    /// Saves updated text content to a document, recording a new revision and updating metadata.
+    pub fn save_document_text(
+        &self,
+        id: Uuid,
+        content: &str,
+        summary: Option<&str>,
+    ) -> Result<DocumentMetadata, StorageError> {
+        self.save_document_bytes(id, content.as_bytes(), summary)
+    }
+
+    /// Saves updated raw bytes to a document, recording a new revision and updating metadata.
+    pub fn save_document_bytes(
+        &self,
+        id: Uuid,
+        bytes: &[u8],
+        summary: Option<&str>,
+    ) -> Result<DocumentMetadata, StorageError> {
+        let mut meta = self.get_document_metadata(id)?;
+        let file_hash = compute_sha256(bytes);
+
+        // Safe atomic write to documents directory
+        let docs_dir = self.documents_dir();
+        fs::create_dir_all(&docs_dir)?;
+
+        let temp_filename = format!("{}.tmp", Uuid::new_v4());
+        let temp_path = docs_dir.join(&temp_filename);
+        let dest_path = docs_dir.join(&meta.stored_filename);
+
+        fs::write(&temp_path, bytes)?;
+        if let Err(_) = fs::rename(&temp_path, &dest_path) {
+            fs::copy(&temp_path, &dest_path)?;
+            let _ = fs::remove_file(&temp_path);
+        }
+
+        // Record revision history
+        let next_rev = self.db.get_latest_revision_number(id)? + 1;
+        let rev = DocumentRevision {
+            id: Uuid::new_v4(),
+            document_id: id,
+            revision_number: next_rev,
+            file_hash: file_hash.clone(),
+            file_size_bytes: bytes.len() as u64,
+            summary: summary.map(|s| s.to_string()),
+            created_at: Utc::now(),
+        };
+        self.db.save_document_revision(&rev)?;
+
+        // Update metadata
+        meta.file_hash = file_hash;
+        meta.file_size_bytes = bytes.len() as u64;
+        if meta.format == DocumentFormat::Txt {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                let lines = text.lines().count();
+                meta.page_count = Some((lines / 45).max(1));
+            }
+        }
+        self.db.save_document_metadata(&meta)?;
+
+        Ok(meta)
+    }
+
+    /// Saves or updates annotations for a document, returning the complete current list.
+    pub fn save_document_annotations(
+        &self,
+        doc_id: Uuid,
+        annotations: &[DocumentAnnotationInput],
+    ) -> Result<Vec<DocumentAnnotation>, StorageError> {
+        self.db.save_document_annotations(doc_id, annotations)
+    }
+
+    /// Retrieves all annotations for a document.
+    pub fn get_document_annotations(&self, doc_id: Uuid) -> Result<Vec<DocumentAnnotation>, StorageError> {
+        self.db.get_document_annotations(doc_id)
+    }
+
+    /// Deletes a document annotation by UUID.
+    pub fn delete_document_annotation(&self, id: Uuid) -> Result<(), StorageError> {
+        self.db.delete_document_annotation(id)
     }
 
     /// Deletes a document both from the filesystem and the database.

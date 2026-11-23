@@ -114,6 +114,54 @@ CREATE INDEX IF NOT EXISTS idx_documents_file_hash ON documents(file_hash);
     },
     Migration {
         version: 3,
+        description: "Document annotations, revisions, and cue card prompts",
+        sql: r#"
+-- Document annotations for PDF / document markups
+CREATE TABLE IF NOT EXISTS document_annotations (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    annotation_type TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+);
+
+-- Document revision history (tracks versions of edited documents)
+CREATE TABLE IF NOT EXISTS document_revisions (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    revision_number INTEGER NOT NULL,
+    file_hash TEXT NOT NULL,
+    file_size_bytes INTEGER NOT NULL,
+    summary TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+);
+
+-- IELTS Cue Card Prompts (Part 1, Part 2 cue cards, Part 3 follow-ups)
+CREATE TABLE IF NOT EXISTS cue_card_prompts (
+    id TEXT PRIMARY KEY,
+    document_id TEXT,
+    session_id TEXT,
+    part INTEGER NOT NULL,
+    topic TEXT NOT NULL,
+    cue_questions TEXT NOT NULL,
+    preparation_notes TEXT,
+    candidate_notes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_document_annotations_doc_id ON document_annotations(document_id);
+CREATE INDEX IF NOT EXISTS idx_document_revisions_doc_id ON document_revisions(document_id);
+CREATE INDEX IF NOT EXISTS idx_cue_card_prompts_doc_id ON cue_card_prompts(document_id);
+CREATE INDEX IF NOT EXISTS idx_cue_card_prompts_session_id ON cue_card_prompts(session_id);
+"#,
+    },
+    Migration {
+        version: 4,
         description: "Translation cache and transcript sentence translation tables",
         sql: r#"
 CREATE TABLE IF NOT EXISTS translation_cache (
