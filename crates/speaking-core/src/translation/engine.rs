@@ -35,6 +35,12 @@ pub trait TranslationEngine: Send + Sync {
             .map(|t| self.translate(t, options))
             .collect()
     }
+
+    /// Preloads and warms up model sessions into RAM ahead of time,
+    /// avoiding cold-start latency when user invokes translation.
+    fn preload(&self) -> Result<(), TranslationError> {
+        Ok(())
+    }
 }
 
 /// Internal struct holding the ONNX Runtime sessions for OPUS-MT.
@@ -99,6 +105,17 @@ impl OpusMtEngine {
         if let Ok(mut guard) = self.sessions.lock() {
             *guard = None;
         }
+    }
+
+    /// Eagerly preloads and warms up the ONNX sessions and tokenizer into RAM,
+    /// eliminating the 2-3s cold-start delay when the user triggers the first translation.
+    pub fn preload(&self) -> Result<(), TranslationError> {
+        self.ensure_loaded(self.intra_threads)
+    }
+
+    /// Alias for preload: warms up the engine so it is instantly ready.
+    pub fn warmup(&self) -> Result<(), TranslationError> {
+        self.preload()
     }
 
     /// Lazily loads the ONNX sessions and tokenizer if not already loaded.
@@ -470,6 +487,10 @@ impl TranslationEngine for OpusMtEngine {
             cached: false,
             idioms_detected,
         })
+    }
+
+    fn preload(&self) -> Result<(), TranslationError> {
+        self.preload()
     }
 }
 

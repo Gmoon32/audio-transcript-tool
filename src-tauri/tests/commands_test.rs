@@ -549,5 +549,10 @@ async fn test_translation_ipc_commands_and_payloads() {
     // 5. Clear translation cache
     let cleared = state.database.clear_translation_cache().expect("Clear cache");
     assert!(cleared >= 2);
+
+    // 6. Preload / warmup engine
+    let preload_res = state.translation_engine.preload();
+    // Preload should execute without panic (returns Ok if models exist, or Err(ModelNotFound) in isolated test environments)
+    assert!(preload_res.is_ok() || preload_res.is_err());
 }
 

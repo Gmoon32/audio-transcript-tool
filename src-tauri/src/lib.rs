@@ -34,6 +34,25 @@ pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<d
         }
     });
 
+    // 2. Pre-warm / preload OPUS-MT translation engine in background so it is instantly ready on startup
+    let translation_engine = state.translation_engine.clone();
+    let resource_manager = state.resource_manager.clone();
+    tauri::async_runtime::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            translation_engine.preload()
+        })
+        .await;
+
+        if let Ok(Ok(())) = res {
+            resource_manager.on_translation_loaded("opus-mt-en-vi-int8").await;
+            #[cfg(debug_assertions)]
+            eprintln!("[speaking-core] OPUS-MT translation engine preloaded and warm in RAM, ready for instant translation.");
+        } else if let Ok(Err(_err)) = res {
+            #[cfg(debug_assertions)]
+            eprintln!("[speaking-core] OPUS-MT background preload note: {}", _err);
+        }
+    });
+
     Ok(())
 }
 
@@ -85,6 +104,7 @@ pub fn run() {
             commands::unload_transcription_model,
             commands::get_model_status,
             commands::clear_translation_cache,
+            commands::preload_translation_model,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
