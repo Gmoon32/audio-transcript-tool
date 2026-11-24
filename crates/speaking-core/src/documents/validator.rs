@@ -188,18 +188,40 @@ pub fn sanitize_filename(original: &str) -> String {
         sanitized = "document".to_string();
     }
 
-    // Cap length at 96 characters while preserving extension
+    // Cap length at 96 UTF-8 bytes while preserving extension and valid char boundaries
     if sanitized.len() > 96 {
         if let Some(dot_idx) = sanitized.rfind('.') {
             let ext = &sanitized[dot_idx..];
-            let stem = &sanitized[..dot_idx.min(90)];
-            sanitized = format!("{}{}", stem, ext);
+            let stem_slice = &sanitized[..dot_idx];
+            let max_stem_bytes = 96usize.saturating_sub(ext.len()).min(90);
+            let stem = truncate_utf8_bytes(stem_slice, max_stem_bytes);
+            if stem.is_empty() {
+                sanitized = format!("doc{}", truncate_utf8_bytes(ext, 93));
+            } else {
+                sanitized = format!("{}{}", stem, ext);
+            }
         } else {
-            sanitized.truncate(96);
+            sanitized = truncate_utf8_bytes(&sanitized, 96).to_string();
         }
     }
 
     sanitized
+}
+
+/// Truncates a UTF-8 string slice to at most `max_bytes` bytes without ever splitting a character.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
 }
 
 /// Inspects bytes of a ZIP archive for DOCX / OpenXML markers.
@@ -305,4 +327,34 @@ fn is_pdf_delimiter_or_whitespace(b: u8) -> bool {
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_filename_long_vietnamese_nfc_and_nfd_no_panic() {
+        // Reproduces >100-char Vietnamese NFC filename where byte index 90 lands mid-char ('ố')
+        let long_nfc = "ĐỀ THI THỬ IELTS LISTENING QUÝ IV NĂM 2026 SỐ 11 — CÁC BÀI TẬP NGHE NÂNG CAO CÓ ĐÁP ÁN CHI TIẾT SỐ 01.docx";
+        assert!(long_nfc.len() > 96);
+        let sanitized_nfc = sanitize_filename(long_nfc);
+        assert!(sanitized_nfc.len() <= 96, "sanitized NFC len {} > 96", sanitized_nfc.len());
+        assert!(sanitized_nfc.ends_with(".docx"), "extension lost: {}", sanitized_nfc);
+        assert!(sanitized_nfc.is_char_boundary(sanitized_nfc.len()));
+
+        // NFD decomposed Vietnamese filename (combining diacritics like U+0301, U+0302, U+0323)
+        let long_nfd = "IELTS LISTENING QUY\u{0301} IV 2026 TEST 11 — BA\u{0300}I TA\u{0323}\u{0302}P LUYE\u{0323}\u{0302}N NGHE HO\u{0323}C THUA\u{0323}\u{0302}T NA\u{0302}NG CAO SO\u{0302}\u{0301} 11.docx";
+        assert!(long_nfd.len() > 96);
+        let sanitized_nfd = sanitize_filename(long_nfd);
+        assert!(sanitized_nfd.len() <= 96, "sanitized NFD len {} > 96", sanitized_nfd.len());
+        assert!(sanitized_nfd.ends_with(".docx"), "extension lost: {}", sanitized_nfd);
+
+        // Long Vietnamese filename WITHOUT extension (previously panicked at sanitized.truncate(96))
+        let long_no_ext = "ĐỀ THI THỬ IELTS LISTENING QUÝ IV NĂM 2026 SỐ 11 CÁC BÀI TẬP NGHE NÂNG CAO CÓ ĐÁP ÁN CHI TIẾT SỐ 01";
+        assert!(long_no_ext.len() > 96);
+        let sanitized_no_ext = sanitize_filename(long_no_ext);
+        assert!(sanitized_no_ext.len() <= 96);
+        assert!(!sanitized_no_ext.is_empty());
+    }
 }

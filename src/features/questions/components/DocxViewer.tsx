@@ -1,18 +1,103 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { renderAsync } from 'docx-preview';
+import { AlertTriangle } from 'lucide-react';
 
 interface DocxViewerProps {
   documentId: string;
   data: Uint8Array;
   zoom: number;
-  onExtractToEditor?: () => void;
 }
 
-export const DocxViewer: React.FC<DocxViewerProps> = ({
-  data,
-  zoom,
-  onExtractToEditor,
-}) => {
+const DOCX_FLOW_STYLES = `
+.docx-flow-root {
+  font-size: 14px;
+  line-height: 1.65;
+  color: #1D1C1A;
+  font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif !important;
+}
+.docx-flow-root section.docx {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-height: auto !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif !important;
+}
+.docx-flow-root header,
+.docx-flow-root footer {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  min-height: auto !important;
+}
+.docx-flow-root * {
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+.docx-flow-root p,
+.docx-flow-root li,
+.docx-flow-root td,
+.docx-flow-root th,
+.docx-flow-root span {
+  font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif !important;
+  overflow-wrap: break-word !important;
+  word-break: normal !important;
+  white-space: normal !important;
+}
+.docx-flow-root p,
+.docx-flow-root li {
+  margin-top: 0.25em !important;
+  margin-bottom: 0.4em !important;
+  line-height: 1.65 !important;
+}
+.docx-flow-root p:has(> strong:only-child),
+.docx-flow-root h1,
+.docx-flow-root h2,
+.docx-flow-root h3 {
+  margin-top: 0.85em !important;
+  margin-bottom: 0.4em !important;
+}
+.docx-flow-root table {
+  width: 100% !important;
+  border-collapse: collapse;
+  display: block;
+  overflow-x: auto;
+}
+.docx-flow-root p:has(img) {
+  height: auto !important;
+  min-height: 0 !important;
+  margin-left: 0 !important;
+  text-indent: 0 !important;
+}
+.docx-flow-root div:has(img),
+.docx-flow-root span:has(img) {
+  width: 100% !important;
+  height: auto !important;
+  min-height: 0 !important;
+  display: block !important;
+  float: none !important;
+  position: static !important;
+  left: auto !important;
+  top: auto !important;
+  max-width: 100% !important;
+  margin: 0 !important;
+}
+.docx-flow-root img {
+  width: auto !important;
+  height: auto !important;
+  max-width: 100% !important;
+  position: static !important;
+  left: auto !important;
+  top: auto !important;
+  display: block;
+  margin: 14px auto !important;
+  border-radius: 8px;
+  border: 1px solid #E4E0D8;
+}
+`;
+
+export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -26,13 +111,19 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
       if (!containerRef.current) return;
       containerRef.current.innerHTML = '';
 
+      if (!data || data.byteLength === 0) {
+        setError('DOCX file is empty (0 bytes) or unreadable.');
+        setLoading(false);
+        return;
+      }
+
       try {
         const bufferCopy = data.slice().buffer;
         await renderAsync(bufferCopy, containerRef.current, undefined, {
           inWrapper: false,
-          ignoreWidth: false,
-          ignoreHeight: false,
-          breakPages: true,
+          ignoreWidth: true,
+          ignoreHeight: true,
+          breakPages: false,
           renderHeaders: true,
           renderFooters: true,
         });
@@ -57,51 +148,46 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
     };
   }, [data]);
 
+  const zoomRatio = zoom > 0 ? zoom : 1;
+
   return (
-    <div className="flex flex-col h-full bg-zinc-100 overflow-hidden">
-      {/* Action banner */}
-      <div className="flex items-center justify-between border-b border-zinc-200 bg-white px-4 py-2 text-xs">
-        <span className="text-zinc-600 font-medium">
-          Microsoft Word Document Preview
-        </span>
-        {onExtractToEditor && (
-          <button
-            type="button"
-            onClick={onExtractToEditor}
-            className="rounded bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 border border-indigo-200 shadow-xs transition-colors"
-          >
-            Extract to Cue Card Editor ✍️
-          </button>
-        )}
-      </div>
+    <div className="h-full overflow-auto bg-[#F4F2ED] p-4 sm:p-6">
+      <style>{DOCX_FLOW_STYLES}</style>
 
       {loading && (
-        <div className="flex flex-col items-center justify-center p-12 text-zinc-500">
-          <div className="h-7 w-7 animate-spin rounded-full border-2 border-zinc-400 border-t-zinc-800 mb-3" />
-          <p className="text-xs font-medium">Parsing DOCX layout & styles...</p>
+        <div className="flex h-full flex-col items-center justify-center p-12 text-[#5C5852]">
+          <div className="mb-3 h-6 w-6 animate-spin rounded-full border-2 border-[#E4E0D8] border-t-[#E05A3A]" />
+          <p className="text-[13px] font-medium">Loading Word document...</p>
         </div>
       )}
 
       {error && (
-        <div className="m-4 rounded-lg border border-red-200 bg-red-50 p-4 text-center text-red-700">
-          <p className="font-semibold text-sm">DOCX Render Error</p>
-          <p className="mt-1 text-xs">{error}</p>
+        <div className="flex h-full items-center justify-center p-4">
+          <div className="max-w-md rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-5 text-center">
+            <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-lg border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B]">
+              <AlertTriangle className="h-4 w-4" strokeWidth={1.75} />
+            </div>
+            <p className="text-[14px] font-semibold text-[#1D1C1A]">Unable to display DOCX</p>
+            <p className="mt-1 text-[13px] leading-relaxed text-[#C93B2B]">{error}</p>
+          </div>
         </div>
       )}
 
-      {/* Render Target Container */}
-      <div className="flex-1 overflow-auto p-6 flex justify-center items-start">
+      {!error && (
         <div
-          style={{
-            transform: `scale(${zoom})`,
-            transformOrigin: 'top center',
-            transition: 'transform 0.15s ease-out',
-          }}
-          className="shadow-md ring-1 ring-zinc-300 bg-white min-w-[500px] max-w-[850px] p-8 rounded-sm"
+          className={`mx-auto w-full max-w-[760px] overflow-hidden rounded-xl border border-[#E4E0D8] bg-[#FFFFFF] p-5 shadow-[0_1px_2px_rgba(29,28,26,0.04)] sm:p-7 ${
+            loading ? 'hidden' : 'block'
+          }`}
         >
-          <div ref={containerRef} className="prose max-w-none text-zinc-900" />
+          <div
+            ref={containerRef}
+            style={zoomRatio !== 1 ? { zoom: zoomRatio } : undefined}
+            className="docx-flow-root w-full"
+          />
         </div>
-      </div>
+      )}
     </div>
   );
 };
+
+export default DocxViewer;

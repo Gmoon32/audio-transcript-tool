@@ -1,24 +1,30 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "IELTS Speaking Studio",
+  "productName": "IELTS Listening Studio",
   "version": "0.1.0",
-  "identifier": "com.ieltsspeakingstudio.client",
+  "identifier": "com.ieltslisteningstudio.client",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "npm run dev:web -- --port 1422",
+    "devUrl": "http://localhost:1422",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
-        "title": "IELTS Speaking Studio",
-        "width": 800,
-        "height": 600
+        "title": "IELTS Listening Studio",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 620
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
     }
   },
   "bundle": {

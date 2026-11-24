@@ -157,9 +157,11 @@ Ensure you have the following tools installed on your operating system:
 
 3. **Run the application in development mode**:
    ```bash
-   npm run tauri dev
+   npm run dev
    ```
-   *This starts Vite on `http://localhost:1420` and launches the native Tauri window with hot reload enabled.*
+   This launches the Tauri desktop window with hot reload on port 1422. Test transcription and translation in that window. Run `npm run dev:web` for the UI-only browser preview on port 1420.
+
+   For offline inference, place `ggml-tiny.en.bin` or `ggml-base.en.bin` under `models/`. Place the OPUS-MT EN–VI tokenizer and three quantized ONNX files together under `models/opus-mt-en-vi/`. On Windows, `%APPDATA%\com.ieltslisteningstudio.client\models` is also searched.
 
 ---
 
