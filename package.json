@@ -1,10 +1,11 @@
 {
-  "name": "ielts-speaking-studio",
+  "name": "ielts-listening-studio",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "tauri dev",
+    "dev:web": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
@@ -15,6 +16,7 @@
     "@tauri-apps/plugin-fs": "^2.7.1",
     "@tauri-apps/plugin-sql": "^2.6.0",
     "docx-preview": "^0.4.1",
+    "lucide-react": "^1.78.0",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

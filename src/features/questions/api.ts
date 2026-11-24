@@ -1,104 +1,66 @@
 /**
- * Tauri 2 IPC client for IELTS Question Documents, Annotations, and Revisions.
+ * Tauri 2 IPC client for IELTS Listening Question Documents, Annotations, and Revisions.
+ * Normalizes Rust snake_case / camelCase payloads and throws explicit errors when desktop
+ * backend operations are unavailable outside Tauri.
  */
 
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type {
-  CueCardPrompt,
   DocumentAnnotation,
   DocumentAnnotationInput,
+  DocumentFormat,
   DocumentMetadata,
 } from './types';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export class BackendUnavailableError extends Error {
+  constructor(message = 'This operation requires the Tauri desktop runtime.') {
+    super(message);
+    this.name = 'BackendUnavailableError';
+  }
+}
+
+export const isValidUuid = (value?: string | null): value is string =>
+  typeof value === 'string' && UUID_REGEX.test(value);
 
 export const isTauriEnvironment = (): boolean => {
   return isTauri();
 };
 
-/**
- * Reads binary content of a stored document.
- * Returns Uint8Array ready for pdfjs-dist or docx-preview.
- */
-export async function readDocumentContent(documentId: string): Promise<Uint8Array> {
-  if (!isTauri()) {
-    console.warn('[IPC] Running outside Tauri environment. Using fallback buffer.');
-    return new TextEncoder().encode(DEFAULT_MOCK_TXT_CONTENT);
-  }
+// ---------------------------------------------------------------------------
+// Wire Normalization Helpers (Rust snake_case <-> camelCase <-> TS Types)
+// ---------------------------------------------------------------------------
 
-  const rawBytes = await invoke<number[] | Uint8Array>('read_document_content', {
-    documentId,
-  });
-
-  if (rawBytes instanceof Uint8Array) {
-    return rawBytes;
-  }
-  return new Uint8Array(rawBytes);
+interface RawDocumentPayload {
+  id: string;
+  sessionId?: string | null;
+  session_id?: string | null;
+  originalFilename?: string;
+  original_filename?: string;
+  fileName?: string;
+  file_name?: string;
+  storedFilename?: string;
+  stored_filename?: string;
+  storagePath?: string;
+  storage_path?: string;
+  mimeType?: string;
+  mime_type?: string;
+  format?: string;
+  fileType?: string;
+  file_type?: string;
+  fileSizeBytes?: number;
+  file_size_bytes?: number;
+  fileHash?: string;
+  file_hash?: string;
+  pageCount?: number | null;
+  page_count?: number | null;
+  createdAt?: string;
+  created_at?: string;
+  updatedAt?: string | null;
+  updated_at?: string | null;
 }
 
-/**
- * Reads plain text content of a stored TXT or document prompt.
- */
-export async function readDocumentText(documentId: string): Promise<string> {
-  if (!isTauri()) {
-    return DEFAULT_MOCK_TXT_CONTENT;
-  }
-
-  return await invoke<string>('read_document_text', {
-    documentId,
-  });
-}
-
-/**
- * Saves edited plain text for a document (TXT or editable prompt).
- */
-export async function saveDocumentText(
-  documentId: string,
-  content: string,
-  summary?: string,
-): Promise<DocumentMetadata> {
-  if (!isTauri()) {
-    console.log('[Mock IPC] Saved text for document:', documentId);
-    return {
-      ...DEFAULT_MOCK_DOCUMENT,
-      id: documentId,
-      updatedAt: new Date().toISOString(),
-    };
-  }
-
-  return await invoke<DocumentMetadata>('save_document_text', {
-    documentId,
-    content,
-    summary,
-  });
-}
-
-/**
- * Saves modified binary bytes for a document (e.g. baked PDF with annotations).
- */
-export async function saveDocumentBytes(
-  documentId: string,
-  bytes: Uint8Array | number[],
-  summary?: string,
-): Promise<DocumentMetadata> {
-  const byteArr = bytes instanceof Uint8Array ? Array.from(bytes) : bytes;
-
-  if (!isTauri()) {
-    console.log('[Mock IPC] Saved binary bytes for document:', documentId, byteArr.length);
-    return {
-      ...DEFAULT_MOCK_DOCUMENT,
-      id: documentId,
-      fileSizeBytes: byteArr.length,
-      updatedAt: new Date().toISOString(),
-    };
-  }
-
-  return await invoke<DocumentMetadata>('save_document_bytes', {
-    documentId,
-    bytes: byteArr,
-    summary,
-  });
-}
-
-// Backend Raw Model Wire Types
 interface RawDocumentAnnotation {
   id: string;
   document_id?: string;
@@ -115,13 +77,207 @@ interface RawDocumentAnnotation {
   updatedAt?: string;
 }
 
+function normalizeDocumentFormat(rawFormat?: string, filename?: string): DocumentFormat {
+  const candidate = (rawFormat || '').trim().toLowerCase();
+  if (candidate === 'pdf') return 'Pdf';
+  if (candidate === 'docx') return 'Docx';
+  if (candidate === 'txt' || candidate === 'text' || candidate === 'md') return 'Txt';
+
+  const lowerName = (filename || '').toLowerCase();
+  if (lowerName.endsWith('.pdf')) return 'Pdf';
+  if (lowerName.endsWith('.docx')) return 'Docx';
+  if (lowerName.endsWith('.txt') || lowerName.endsWith('.text') || lowerName.endsWith('.md')) {
+    return 'Txt';
+  }
+  return 'Unknown';
+}
+
+function defaultMimeForFormat(format: DocumentFormat): string {
+  switch (format) {
+    case 'Pdf':
+    case 'pdf':
+      return 'application/pdf';
+    case 'Docx':
+    case 'docx':
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    case 'Txt':
+    case 'txt':
+      return 'text/plain';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+export function normalizeDocumentMetadata(
+  raw: RawDocumentPayload,
+  fallbackSessionId?: string | null,
+): DocumentMetadata {
+  const originalFilename =
+    raw.originalFilename ??
+    raw.original_filename ??
+    raw.fileName ??
+    raw.file_name ??
+    'Untitled_Document';
+
+  const storedFilename =
+    raw.storedFilename ??
+    raw.stored_filename ??
+    raw.storagePath ??
+    raw.storage_path ??
+    originalFilename;
+
+  const format = normalizeDocumentFormat(
+    raw.format ?? raw.fileType ?? raw.file_type,
+    originalFilename,
+  );
+
+  return {
+    id: raw.id,
+    sessionId: raw.sessionId ?? raw.session_id ?? fallbackSessionId ?? null,
+    originalFilename,
+    storedFilename,
+    mimeType: raw.mimeType ?? raw.mime_type ?? defaultMimeForFormat(format),
+    format,
+    fileSizeBytes: raw.fileSizeBytes ?? raw.file_size_bytes ?? 0,
+    fileHash: raw.fileHash ?? raw.file_hash ?? '',
+    pageCount: raw.pageCount ?? raw.page_count ?? null,
+    createdAt: raw.createdAt ?? raw.created_at ?? new Date().toISOString(),
+    updatedAt: raw.updatedAt ?? raw.updated_at ?? null,
+  };
+}
+
+function normalizeDocumentAnnotation(
+  raw: RawDocumentAnnotation,
+  fallbackDocumentId: string,
+): DocumentAnnotation {
+  let extraData: {
+    color?: string;
+    geometry?: DocumentAnnotation['geometry'];
+    contentText?: string;
+    author?: string;
+  } = {};
+
+  const rawDataJson = raw.dataJson ?? raw.data_json;
+  if (rawDataJson) {
+    try {
+      extraData = JSON.parse(rawDataJson);
+    } catch {
+      // Fallback for invalid JSON payload
+    }
+  }
+
+  return {
+    id: raw.id,
+    documentId: raw.documentId ?? raw.document_id ?? fallbackDocumentId,
+    pageNumber: raw.pageNumber ?? raw.page_number ?? 1,
+    annotationType: (raw.annotationType ??
+      raw.annotation_type ??
+      'Highlight') as DocumentAnnotation['annotationType'],
+    color: extraData.color || '#fef08a',
+    geometry: extraData.geometry || {},
+    contentText: extraData.contentText,
+    author: extraData.author,
+    createdAt: raw.createdAt ?? raw.created_at ?? new Date().toISOString(),
+    updatedAt: raw.updatedAt ?? raw.updated_at,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Document Content & Metadata IPC Functions
+// ---------------------------------------------------------------------------
+
+/**
+ * Reads binary content of a stored document.
+ * Returns Uint8Array ready for pdfjs-dist or docx-preview.
+ */
+export async function readDocumentContent(documentId: string): Promise<Uint8Array> {
+  if (!isTauri()) {
+    throw new BackendUnavailableError('Reading stored documents requires the Tauri desktop app.');
+  }
+  if (!isValidUuid(documentId)) {
+    throw new Error('Invalid document identifier.');
+  }
+
+  const rawBytes = await invoke<number[] | Uint8Array>('read_document_content', {
+    documentId,
+  });
+
+  if (rawBytes instanceof Uint8Array) {
+    return rawBytes;
+  }
+  return new Uint8Array(rawBytes);
+}
+
+/**
+ * Reads plain text content of a stored TXT document.
+ */
+export async function readDocumentText(documentId: string): Promise<string> {
+  if (!isTauri()) {
+    throw new BackendUnavailableError('Reading stored text documents requires the Tauri desktop app.');
+  }
+  if (!isValidUuid(documentId)) {
+    throw new Error('Invalid document identifier.');
+  }
+
+  return await invoke<string>('read_document_text', {
+    documentId,
+  });
+}
+
+/**
+ * Saves edited plain text for a stored document.
+ */
+export async function saveDocumentText(
+  documentId: string,
+  content: string,
+  summary?: string,
+): Promise<DocumentMetadata> {
+  if (!isTauri()) {
+    throw new BackendUnavailableError('Saving document revisions requires the Tauri desktop app.');
+  }
+  if (!isValidUuid(documentId)) {
+    throw new Error('Invalid document identifier.');
+  }
+
+  const raw = await invoke<RawDocumentPayload>('save_document_text', {
+    documentId,
+    content,
+    summary,
+  });
+  return normalizeDocumentMetadata(raw);
+}
+
+/**
+ * Saves modified binary bytes for a stored document.
+ */
+export async function saveDocumentBytes(
+  documentId: string,
+  bytes: Uint8Array | number[],
+  summary?: string,
+): Promise<DocumentMetadata> {
+  if (!isTauri()) {
+    throw new BackendUnavailableError('Saving binary documents requires the Tauri desktop app.');
+  }
+  if (!isValidUuid(documentId)) {
+    throw new Error('Invalid document identifier.');
+  }
+
+  const byteArr = bytes instanceof Uint8Array ? Array.from(bytes) : bytes;
+  const raw = await invoke<RawDocumentPayload>('save_document_bytes', {
+    documentId,
+    bytes: byteArr,
+    summary,
+  });
+  return normalizeDocumentMetadata(raw);
+}
+
 /**
  * Retrieves persisted visual annotations for a document.
  */
 export async function getDocumentAnnotations(
   documentId: string,
 ): Promise<DocumentAnnotation[]> {
-  if (!isTauri()) {
+  if (!isTauri() || !isValidUuid(documentId)) {
     return [];
   }
 
@@ -129,36 +285,7 @@ export async function getDocumentAnnotations(
     documentId,
   });
 
-  return (rawList || []).map((raw) => {
-    let extraData: {
-      color?: string;
-      geometry?: DocumentAnnotation['geometry'];
-      contentText?: string;
-      author?: string;
-    } = {};
-
-    const rawDataJson = raw.dataJson || raw.data_json;
-    if (rawDataJson) {
-      try {
-        extraData = JSON.parse(rawDataJson);
-      } catch {
-        // Fallback for invalid JSON
-      }
-    }
-
-    return {
-      id: raw.id,
-      documentId: raw.documentId || raw.document_id || documentId,
-      pageNumber: raw.pageNumber ?? raw.page_number ?? 1,
-      annotationType: (raw.annotationType || raw.annotation_type || 'Highlight') as DocumentAnnotation['annotationType'],
-      color: extraData.color || '#fef08a',
-      geometry: extraData.geometry || {},
-      contentText: extraData.contentText,
-      author: extraData.author,
-      createdAt: raw.createdAt || raw.created_at || new Date().toISOString(),
-      updatedAt: raw.updatedAt || raw.updated_at,
-    };
-  });
+  return (rawList || []).map((raw) => normalizeDocumentAnnotation(raw, documentId));
 }
 
 /**
@@ -169,16 +296,19 @@ export async function saveDocumentAnnotations(
   annotations: DocumentAnnotationInput[],
 ): Promise<DocumentAnnotation[]> {
   if (!isTauri()) {
-    console.log('[Mock IPC] Saved annotations for document:', documentId, annotations);
-    return [];
+    throw new BackendUnavailableError('Saving annotations requires the Tauri desktop app.');
+  }
+  if (!isValidUuid(documentId)) {
+    throw new Error('Invalid document identifier.');
   }
 
+  // Rust `DocumentAnnotationInput` uses default serde snake_case fields
   const wirePayload = annotations.map((a) => ({
-    id: a.id || null,
-    documentId: documentId,
-    pageNumber: a.pageNumber,
-    annotationType: a.annotationType,
-    dataJson: JSON.stringify({
+    id: isValidUuid(a.id) ? a.id : null,
+    document_id: documentId,
+    page_number: a.pageNumber,
+    annotation_type: a.annotationType,
+    data_json: JSON.stringify({
       color: a.color,
       geometry: a.geometry,
       contentText: a.contentText,
@@ -191,36 +321,7 @@ export async function saveDocumentAnnotations(
     annotations: wirePayload,
   });
 
-  return (savedRaw || []).map((raw) => {
-    let extraData: {
-      color?: string;
-      geometry?: DocumentAnnotation['geometry'];
-      contentText?: string;
-      author?: string;
-    } = {};
-
-    const rawDataJson = raw.dataJson || raw.data_json;
-    if (rawDataJson) {
-      try {
-        extraData = JSON.parse(rawDataJson);
-      } catch {
-        // Ignore
-      }
-    }
-
-    return {
-      id: raw.id,
-      documentId: raw.documentId || raw.document_id || documentId,
-      pageNumber: raw.pageNumber ?? raw.page_number ?? 1,
-      annotationType: (raw.annotationType || raw.annotation_type || 'Highlight') as DocumentAnnotation['annotationType'],
-      color: extraData.color || '#fef08a',
-      geometry: extraData.geometry || {},
-      contentText: extraData.contentText,
-      author: extraData.author,
-      createdAt: raw.createdAt || raw.created_at || new Date().toISOString(),
-      updatedAt: raw.updatedAt || raw.updated_at,
-    };
-  });
+  return (savedRaw || []).map((raw) => normalizeDocumentAnnotation(raw, documentId));
 }
 
 /**
@@ -228,57 +329,97 @@ export async function saveDocumentAnnotations(
  */
 export async function importDocument(
   filePath: string,
-  sessionId?: string,
+  sessionId?: string | null,
 ): Promise<DocumentMetadata> {
   if (!isTauri()) {
-    const filename = filePath.split(/[/\\]/).pop() || 'imported_document.txt';
-    const format = filename.endsWith('.pdf')
-      ? 'Pdf'
-      : filename.endsWith('.docx')
-        ? 'Docx'
-        : 'Txt';
-
-    return {
-      id: `mock-doc-${Date.now()}`,
-      sessionId: sessionId || null,
-      originalFilename: filename,
-      storedFilename: `mock_${Date.now()}_${filename}`,
-      mimeType: format === 'Pdf' ? 'application/pdf' : format === 'Docx' ? 'application/vnd.openxmlformats' : 'text/plain',
-      format,
-      fileSizeBytes: 2048,
-      fileHash: 'mock-hash',
-      pageCount: format === 'Pdf' ? 2 : 1,
-      createdAt: new Date().toISOString(),
-    };
+    throw new BackendUnavailableError('Importing documents by filesystem path requires the Tauri desktop app.');
   }
 
-  return await invoke<DocumentMetadata>('import_document', {
+  const validSessionId = isValidUuid(sessionId) ? sessionId : null;
+  const raw = await invoke<RawDocumentPayload>('import_document', {
     filePath,
-    sessionId: sessionId || null,
+    sessionId: validSessionId,
   });
+
+  return normalizeDocumentMetadata(raw, validSessionId);
+}
+
+/**
+ * Imports a question document via Tauri v2 raw binary IPC (for <input type="file"> and drag-drop).
+ */
+export async function importDocumentBytes(
+  file: File,
+  sessionId?: string | null,
+): Promise<DocumentMetadata> {
+  if (!isTauri()) {
+    throw new BackendUnavailableError(
+      'Persisting imported documents requires the Tauri desktop app.',
+    );
+  }
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const validSessionId = isValidUuid(sessionId) ? sessionId : null;
+  const headers: Record<string, string> = {
+    'x-file-name': encodeURIComponent(file.name),
+  };
+  if (validSessionId) {
+    headers['x-session-id'] = validSessionId;
+  }
+
+  const raw = await invoke<RawDocumentPayload>('import_document_bytes', bytes, {
+    headers,
+  });
+
+  return normalizeDocumentMetadata(raw, validSessionId);
+}
+
+/**
+ * Attaches an already-imported document to a learning session in SQLite storage.
+ */
+export async function attachDocumentToSession(
+  documentId: string,
+  sessionId: string,
+): Promise<DocumentMetadata> {
+  if (!isTauri()) {
+    throw new BackendUnavailableError(
+      'Attaching documents to a session requires the Tauri desktop app.',
+    );
+  }
+  if (!isValidUuid(documentId) || !isValidUuid(sessionId)) {
+    throw new Error('Invalid document or session identifier.');
+  }
+
+  const raw = await invoke<RawDocumentPayload>('attach_document_to_session', {
+    documentId,
+    sessionId,
+  });
+
+  return normalizeDocumentMetadata(raw, sessionId);
 }
 
 /**
  * Lists all documents associated with a learning session.
+ * Always returns [] outside Tauri (zero mock data).
  */
 export async function listDocumentsForSession(
-  sessionId: string,
+  sessionId?: string | null,
 ): Promise<DocumentMetadata[]> {
-  if (!isTauri()) {
-    return [DEFAULT_MOCK_DOCUMENT];
+  if (!isTauri() || !isValidUuid(sessionId)) {
+    return [];
   }
 
-  return await invoke<DocumentMetadata[]>('list_documents_for_session', {
+  const rawDocs = await invoke<RawDocumentPayload[]>('list_documents_for_session', {
     sessionId,
   });
+
+  return (rawDocs || []).map((raw) => normalizeDocumentMetadata(raw, sessionId));
 }
 
 /**
  * Deletes a stored question document.
  */
 export async function deleteDocument(documentId: string): Promise<void> {
-  if (!isTauri()) {
-    console.log('[Mock IPC] Deleted document:', documentId);
+  if (!isTauri() || !isValidUuid(documentId)) {
     return;
   }
 
@@ -286,52 +427,3 @@ export async function deleteDocument(documentId: string): Promise<void> {
     documentId,
   });
 }
-
-// ---------------------------------------------------------------------------
-// Fallback Sample Data for Web Preview & Test Fixtures
-// ---------------------------------------------------------------------------
-
-export const DEFAULT_MOCK_TXT_CONTENT = `IELTS SPEAKING PART 2 — CUE CARD
-
-Topic: Describe an impressive work of art (such as a painting or sculpture) that you have seen.
-
-You should say:
-  • Where and when you saw this work of art
-  • What it looked like
-  • What you know about the artist or background
-  • And explain why you found it particularly impressive or memorable.
-
----
-Part 3 Discussion Follow-up Questions:
-1. Why do you think people enjoy visiting art galleries and museums?
-2. How important is it for children to learn arts and crafts at school?
-3. Do you think modern digital art will replace traditional physical paintings?
-`;
-
-export const DEFAULT_MOCK_DOCUMENT: DocumentMetadata = {
-  id: 'demo-cue-card-1',
-  sessionId: 'default-session',
-  originalFilename: 'IELTS_Part2_CueCard_Art.txt',
-  storedFilename: 'demo_IELTS_Part2_CueCard_Art.txt',
-  mimeType: 'text/plain',
-  format: 'Txt',
-  fileSizeBytes: 624,
-  fileHash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-  pageCount: 1,
-  createdAt: new Date().toISOString(),
-  updatedAt: null,
-};
-
-export const SAMPLE_CUE_CARD: CueCardPrompt = {
-  id: 'cue-card-art-1',
-  partType: 'Part2',
-  topicTitle: 'An Impressive Work of Art',
-  promptText: 'Describe an impressive work of art (such as a painting or sculpture) that you have seen.',
-  bulletPoints: [
-    'Where and when you saw this work of art',
-    'What it looked like',
-    'What you know about the artist or background',
-    'Explain why you found it particularly impressive or memorable',
-  ],
-  notesText: '• Starry Night by Vincent van Gogh\n• MoMA (New York, 2023)\n• Swirling night sky, vibrant yellows and deep blues\n• Expresses deep emotional turmoil yet peaceful contemplation',
-};

@@ -1,9 +1,11 @@
 use chrono::Utc;
 use ielts_speaking_studio_lib::commands::{
-    resolve_transcript_inner, CommandError, ExportTranscriptResponse, FullScriptResponse,
-    FullScriptSentencePayload, ImportAudioResponse, ImportDocumentResponse,
-    StartTranscriptionResponse, TimelineBlockPayload, TimelineResponse,
-    TimelineWordPayload, TranscriptionStatusResponse, WordAtTimeResponse,
+    attach_document_to_session_inner, import_audio_bytes_inner, import_document_bytes_inner,
+    percent_decode_utf8, resolve_transcript_inner, start_transcription_with_model_dirs,
+    CommandError, ExportTranscriptResponse, FullScriptResponse, FullScriptSentencePayload,
+    ImportAudioBytesResponse, ImportAudioResponse, ImportDocumentResponse,
+    StartTranscriptionResponse, TimelineBlockPayload, TimelineResponse, TimelineWordPayload,
+    TranscriptionStatusResponse, WordAtTimeResponse,
 };
 use ielts_speaking_studio_lib::events::{
     TranscriptionProgressPayload, TranscriptionStateChangedPayload, EVENT_TRANSCRIPTION_PROGRESS,
@@ -554,5 +556,264 @@ async fn test_translation_ipc_commands_and_payloads() {
     let preload_res = state.translation_engine.preload();
     // Preload should execute without panic (returns Ok if models exist, or Err(ModelNotFound) in isolated test environments)
     assert!(preload_res.is_ok() || preload_res.is_err());
+}
+
+/// Generates a minimal valid 16-bit PCM mono WAV buffer at 16kHz for testing.
+fn build_minimal_wav(sample_rate: u32, duration_ms: u32) -> Vec<u8> {
+    let num_samples = (sample_rate as u64 * duration_ms as u64 / 1000) as usize;
+    let data_bytes = (num_samples * 2) as u32;
+    let file_size_minus_8 = 36 + data_bytes;
+
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&file_size_minus_8.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    buf.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // Byte rate
+    buf.extend_from_slice(&2u16.to_le_bytes()); // Block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+
+    // Gentle low-amplitude sine wave so frames are non-zero valid PCM
+    for i in 0..num_samples {
+        let t = i as f32 / sample_rate as f32;
+        let sample = ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16;
+        buf.extend_from_slice(&sample.to_le_bytes());
+    }
+    buf
+}
+
+#[tokio::test]
+async fn test_import_audio_bytes_persists_valid_wav_and_sanitizes_name() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let wav_bytes = build_minimal_wav(16_000, 500);
+    let resp: ImportAudioBytesResponse = import_audio_bytes_inner(
+        "../../unsafe/dir/IELTS LISTENING QUY\u{0301} IV 2026 TEST 11.wav".to_string(),
+        &wav_bytes,
+        &state,
+    )
+    .await
+    .expect("import_audio_bytes should succeed for valid WAV");
+
+    // Verify metadata fields
+    assert_eq!(resp.format, "Wav");
+    assert_eq!(resp.sample_rate, 16_000);
+    assert_eq!(resp.channels, 1);
+    assert!((450..=550).contains(&resp.duration_ms), "unexpected duration_ms: {}", resp.duration_ms);
+    assert_eq!(resp.file_size_bytes, wav_bytes.len() as u64);
+    assert_eq!(resp.sha256.len(), 64);
+
+    // Verify filename sanitization & path containment inside state.audio_dir
+    assert!(!resp.file_name.contains('/'));
+    assert!(!resp.file_name.contains('\\'));
+    assert!(!resp.file_name.contains(".."));
+
+    let saved_path = std::path::PathBuf::from(&resp.file_path);
+    assert!(saved_path.is_file(), "saved audio file must exist on disk");
+    assert_eq!(
+        saved_path.parent().expect("parent dir"),
+        state.audio_dir.as_path(),
+        "saved audio file must live strictly inside state.audio_dir"
+    );
+
+    // Verify camelCase wire contract serialization
+    let json = serde_json::to_string(&resp).expect("serialize ImportAudioBytesResponse");
+    assert!(json.contains("\"fileName\""));
+    assert!(json.contains("\"filePath\""));
+    assert!(json.contains("\"durationMs\""));
+    assert!(json.contains("\"sampleRate\""));
+    assert!(json.contains("\"fileSizeBytes\""));
+    assert!(json.contains("\"sha256\""));
+    assert!(json.contains("\"createdAt\""));
+}
+
+#[tokio::test]
+async fn test_import_audio_bytes_rejects_empty_unsupported_and_corrupted_files() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    // 1. Empty bytes rejected
+    let empty_err = import_audio_bytes_inner("empty.wav".to_string(), &[], &state)
+        .await
+        .expect_err("empty audio must fail");
+    assert_eq!(empty_err.error.code, "AUDIO_EMPTY");
+
+    // 2. Unsupported extension rejected
+    let exe_err = import_audio_bytes_inner("payload.exe".to_string(), b"MZ\x90\x00", &state)
+        .await
+        .expect_err("unsupported extension must fail");
+    assert_eq!(exe_err.error.code, "AUDIO_UNSUPPORTED_FORMAT");
+
+    // 3. Corrupted WAV bytes rejected AND temporary file cleaned up
+    let corrupt_err = import_audio_bytes_inner(
+        "corrupted.wav".to_string(),
+        b"NOT_A_VALID_RIFF_WAVE_HEADER_12345",
+        &state,
+    )
+    .await
+    .expect_err("corrupted wav must fail");
+    assert!(
+        corrupt_err.error.code == "AUDIO_UNSUPPORTED_FORMAT"
+            || corrupt_err.error.code == "AUDIO_CORRUPTED"
+            || corrupt_err.error.code == "AUDIO_EMPTY",
+        "unexpected error code: {}",
+        corrupt_err.error.code
+    );
+
+    let leftover_files: Vec<_> = fs::read_dir(&state.audio_dir)
+        .expect("read audio_dir")
+        .flatten()
+        .collect();
+    assert!(
+        leftover_files.is_empty(),
+        "failed import_audio_bytes must clean up invalid files in audio_dir"
+    );
+}
+
+#[tokio::test]
+async fn test_start_transcription_fails_honestly_when_whisper_model_missing() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    // Persist a valid WAV file via import_audio_bytes
+    let wav_bytes = build_minimal_wav(16_000, 300);
+    let imported = import_audio_bytes_inner("speech.wav".to_string(), &wav_bytes, &state)
+        .await
+        .expect("import wav");
+
+    // Point model search to an empty isolated directory so test is deterministic on every machine
+    let empty_models_dir = temp_dir.path().join("empty_models");
+    fs::create_dir_all(&empty_models_dir).expect("create empty models dir");
+
+    let start_resp = start_transcription_with_model_dirs(
+        Some(imported.file_path.clone()),
+        None,
+        None,
+        Some("base.en".to_string()),
+        None,
+        None,
+        &state,
+        vec![empty_models_dir],
+    )
+    .await
+    .expect("job submission should succeed");
+
+    assert_eq!(start_resp.status, "Queued");
+    assert!(!start_resp.is_cached);
+
+    // Wait for background worker to honestly fail due to missing GGML model
+    let mut final_state = JobState::Queued;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        final_state = state
+            .job_manager
+            .get_job_status(start_resp.job_id)
+            .await
+            .expect("get job status");
+        if matches!(final_state, JobState::Failed { .. } | JobState::Completed | JobState::Cancelled) {
+            break;
+        }
+    }
+
+    match final_state {
+        JobState::Failed { error } => {
+            assert!(
+                error.contains("Whisper model file not found"),
+                "expected actionable missing-model message, got: {}",
+                error
+            );
+        }
+        other => panic!("expected JobState::Failed when no Whisper model exists, got: {:?}", other),
+    }
+
+    // Verify JobManager::with_database persisted the failed job state into SQLite
+    let persisted = state
+        .database
+        .get_job(start_resp.job_id)
+        .expect("job should be persisted in SQLite via JobManager::with_database");
+    assert!(matches!(persisted.state, JobState::Failed { .. }));
+}
+
+#[tokio::test]
+async fn test_percent_decode_utf8_and_import_document_bytes_and_attach_session() {
+    // 1. Verify percent decoding of Vietnamese NFC & NFD filenames
+    let encoded = "IELTS%20LISTENING%20QUY%CC%81%20IV%202026%20TEST%2011.docx";
+    let decoded = percent_decode_utf8(encoded);
+    assert_eq!(decoded, "IELTS LISTENING QUY\u{0301} IV 2026 TEST 11.docx");
+
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    // 2. Import synthetic valid DOCX bytes WITHOUT an active session (draft startup flow)
+    let mut docx_bytes = Vec::new();
+    docx_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]); // PK\x03\x04
+    docx_bytes.extend_from_slice(b"synthetic_ooxml_[Content_Types].xml_word/document.xml");
+
+    let long_vietnamese_name = "ĐỀ THI THỬ IELTS LISTENING QUÝ IV NĂM 2026 SỐ 11 — CÁC BÀI TẬP NGHE NÂNG CAO CÓ ĐÁP ÁN CHI TIẾT SỐ 01.docx";
+    let doc = import_document_bytes_inner(
+        long_vietnamese_name.to_string(),
+        &docx_bytes,
+        None,
+        &state,
+    )
+    .await
+    .expect("import_document_bytes should succeed on long Vietnamese DOCX");
+
+    assert_eq!(doc.format, DocumentFormat::Docx);
+    assert_eq!(doc.session_id, None);
+    assert_eq!(doc.original_filename, long_vietnamese_name);
+    assert_eq!(doc.file_size_bytes, docx_bytes.len() as u64);
+
+    // Verify stored bytes roundtrip cleanly
+    let stored_bytes = state
+        .document_manager
+        .read_document_bytes(doc.id)
+        .expect("read stored docx bytes");
+    assert_eq!(stored_bytes, docx_bytes);
+
+    // 3. Reject empty & executable document bytes cleanly
+    let empty_err = import_document_bytes_inner("empty.docx".to_string(), &[], None, &state)
+        .await
+        .expect_err("empty doc must fail");
+    assert_eq!(empty_err.error.code, "DOCUMENT_INVALID_FORMAT");
+
+    let exe_err = import_document_bytes_inner("evil.exe".to_string(), b"MZ\x90\x00", None, &state)
+        .await
+        .expect_err("exe doc must fail");
+    assert_eq!(exe_err.error.code, "DOCUMENT_INVALID_FORMAT");
+
+    // 4. Later lazily create a session and attach the previously imported document to it
+    let session_id = Uuid::new_v4();
+    let attached = attach_document_to_session_inner(doc.id, session_id, &state)
+        .await
+        .expect("attach_document_to_session should succeed");
+    assert_eq!(attached.id, doc.id);
+    assert_eq!(attached.session_id, Some(session_id));
+
+    // Verify list_documents_for_session immediately returns the attached document
+    let session_docs = state
+        .document_manager
+        .list_documents_for_session(session_id)
+        .expect("list docs for session");
+    assert_eq!(session_docs.len(), 1);
+    assert_eq!(session_docs[0].id, doc.id);
+    assert_eq!(session_docs[0].session_id, Some(session_id));
+
+    // 5. Attaching a non-existent document ID returns NOT_FOUND
+    let missing_err = attach_document_to_session_inner(Uuid::new_v4(), session_id, &state)
+        .await
+        .expect_err("missing doc must return error");
+    assert_eq!(missing_err.error.code, "NOT_FOUND");
 }
 

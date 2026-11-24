@@ -14,6 +14,27 @@ license = "MIT OR Apache-2.0"
 [patch.crates-io]
 whisper-rs-sys = { path = "crates/whisper-rs-sys" }
 
+[profile.dev.package.symphonia-core]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-isomp4]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-riff]
+opt-level = 3
+
+[profile.dev.package.rubato]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 lto = true

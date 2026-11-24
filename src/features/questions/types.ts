@@ -1,5 +1,5 @@
 /**
- * Strict TypeScript types for IELTS Question Documents, Annotations, and Cue Cards.
+ * Strict TypeScript types for IELTS Listening Question Documents and Annotations.
  */
 
 export type DocumentFormat = 'pdf' | 'docx' | 'txt' | 'Pdf' | 'Docx' | 'Txt' | 'unknown' | 'Unknown';
@@ -66,19 +66,3 @@ export interface DocumentRevision {
   changeSummary?: string | null;
   createdAt: string;
 }
-
-export type IeltsPartType = 'Part1' | 'Part2' | 'Part3';
-
-export interface CueCardPrompt {
-  id?: string;
-  documentId?: string;
-  partType: IeltsPartType;
-  topicTitle: string;
-  promptText: string;
-  bulletPoints: string[];
-  notesText: string;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-export type ViewerMode = 'view' | 'annotate' | 'edit-prompt';

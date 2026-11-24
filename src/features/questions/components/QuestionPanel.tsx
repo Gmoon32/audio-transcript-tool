@@ -1,24 +1,26 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import type {
-  AnnotationType,
-  DocumentMetadata,
-  ViewerMode,
-} from '../types';
+import React, { Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import { AlertTriangle, Ban, FileText, Upload, X } from 'lucide-react';
+import type { DocumentMetadata } from '../types';
 import {
-  DEFAULT_MOCK_DOCUMENT,
-  DEFAULT_MOCK_TXT_CONTENT,
+  attachDocumentToSession,
   deleteDocument,
   importDocument,
+  importDocumentBytes,
+  isTauriEnvironment,
+  isValidUuid,
   listDocumentsForSession,
   readDocumentContent,
   readDocumentText,
-  saveDocumentText,
 } from '../api';
 import { QuestionToolbar } from './QuestionToolbar';
-import { PdfViewer } from './PdfViewer';
-import { DocxViewer } from './DocxViewer';
 import { TextViewer } from './TextViewer';
-import { CueCardEditor } from './CueCardEditor';
+
+const LazyPdfViewer = React.lazy(() =>
+  import('./PdfViewer').then((mod) => ({ default: mod.PdfViewer })),
+);
+const LazyDocxViewer = React.lazy(() =>
+  import('./DocxViewer').then((mod) => ({ default: mod.DocxViewer })),
+);
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.text', '.md'];
 const BLOCKED_EXTENSIONS = [
@@ -41,38 +43,66 @@ const BLOCKED_EXTENSIONS = [
   '.jar',
   '.vbs',
   '.ps1',
+  '.com',
 ];
 
-interface QuestionPanelProps {
-  sessionId?: string;
+interface LocalDocContent {
+  bytes: Uint8Array;
+  text?: string;
+}
+
+interface LoadedDocContent {
+  docId: string;
+  bytes: Uint8Array | null;
+  text: string;
+}
+
+const EMPTY_LOADED_CONTENT: LoadedDocContent = {
+  docId: '',
+  bytes: null,
+  text: '',
+};
+
+export interface QuestionPanelProps {
+  sessionId?: string | null;
+  onDocumentImported?: (doc: DocumentMetadata) => void;
   className?: string;
 }
 
+const ViewerFallback: React.FC<{ label: string }> = ({ label }) => (
+  <div className="flex h-full flex-col items-center justify-center bg-[#F4F2ED] p-8 text-[#5C5852]">
+    <div className="mb-2.5 h-6 w-6 animate-spin rounded-full border-2 border-[#E4E0D8] border-t-[#E05A3A]" />
+    <p className="text-[13px] font-medium">{label}</p>
+  </div>
+);
+
 export const QuestionPanel: React.FC<QuestionPanelProps> = ({
-  sessionId = 'default-session',
+  sessionId = null,
+  onDocumentImported,
   className = '',
 }) => {
-  // Document List State
-  const [documents, setDocuments] = useState<DocumentMetadata[]>([DEFAULT_MOCK_DOCUMENT]);
-  const [activeDocId, setActiveDocId] = useState<string>(DEFAULT_MOCK_DOCUMENT.id);
-  const [loadingDocs, setLoadingDocs] = useState<boolean>(true);
+  // Document List State (genuinely empty by default until imported or loaded from Tauri DB)
+  const [documents, setDocuments] = useState<DocumentMetadata[]>([]);
+  const [activeDocId, setActiveDocId] = useState<string>('');
+  const [loadingDocs, setLoadingDocs] = useState<boolean>(false);
 
-  // Active Document Content Cache
-  const [docBytes, setDocBytes] = useState<Uint8Array | null>(null);
-  const [docText, setDocText] = useState<string>('');
+  // Atomic Active Document Content State (prevents stale bytes crossing viewer boundaries)
+  const [loadedContent, setLoadedContent] = useState<LoadedDocContent>(EMPTY_LOADED_CONTENT);
   const [contentLoading, setContentLoading] = useState<boolean>(false);
+  const [contentError, setContentError] = useState<string | null>(null);
 
-  // Viewer Navigation & Tools
-  const [mode, setMode] = useState<ViewerMode>('view');
+  const localDocContentsRef = useRef<Map<string, LocalDocContent>>(new Map());
+  const browserDocsBySessionRef = useRef<Map<string, { docs: DocumentMetadata[]; activeId: string }>>(
+    new Map(),
+  );
+  const prevSessionIdRef = useRef<string | null | undefined>(sessionId);
+  const justImportedRef = useRef<boolean>(false);
+  const loadSeqRef = useRef<number>(0);
+
+  // Viewer Navigation & Zoom
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [numPages, setNumPages] = useState<number>(1);
   const [zoom, setZoom] = useState<number>(1.0);
-
-  // Annotation Tool Options
-  const [annotationType, setAnnotationType] = useState<AnnotationType>('Highlight');
-  const [annotationColor, setAnnotationColor] = useState<string>('#fef08a');
-  const [hasUnsavedAnnotations, setHasUnsavedAnnotations] = useState<boolean>(false);
-  const [isSavingAnnotations, setIsSavingAnnotations] = useState<boolean>(false);
 
   // Drag and Drop & Validation State
   const [dragState, setDragState] = useState<'none' | 'valid' | 'invalid'>('none');
@@ -80,32 +110,133 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
   const dragCounterRef = useRef<number>(0);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const onDocumentImportedRef = useRef(onDocumentImported);
+  onDocumentImportedRef.current = onDocumentImported;
+  const documentsRef = useRef<DocumentMetadata[]>(documents);
+  documentsRef.current = documents;
+  const activeDocIdRef = useRef<string>(activeDocId);
+  activeDocIdRef.current = activeDocId;
 
   const activeDoc = documents.find((d) => d.id === activeDocId) || documents[0] || null;
 
-  // 1. Fetch documents for this session
+  // Keep per-session browser documents synced when not in Tauri
+  useEffect(() => {
+    if (!isTauriEnvironment() && sessionId) {
+      browserDocsBySessionRef.current.set(sessionId, {
+        docs: documents,
+        activeId: activeDocId,
+      });
+    }
+  }, [documents, activeDocId, sessionId]);
+
+  // 1. Fetch persisted documents when sessionId changes (returns [] outside Tauri)
   useEffect(() => {
     let isCancelled = false;
-    setLoadingDocs(true);
+    const prevSessionId = prevSessionIdRef.current;
+    prevSessionIdRef.current = sessionId;
 
+    if (!isTauriEnvironment()) {
+      // Promote unattached documents if App.tsx lazily created a session right after import
+      if (justImportedRef.current && !prevSessionId && sessionId) {
+        justImportedRef.current = false;
+        setDocuments((prev) => {
+          const updated = prev.map((d) => ({ ...d, sessionId }));
+          browserDocsBySessionRef.current.set(sessionId, {
+            docs: updated,
+            activeId: updated[0]?.id || '',
+          });
+          return updated;
+        });
+        setLoadingDocs(false);
+        return;
+      }
+      justImportedRef.current = false;
+
+      const savedBrowserState = sessionId
+        ? browserDocsBySessionRef.current.get(sessionId)
+        : undefined;
+      if (savedBrowserState) {
+        setDocuments(savedBrowserState.docs);
+        setActiveDocId(savedBrowserState.activeId);
+      } else {
+        setDocuments([]);
+        setActiveDocId('');
+        setLoadedContent(EMPTY_LOADED_CONTENT);
+      }
+      setContentError(null);
+      setLoadingDocs(false);
+      return;
+    }
+
+    if (!sessionId) {
+      setDocuments([]);
+      setActiveDocId('');
+      setLoadedContent(EMPTY_LOADED_CONTENT);
+      setContentError(null);
+      setLoadingDocs(false);
+      return;
+    }
+
+    // In Tauri desktop: if user imported document(s) before a session existed (prevSessionId === null)
+    // and then triggered session creation (e.g. clicking Transcribe Audio), promote & attach those
+    // open documents instead of wiping them!
+    const currentDocs = documentsRef.current;
+    if (!prevSessionId && currentDocs.length > 0) {
+      const currentActiveId = activeDocIdRef.current;
+      const optimisticPromoted = currentDocs.map((d) => ({ ...d, sessionId }));
+      setDocuments(optimisticPromoted);
+      setLoadingDocs(false);
+
+      Promise.all(
+        currentDocs.map((doc) =>
+          isValidUuid(doc.id)
+            ? attachDocumentToSession(doc.id, sessionId).catch((err) => {
+                console.warn('[QuestionPanel] Failed to attach document to session:', err);
+                return { ...doc, sessionId };
+              })
+            : Promise.resolve({ ...doc, sessionId }),
+        ),
+      )
+        .then(async (attachedDocs) => {
+          if (isCancelled) return;
+          const serverDocs = await listDocumentsForSession(sessionId).catch(() => []);
+          if (isCancelled) return;
+          const byId = new Map<string, DocumentMetadata>();
+          for (const doc of attachedDocs) byId.set(doc.id, doc);
+          for (const doc of serverDocs) byId.set(doc.id, doc);
+          const merged = Array.from(byId.values());
+          setDocuments(merged);
+          if (!merged.some((d) => d.id === currentActiveId) && merged[0]) {
+            setActiveDocId(merged[0].id);
+          }
+        })
+        .catch((err) => {
+          console.warn('[QuestionPanel] Failed to reconcile promoted session documents:', err);
+        });
+
+      return () => {
+        isCancelled = true;
+      };
+    }
+
+    setLoadingDocs(true);
     listDocumentsForSession(sessionId)
       .then((docs) => {
-        if (!isCancelled) {
-          if (docs && docs.length > 0) {
-            setDocuments(docs);
-            setActiveDocId(docs[0].id);
-          } else {
-            setDocuments([DEFAULT_MOCK_DOCUMENT]);
-            setActiveDocId(DEFAULT_MOCK_DOCUMENT.id);
-          }
-          setLoadingDocs(false);
+        if (isCancelled) return;
+        const safeDocs = docs || [];
+        setDocuments(safeDocs);
+        setActiveDocId(safeDocs[0]?.id || '');
+        if (safeDocs.length === 0) {
+          setLoadedContent(EMPTY_LOADED_CONTENT);
         }
+        setLoadingDocs(false);
       })
       .catch((err) => {
-        console.warn('[QuestionPanel] Failed to list documents, using default:', err);
+        console.warn('[QuestionPanel] Failed to list documents:', err);
         if (!isCancelled) {
-          setDocuments([DEFAULT_MOCK_DOCUMENT]);
-          setActiveDocId(DEFAULT_MOCK_DOCUMENT.id);
+          setDocuments([]);
+          setActiveDocId('');
+          setLoadedContent(EMPTY_LOADED_CONTENT);
           setLoadingDocs(false);
         }
       });
@@ -115,133 +246,232 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
     };
   }, [sessionId]);
 
-  // 2. Fetch document content when active document changes
-  const loadActiveDocContent = useCallback(async () => {
-    if (!activeDoc) return;
-    setContentLoading(true);
-    setCurrentPage(1);
+  // 2. Load active document bytes/text atomically when activeDoc changes
+  const activeDocKey = activeDoc?.id || '';
+  const activeDocFormat = activeDoc?.format || 'Txt';
+  const activeDocPageCount = activeDoc?.pageCount || 1;
 
+  const loadActiveDocContent = useCallback(async () => {
+    if (!activeDocKey) {
+      setLoadedContent(EMPTY_LOADED_CONTENT);
+      setContentError(null);
+      setContentLoading(false);
+      return;
+    }
+
+    const seq = ++loadSeqRef.current;
+    setCurrentPage(1);
+    setZoom(1.0);
+    setContentError(null);
+
+    // Use cached local bytes/text directly when present
+    const cached = localDocContentsRef.current.get(activeDocKey);
+    if (cached) {
+      setLoadedContent({
+        docId: activeDocKey,
+        bytes: cached.bytes,
+        text: cached.text ?? '',
+      });
+      setNumPages(activeDocPageCount);
+      setContentLoading(false);
+      return;
+    }
+
+    setContentLoading(true);
     try {
-      const fmt = activeDoc.format.toLowerCase();
+      const fmt = activeDocFormat.toLowerCase();
       if (fmt === 'txt') {
-        const text = await readDocumentText(activeDoc.id);
-        setDocText(text || DEFAULT_MOCK_TXT_CONTENT);
-        setDocBytes(new TextEncoder().encode(text || DEFAULT_MOCK_TXT_CONTENT));
+        const text = await readDocumentText(activeDocKey);
+        if (seq !== loadSeqRef.current) return;
+        setLoadedContent({
+          docId: activeDocKey,
+          bytes: new TextEncoder().encode(text),
+          text,
+        });
         setNumPages(1);
       } else {
-        const bytes = await readDocumentContent(activeDoc.id);
-        setDocBytes(bytes);
-        if (activeDoc.pageCount) {
-          setNumPages(activeDoc.pageCount);
-        }
+        const bytes = await readDocumentContent(activeDocKey);
+        if (seq !== loadSeqRef.current) return;
+        setLoadedContent({
+          docId: activeDocKey,
+          bytes,
+          text: '',
+        });
+        setNumPages(activeDocPageCount);
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       console.error('[QuestionPanel] Error loading document content:', err);
-      // Fallback
-      setDocText(DEFAULT_MOCK_TXT_CONTENT);
-      setDocBytes(new TextEncoder().encode(DEFAULT_MOCK_TXT_CONTENT));
+      const message =
+        err instanceof Error ? err.message : 'Unable to load this document from storage.';
+      setContentError(message);
+      setLoadedContent({ docId: activeDocKey, bytes: null, text: '' });
+      setNumPages(1);
     } finally {
-      setContentLoading(false);
+      if (seq === loadSeqRef.current) {
+        setContentLoading(false);
+      }
     }
-  }, [activeDoc]);
+  }, [activeDocKey, activeDocFormat, activeDocPageCount]);
 
   useEffect(() => {
     loadActiveDocContent();
   }, [loadActiveDocContent]);
 
-  // File Validation Helper
+  // File Extension & Security Validation
   const validateFileExtension = (filename: string): { valid: boolean; error?: string } => {
-    const ext = filename.toLowerCase().slice(filename.lastIndexOf('.'));
+    const dotIndex = filename.lastIndexOf('.');
+    const ext = dotIndex >= 0 ? filename.toLowerCase().slice(dotIndex) : '';
     if (BLOCKED_EXTENSIONS.includes(ext)) {
       return {
         valid: false,
-        error: `Security Alert: Invalid file type '${ext}'. Executable, binary, and archive files (.exe, .iso, .zip, etc.) are strictly prohibited.`,
+        error: `Blocked file type '${ext}'. Executables, archives, and system images (.exe, .iso, .zip, .dll) are prohibited.`,
       };
     }
     if (!ALLOWED_EXTENSIONS.includes(ext)) {
       return {
         valid: false,
-        error: `Unsupported format '${ext}'. Please upload an IELTS question document in PDF, DOCX, or TXT format.`,
+        error: `Unsupported format '${ext || 'unknown'}'. Please import a PDF, DOCX, or TXT document.`,
       };
     }
     return { valid: true };
   };
 
-  // 3. Import Document Handler (via Native Dialog)
-  const handleImportClick = async () => {
-    try {
-      // Check if Tauri dialog plugin is available dynamically
-      const dialog = await import('@tauri-apps/plugin-dialog').catch(() => null);
-      if (dialog && typeof dialog.open === 'function') {
-        const selected = await dialog.open({
-          multiple: false,
-          filters: [
-            {
-              name: 'IELTS Question Documents (PDF, DOCX, TXT)',
-              extensions: ['pdf', 'docx', 'txt', 'text', 'md'],
-            },
-          ],
-        });
+  // Client-side magic-byte safety check for renamed dangerous binaries
+  const validateBufferSafety = (
+    bytes: Uint8Array,
+    filename: string,
+  ): { valid: boolean; error?: string } => {
+    if (bytes.byteLength === 0) {
+      return {
+        valid: false,
+        error: `Document '${filename}' is empty (0 bytes). Please choose a valid document.`,
+      };
+    }
+    if (bytes.byteLength >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
+      return {
+        valid: false,
+        error: `Security Alert: '${filename}' contains executable binary data (MZ header) and was blocked.`,
+      };
+    }
+    if (
+      bytes.byteLength >= 4 &&
+      bytes[0] === 0x7f &&
+      bytes[1] === 0x45 &&
+      bytes[2] === 0x4c &&
+      bytes[3] === 0x46
+    ) {
+      return {
+        valid: false,
+        error: `Security Alert: '${filename}' contains ELF executable binary data and was blocked.`,
+      };
+    }
+    return { valid: true };
+  };
 
-        if (selected && typeof selected === 'string') {
-          const check = validateFileExtension(selected);
-          if (!check.valid) {
-            setDropError(check.error || 'Invalid file type');
+  // 3. Import Document Handler (Native Tauri Dialog with Browser Picker Fallback)
+  const handleImportClick = async () => {
+    if (isTauriEnvironment()) {
+      try {
+        const dialog = await import('@tauri-apps/plugin-dialog').catch(() => null);
+        if (dialog && typeof dialog.open === 'function') {
+          const selected = await dialog.open({
+            multiple: false,
+            filters: [
+              {
+                name: 'IELTS Question Papers (PDF, DOCX, TXT)',
+                extensions: ['pdf', 'docx', 'txt', 'text', 'md'],
+              },
+            ],
+          });
+
+          if (!selected) {
             return;
           }
-          const imported = await importDocument(selected, sessionId);
-          setDocuments((prev) => [imported, ...prev.filter((d) => d.id !== imported.id)]);
-          setActiveDocId(imported.id);
-          setDropError(null);
-          return;
+          if (typeof selected === 'string') {
+            const check = validateFileExtension(selected);
+            if (!check.valid) {
+              setDropError(check.error || 'Invalid file type');
+              return;
+            }
+            const imported = await importDocument(selected, sessionId);
+            setDocuments((prev) => [imported, ...prev.filter((d) => d.id !== imported.id)]);
+            setActiveDocId(imported.id);
+            setDropError(null);
+            onDocumentImportedRef.current?.(imported);
+            return;
+          }
         }
+      } catch (err) {
+        console.warn('[QuestionPanel] Native file dialog unavailable, falling back to browser picker:', err);
       }
-    } catch (err) {
-      console.warn('[QuestionPanel] Native file dialog unavailable, using web file picker:', err);
     }
 
-    // Fallback: trigger hidden browser file input
     fileInputRef.current?.click();
   };
 
   const processImportFile = async (file: File) => {
-    const check = validateFileExtension(file.name);
-    if (!check.valid) {
-      setDropError(check.error || 'Invalid file type');
-      setTimeout(() => setDropError(null), 6000);
+    const extCheck = validateFileExtension(file.name);
+    if (!extCheck.valid) {
+      setDropError(extCheck.error || 'Invalid file type');
+      return;
+    }
+
+    if (file.size === 0) {
+      setDropError(`Document '${file.name}' is empty (0 bytes). Please select a valid file.`);
       return;
     }
 
     try {
       const buffer = await file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
+      const safetyCheck = validateBufferSafety(bytes, file.name);
+      if (!safetyCheck.valid) {
+        setDropError(safetyCheck.error || 'Unsupported or unsafe file');
+        return;
+      }
+
       const filename = file.name;
       const ext = filename.toLowerCase().slice(filename.lastIndexOf('.'));
       const format = ext === '.pdf' ? 'Pdf' : ext === '.docx' ? 'Docx' : 'Txt';
+      const decodedText = format === 'Txt' ? new TextDecoder('utf-8').decode(bytes) : undefined;
 
-      const newDoc: DocumentMetadata = {
-        id: `local-${Date.now()}`,
-        sessionId,
-        originalFilename: filename,
-        storedFilename: filename,
-        mimeType: file.type || 'application/octet-stream',
-        format,
-        fileSizeBytes: file.size,
-        fileHash: `hash-${Date.now()}`,
-        pageCount: format === 'Pdf' ? 2 : 1,
-        createdAt: new Date().toISOString(),
-      };
+      const newDoc: DocumentMetadata = isTauriEnvironment()
+        ? await importDocumentBytes(file, sessionId)
+        : {
+            id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            sessionId: sessionId || null,
+            originalFilename: filename,
+            storedFilename: filename,
+            mimeType: file.type || 'application/octet-stream',
+            format,
+            fileSizeBytes: file.size,
+            fileHash: `local-${file.size}-${file.lastModified}`,
+            pageCount: 1,
+            createdAt: new Date().toISOString(),
+          };
 
-      setDocuments((prev) => [newDoc, ...prev]);
+      // Cache bytes/text before triggering activeDocId change for instant zero-flicker display
+      localDocContentsRef.current.set(newDoc.id, { bytes, text: decodedText });
+
+      setDocuments((prev) => [newDoc, ...prev.filter((d) => d.id !== newDoc.id)]);
       setActiveDocId(newDoc.id);
-      setDocBytes(bytes);
-      if (format === 'Txt') {
-        setDocText(new TextDecoder('utf-8').decode(bytes));
-      }
+      setLoadedContent({
+        docId: newDoc.id,
+        bytes,
+        text: decodedText ?? '',
+      });
+      setContentError(null);
       setDropError(null);
+      justImportedRef.current = true;
+      onDocumentImportedRef.current?.(newDoc);
     } catch (err) {
-      console.error('[QuestionPanel] Failed to read uploaded file:', err);
-      setDropError('Failed to read file content. Please try another file.');
+      console.error('[QuestionPanel] Failed to read or persist uploaded file:', err);
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Failed to read file content. The file may be corrupted or unreadable.';
+      setDropError(message);
     }
   };
 
@@ -249,11 +479,10 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     await processImportFile(file);
-    // Reset input so same file can be re-selected if needed
     e.target.value = '';
   };
 
-  // 4. Drag & Drop Event Handlers with Extension Inspection
+  // 4. Drag & Drop Event Handlers
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
@@ -265,7 +494,6 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
         const item = e.dataTransfer.items[i];
         if (item.kind === 'file') {
           const type = item.type.toLowerCase();
-          // Check for known dangerous MIME types if populated
           if (
             type.includes('application/x-msdownload') ||
             type.includes('application/x-dosexec') ||
@@ -305,33 +533,35 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
     const files = e.dataTransfer.files;
     if (!files || files.length === 0) return;
 
-    const file = files[0];
-    await processImportFile(file);
+    await processImportFile(files[0]);
   };
 
-  // 5. Delete Document Handler
-  const handleDeleteActiveDoc = async () => {
-    if (!activeDoc) return;
-    if (confirm(`Remove document "${activeDoc.originalFilename}" from this study session?`)) {
-      try {
-        await deleteDocument(activeDoc.id);
-      } catch (err) {
-        console.warn('[QuestionPanel] Delete RPC failed:', err);
-      }
-      const remaining = documents.filter((d) => d.id !== activeDoc.id);
-      setDocuments(remaining);
-      if (remaining.length > 0) {
-        setActiveDocId(remaining[0].id);
-      }
+  // 5. Clean Remove Document Handler (returns cleanly to empty state when last doc removed)
+  const handleRemoveDocument = async (docId: string) => {
+    try {
+      await deleteDocument(docId);
+    } catch (err) {
+      console.warn('[QuestionPanel] Delete RPC failed:', err);
+    }
+    localDocContentsRef.current.delete(docId);
+
+    const remaining = documents.filter((d) => d.id !== docId);
+    setDocuments(remaining);
+    setDropError(null);
+    setContentError(null);
+
+    if (remaining.length === 0) {
+      setActiveDocId('');
+      setLoadedContent(EMPTY_LOADED_CONTENT);
+      setNumPages(1);
+      setCurrentPage(1);
+      setZoom(1.0);
+    } else if (docId === activeDocId) {
+      setActiveDocId(remaining[0].id);
     }
   };
 
-  // 6. Save Plain Text Handler
-  const handleSaveText = async (newText: string) => {
-    if (!activeDoc) return;
-    await saveDocumentText(activeDoc.id, newText);
-    setDocText(newText);
-  };
+  const isActiveContentReady = Boolean(activeDoc && loadedContent.docId === activeDoc.id);
 
   return (
     <aside
@@ -339,7 +569,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`relative flex flex-col h-full bg-white border-l border-zinc-200 overflow-hidden ${className}`}
+      className={`relative flex h-full flex-col overflow-hidden bg-[#F4F2ED] ${className}`}
     >
       <input
         type="file"
@@ -351,17 +581,22 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
 
       {/* Security / Validation Alert Banner */}
       {dropError && (
-        <div className="flex items-center justify-between bg-red-600 text-white text-xs font-semibold px-4 py-2.5 shadow-md z-30 animate-pulse">
-          <div className="flex items-center gap-2">
-            <span className="text-base">⚠️</span>
-            <span>{dropError}</span>
+        <div
+          role="alert"
+          className="z-30 flex items-center justify-between gap-2 border-b border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[13px] font-medium text-[#C93B2B]"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#C93B2B]" strokeWidth={1.75} />
+            <span className="break-words">{dropError}</span>
           </div>
           <button
             type="button"
             onClick={() => setDropError(null)}
-            className="ml-3 rounded bg-red-700 hover:bg-red-800 px-2 py-0.5 text-[11px] font-bold"
+            aria-label="Dismiss error"
+            title="Dismiss error"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B] transition-colors hover:bg-[#FEE2E2] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E05A3A]"
           >
-            Dismiss
+            <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
         </div>
       )}
@@ -371,151 +606,116 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
         <div
           className={`absolute inset-0 z-40 flex flex-col items-center justify-center p-6 backdrop-blur-xs transition-all ${
             dragState === 'invalid'
-              ? 'bg-red-50/90 border-4 border-dashed border-red-500'
-              : 'bg-amber-50/90 border-4 border-dashed border-amber-500'
+              ? 'border-2 border-dashed border-[#C93B2B] bg-[#FEF2F2]/95'
+              : 'border-2 border-dashed border-[#E05A3A] bg-[#FEF2EE]/92'
           }`}
         >
           {dragState === 'invalid' ? (
-            <div className="text-center space-y-2">
-              <span className="text-4xl">⛔</span>
-              <p className="text-base font-bold text-red-700">Invalid File Type!</p>
-              <p className="text-xs text-red-600 max-w-xs">
-                Executable, archive, and system files (.exe, .iso, .zip) are blocked for safety.
-                Please drop a PDF, DOCX, or TXT file.
+            <div className="max-w-xs space-y-2 text-center">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B] shadow-2xs">
+                <Ban className="h-5 w-5" strokeWidth={1.75} />
+              </div>
+              <p className="text-[15px] font-semibold text-[#1D1C1A]">Unsupported or unsafe file</p>
+              <p className="text-[13px] text-[#C93B2B]">
+                Executables, archives, and disk images (.exe, .iso, .zip) are blocked. Drop a PDF,
+                DOCX, or TXT file instead.
               </p>
             </div>
           ) : (
-            <div className="text-center space-y-2">
-              <span className="text-4xl">📄</span>
-              <p className="text-base font-bold text-amber-800">
-                Drop IELTS Question Document Here
-              </p>
-              <p className="text-xs text-amber-600">
-                Accepts PDF cue cards, Word DOCX tests, and Plain Text prompts
-              </p>
+            <div className="max-w-xs space-y-2 text-center">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[#F7CFC3] bg-[#FFFFFF] text-[#E05A3A] shadow-2xs">
+                <Upload className="h-5 w-5" strokeWidth={1.75} />
+              </div>
+              <p className="text-[15px] font-semibold text-[#1D1C1A]">Drop document to open</p>
+              <p className="text-[13px] text-[#5C5852]">Supports PDF, DOCX and TXT</p>
             </div>
           )}
         </div>
       )}
 
-      {/* Panel Top Header: Document Selector Tabs & Import Button */}
-      <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-100/80 px-3 py-2">
-        <div className="flex items-center gap-1.5 overflow-x-auto max-w-[70%] no-scrollbar">
-          <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider mr-1">
-            Questions:
-          </span>
-          {documents.map((doc) => (
-            <button
-              key={doc.id}
-              type="button"
-              onClick={() => setActiveDocId(doc.id)}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
-                doc.id === activeDocId
-                  ? 'bg-white text-zinc-900 border border-zinc-300 shadow-xs'
-                  : 'text-zinc-600 hover:bg-zinc-200/60'
-              }`}
-            >
-              <span className="max-w-[120px] truncate" title={doc.originalFilename}>
-                {doc.originalFilename}
-              </span>
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={handleImportClick}
-            className="flex items-center gap-1 rounded-md bg-zinc-900 px-2.5 py-1 text-xs font-semibold text-white hover:bg-zinc-800 shadow-xs transition-colors"
-            title="Import cue card (PDF, DOCX, TXT)"
-          >
-            <span>+ Import</span>
-          </button>
-
-          {documents.length > 1 && (
-            <button
-              type="button"
-              onClick={handleDeleteActiveDoc}
-              className="rounded p-1 text-zinc-400 hover:text-red-600 hover:bg-zinc-200"
-              title="Delete current document"
-            >
-              🗑️
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Toolbar */}
-      <QuestionToolbar
-        format={activeDoc?.format}
-        currentPage={currentPage}
-        numPages={numPages}
-        zoom={zoom}
-        mode={mode}
-        onPageChange={setCurrentPage}
-        onZoomChange={setZoom}
-        onModeChange={setMode}
-        activeAnnotationType={annotationType}
-        activeColor={annotationColor}
-        onAnnotationTypeChange={setAnnotationType}
-        onColorChange={setAnnotationColor}
-        hasUnsavedChanges={hasUnsavedAnnotations}
-        isSaving={isSavingAnnotations}
-        onSaveAnnotations={() => {
-          setIsSavingAnnotations(true);
-          const pdfContainer = document.querySelector('div[class*="min-h-[450px]"]') as
-            | (HTMLDivElement & { saveAnnotations?: () => Promise<void> })
-            | null;
-          if (pdfContainer?.saveAnnotations) {
-            pdfContainer.saveAnnotations().finally(() => setIsSavingAnnotations(false));
-          } else {
-            setIsSavingAnnotations(false);
-          }
-        }}
-        onClearAnnotations={() => {
-          const pdfContainer = document.querySelector('div[class*="min-h-[450px]"]') as
-            | (HTMLDivElement & { clearAnnotations?: () => void })
-            | null;
-          pdfContainer?.clearAnnotations?.();
-        }}
-      />
+      {/* Simplified Toolbar (ONLY rendered when a document IS loaded) */}
+      {activeDoc && (
+        <QuestionToolbar
+          documents={documents}
+          activeDoc={activeDoc}
+          onSelectDoc={setActiveDocId}
+          currentPage={currentPage}
+          numPages={numPages}
+          zoom={zoom}
+          onPageChange={setCurrentPage}
+          onZoomChange={setZoom}
+          onImportClick={handleImportClick}
+          onRemoveDoc={handleRemoveDocument}
+        />
+      )}
 
       {/* Main Content Area */}
-      <div className="flex-1 overflow-hidden relative">
-        {contentLoading || loadingDocs ? (
-          <div className="flex h-full flex-col items-center justify-center p-8 text-zinc-500">
-            <div className="h-6 w-6 animate-spin rounded-full border-2 border-zinc-400 border-t-zinc-800 mb-2" />
-            <p className="text-xs font-medium">Loading document...</p>
+      <div className="relative flex-1 overflow-hidden bg-[#F4F2ED]">
+        {!activeDoc && !loadingDocs ? (
+          /* Clean Empty State */
+          <div className="flex h-full items-center justify-center p-6">
+            <div className="flex max-w-sm flex-col items-center text-center">
+              <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-xl border border-[#E4E0D8] bg-[#FFFFFF] text-[#5C5852] shadow-[0_1px_2px_rgba(29,28,26,0.04)]">
+                <FileText className="h-5 w-5" strokeWidth={1.75} />
+              </div>
+              <h2 className="text-[15px] font-semibold text-[#1D1C1A]">
+                No document imported yet
+              </h2>
+              <p className="mt-1.5 text-[13px] leading-relaxed text-[#5C5852]">
+                Import an IELTS question paper to view it alongside your transcript.
+              </p>
+              <button
+                type="button"
+                onClick={handleImportClick}
+                data-testid="import-document-btn"
+                className="mt-5 inline-flex h-9 items-center gap-2 rounded-lg border border-[#C94B2D] bg-[#E05A3A] px-4 text-[13px] font-medium text-white shadow-[0_2px_0_0_#A93C21] transition-all hover:bg-[#D14F30] active:translate-y-[1px] active:shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] focus-visible:ring-offset-2"
+              >
+                <Upload className="h-4 w-4" strokeWidth={1.75} />
+                <span>Import Document</span>
+              </button>
+              <p className="mt-3 text-[12px] text-[#8A847A]">Supports PDF, DOCX and TXT</p>
+            </div>
           </div>
-        ) : mode === 'edit-prompt' ? (
-          <CueCardEditor />
-        ) : activeDoc?.format.toLowerCase() === 'pdf' && docBytes ? (
-          <PdfViewer
-            documentId={activeDoc.id}
-            data={docBytes}
-            currentPage={currentPage}
-            zoom={zoom}
-            mode={mode as 'view' | 'annotate'}
-            activeAnnotationType={annotationType}
-            activeColor={annotationColor}
-            onPageCountLoaded={setNumPages}
-            onHasUnsavedAnnotations={setHasUnsavedAnnotations}
-          />
-        ) : activeDoc?.format.toLowerCase() === 'docx' && docBytes ? (
-          <DocxViewer
-            documentId={activeDoc.id}
-            data={docBytes}
-            zoom={zoom}
-            onExtractToEditor={() => setMode('edit-prompt')}
-          />
-        ) : (
+        ) : loadingDocs || contentLoading || !isActiveContentReady ? (
+          <ViewerFallback label="Loading document..." />
+        ) : contentError ? (
+          <div className="flex h-full items-center justify-center p-6">
+            <div className="max-w-md rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-5 text-center">
+              <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-lg border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B]">
+                <AlertTriangle className="h-4 w-4" strokeWidth={1.75} />
+              </div>
+              <p className="text-[14px] font-semibold text-[#1D1C1A]">Unable to load document</p>
+              <p className="mt-1 text-[13px] leading-relaxed text-[#C93B2B]">{contentError}</p>
+            </div>
+          </div>
+        ) : activeDoc && activeDoc.format.toLowerCase() === 'pdf' && loadedContent.bytes ? (
+          <Suspense fallback={<ViewerFallback label="Loading PDF engine..." />}>
+            <LazyPdfViewer
+              key={activeDoc.id}
+              documentId={activeDoc.id}
+              data={loadedContent.bytes}
+              currentPage={currentPage}
+              zoom={zoom}
+              onPageCountLoaded={setNumPages}
+            />
+          </Suspense>
+        ) : activeDoc && activeDoc.format.toLowerCase() === 'docx' && loadedContent.bytes ? (
+          <Suspense fallback={<ViewerFallback label="Loading DOCX engine..." />}>
+            <LazyDocxViewer
+              key={activeDoc.id}
+              documentId={activeDoc.id}
+              data={loadedContent.bytes}
+              zoom={zoom}
+            />
+          </Suspense>
+        ) : activeDoc ? (
           <TextViewer
-            documentId={activeDoc?.id || 'demo'}
-            initialText={docText}
-            onSaveText={handleSaveText}
-            onExtractToEditor={() => setMode('edit-prompt')}
+            key={activeDoc.id}
+            documentId={activeDoc.id}
+            initialText={loadedContent.text}
+            zoom={zoom}
           />
-        )}
+        ) : null}
       </div>
     </aside>
   );
