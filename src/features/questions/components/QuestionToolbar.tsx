@@ -7,7 +7,7 @@ import {
   Upload,
   ZoomIn,
   ZoomOut,
-} from 'lucide-react';
+} from '../../../ui/icons';
 import type { DocumentMetadata } from '../types';
 
 interface QuestionToolbarProps {
@@ -24,7 +24,7 @@ interface QuestionToolbarProps {
 }
 
 const KEYCAP_ICON_BTN =
-  'flex h-8 w-8 items-center justify-center rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] transition-all hover:bg-[#F7F4EE] hover:text-[#1D1C1A] active:translate-y-[1px] active:shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:translate-y-0';
+  'flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] motion-safe:transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:translate-y-[1px] active:shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:translate-y-0';
 
 export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
   documents,
@@ -43,13 +43,13 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
   const hasMultipleDocs = documents.length > 1;
 
   return (
-    <div className="shrink-0 border-b border-[#E4E0D8] bg-[#FAF8F5]">
+    <div className="question-toolbar shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
       {/* Dedicated Document Tab Strip when multiple documents are open */}
       {hasMultipleDocs && (
         <div
           role="tablist"
           aria-label="Open documents"
-          className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-b border-[#E4E0D8] bg-[#ECE9E2]/55 px-3 py-1.5"
+          className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-tray)]/55 px-3 py-1.5"
         >
           {documents.map((doc) => {
             const isActive = doc.id === activeDoc.id;
@@ -61,15 +61,15 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
                 aria-selected={isActive}
                 onClick={() => onSelectDoc(doc.id)}
                 title={doc.originalFilename}
-                className={`flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] ${
+                className={`flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium motion-safe:transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] ${
                   isActive
-                    ? 'border-[#D8D3C8] bg-[#FFFFFF] text-[#1D1C1A] shadow-[0_1px_0_0_#D8D3C8]'
-                    : 'border-transparent text-[#5C5852] hover:bg-[#FFFFFF]/70 hover:text-[#1D1C1A]'
+                    ? 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                    : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]/70 hover:text-[var(--text-primary)]'
                 }`}
               >
                 <FileText
                   className={`h-3.5 w-3.5 shrink-0 ${
-                    isActive ? 'text-[#E05A3A]' : 'text-[#8A847A]'
+                    isActive ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)]'
                   }`}
                   strokeWidth={1.75}
                 />
@@ -77,8 +77,8 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
                 <span
                   className={`rounded px-1 py-0.5 text-[10px] font-semibold uppercase ${
                     isActive
-                      ? 'bg-[#FEF2EE] text-[#C94B2D]'
-                      : 'bg-[#E4E0D8]/60 text-[#5C5852]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-hover)]'
+                      : 'bg-[var(--border-subtle)]/60 text-[var(--text-secondary)]'
                   }`}
                 >
                   {doc.format}
@@ -90,25 +90,25 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
       )}
 
       {/* Primary Controls Row */}
-      <div className="flex min-h-[44px] flex-wrap items-center justify-between gap-2 px-3 py-1.5">
+      <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-3 py-1.5">
         {/* Left: Filename + Format Tag */}
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <FileText className="h-4 w-4 shrink-0 text-[#5C5852]" strokeWidth={1.75} />
+        <div className="question-toolbar-filename flex min-w-0 items-center gap-2">
+          <FileText className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
           <span
-            className="truncate text-[14px] font-medium text-[#1D1C1A]"
+            className="truncate text-[14px] font-medium text-[var(--text-primary)]"
             title={activeDoc.originalFilename}
           >
             {activeDoc.originalFilename}
           </span>
-          <span className="shrink-0 rounded-md border border-[#E4E0D8] bg-[#F4F2ED] px-1.5 py-0.5 text-[11px] font-medium uppercase text-[#5C5852]">
+          <span className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11px] font-medium uppercase text-[var(--text-secondary)]">
             {activeDoc.format}
           </span>
         </div>
 
         {/* Right: Format-Relevant Controls ONLY */}
-        <div className="flex shrink-0 flex-wrap items-center gap-1">
+        <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1">
           {showPdfPagination && (
-            <div className="mr-1 flex items-center gap-1 border-r border-[#E4E0D8] pr-2">
+            <div className="mr-1 flex items-center gap-1 border-r border-[var(--border-subtle)] pr-2">
               <button
                 type="button"
                 onClick={() => onPageChange(Math.max(1, currentPage - 1))}
@@ -119,7 +119,7 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
               >
                 <ChevronLeft className="h-4 w-4" strokeWidth={1.75} />
               </button>
-              <span className="whitespace-nowrap px-1.5 text-[12px] font-medium tabular-nums text-[#5C5852]">
+              <span className="whitespace-nowrap px-1.5 text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">
                 Page {currentPage} / {numPages}
               </span>
               <button
@@ -151,7 +151,7 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
               onClick={() => onZoomChange(1.0)}
               aria-label="Reset zoom to 100%"
               title="Reset zoom (100%)"
-              className="h-8 rounded-lg px-2 text-[12px] font-medium tabular-nums text-[#5C5852] transition-colors hover:bg-[#F5F2EB] hover:text-[#1D1C1A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E05A3A]"
+              className="h-8 rounded-lg px-2 text-[12px] font-medium tabular-nums text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
             >
               {Math.round(zoom * 100)}%
             </button>
@@ -166,7 +166,7 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
             </button>
           </div>
 
-          <div className="ml-1 flex items-center gap-1 border-l border-[#E4E0D8] pl-2">
+          <div className="ml-1 flex items-center gap-1 border-l border-[var(--border-subtle)] pl-2">
             <button
               type="button"
               onClick={onImportClick}
@@ -183,7 +183,7 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
               aria-label="Remove document"
               title="Remove document"
               data-testid="remove-document-btn"
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] transition-all hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#C93B2B] active:translate-y-[1px] active:shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E05A3A]"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] motion-safe:transition-colors hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#C93B2B] active:translate-y-[1px] active:shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
             >
               <Trash2 className="h-4 w-4" strokeWidth={1.75} />
             </button>

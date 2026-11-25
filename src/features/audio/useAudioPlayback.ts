@@ -1,11 +1,12 @@
 /**
  * Custom React hook for high-precision audio playback in IELTS Listening Studio.
  * Uses a monotonic performance.now() clock anchored to audio.currentTime for
- * smooth 60fps karaoke synchronization while throttling React UI state updates.
+ * smooth 60fps karaoke synchronization while keeping React UI updates decoupled.
  */
 
 import { useState, useEffect, useRef, useCallback } from 'react';
 import type { PlaybackRate, UseAudioPlaybackReturn } from './types';
+import { createPlaybackClock } from './playbackClock';
 
 interface UseAudioPlaybackOptions {
   src?: string | null;
@@ -39,7 +40,6 @@ const clockChannelRegistry = new WeakMap<
   ClockChannel
 >();
 
-const REACT_TIME_THROTTLE_MS = 100;
 const HARD_DRIFT_SNAP_MS = 180;
 const MAX_CLOCK_LEAD_MS = 320;
 const INITIAL_START_LEAD_MS = 120;
@@ -84,8 +84,6 @@ export function useAudioPlayback({
 }: UseAudioPlaybackOptions = {}): UseAudioPlaybackReturn {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const rafIdRef = useRef<number | null>(null);
-  const lastReactEmitTimeMsRef = useRef<number>(0);
-  const lastReactEmitPerfRef = useRef<number>(0);
   const lastClockNotifiedMsRef = useRef<number>(-1);
   const previousBlobUrlRef = useRef<string | null>(null);
   const prevSrcPropRef = useRef<string | null | undefined>(src);
@@ -105,7 +103,7 @@ export function useAudioPlayback({
 
   const [audioSource, setAudioSource] = useState<string | null>(src);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [currentTimeMs, setCurrentTimeMs] = useState<number>(0);
+  const [clock] = useState(createPlaybackClock);
   const [durationMs, setDurationMs] = useState<number>(initialDurationMs);
   const [playbackRate, setPlaybackRateState] = useState<PlaybackRate>(1.0);
   const [volume, setVolumeState] = useState<number>(initialVolume);
@@ -124,27 +122,19 @@ export function useAudioPlayback({
     return Math.max(0, ms);
   }, []);
 
-  const emitClock = useCallback((timeMs: number, playing: boolean, force = false) => {
-    if (!force && Math.abs(timeMs - lastClockNotifiedMsRef.current) < 0.5) {
-      return;
-    }
-    lastClockNotifiedMsRef.current = timeMs;
-    listenersRef.current.forEach((listener) => {
-      listener(timeMs, playing);
-    });
-  }, []);
-
-  const emitReactTime = useCallback((ms: number, force = false) => {
-    const rounded = Math.round(ms);
-    const now = performance.now();
-    if (!force) {
-      if (rounded === lastReactEmitTimeMsRef.current) return;
-      if (now - lastReactEmitPerfRef.current < REACT_TIME_THROTTLE_MS) return;
-    }
-    lastReactEmitTimeMsRef.current = rounded;
-    lastReactEmitPerfRef.current = now;
-    setCurrentTimeMs(rounded);
-  }, []);
+  const emitClock = useCallback(
+    (timeMs: number, playing: boolean, force = false) => {
+      if (!force && Math.abs(timeMs - lastClockNotifiedMsRef.current) < 0.5) {
+        return;
+      }
+      lastClockNotifiedMsRef.current = timeMs;
+      clock.setTimeMs(Math.round(timeMs));
+      listenersRef.current.forEach((listener) => {
+        listener(timeMs, playing);
+      });
+    },
+    [clock],
+  );
 
   const sampleClockMs = useCallback(
     (now = performance.now()): number => {
@@ -285,7 +275,6 @@ export function useAudioPlayback({
       if (audio) {
         const ms = resetAnchor(audio.currentTime * 1000, false, false);
         emitClock(ms, false, true);
-        emitReactTime(ms, true);
       }
     };
 
@@ -303,7 +292,6 @@ export function useAudioPlayback({
         const endMs = Math.round(audio.duration * 1000) || durationMsRef.current || 0;
         const ms = resetAnchor(endMs, false, false);
         emitClock(ms, false, true);
-        emitReactTime(ms, true);
       }
     };
 
@@ -348,7 +336,6 @@ export function useAudioPlayback({
         false,
       );
       emitClock(ms, !audio.paused, true);
-      emitReactTime(ms, true);
     };
 
     const onRateChange = () => {
@@ -363,7 +350,6 @@ export function useAudioPlayback({
       if (audio && !audio.paused) {
         const ms = sampleClockMs(performance.now());
         emitClock(ms, true);
-        emitReactTime(ms);
       }
     };
 
@@ -423,7 +409,7 @@ export function useAudioPlayback({
         audio.load();
       }
     };
-  }, [clampTimeMs, emitClock, emitReactTime, resetAnchor, sampleClockMs]);
+  }, [clampTimeMs, emitClock, resetAnchor, sampleClockMs]);
 
   // Synchronize volume and mute state to HTMLAudioElement without tearing down listeners
   useEffect(() => {
@@ -467,7 +453,6 @@ export function useAudioPlayback({
       if (audio && !audio.paused) {
         const ms = sampleClockMs(performance.now());
         emitClock(ms, true);
-        emitReactTime(ms);
         rafIdRef.current = requestAnimationFrame(tick);
       }
     };
@@ -480,7 +465,7 @@ export function useAudioPlayback({
         rafIdRef.current = null;
       }
     };
-  }, [emitClock, emitReactTime, isPlaying, sampleClockMs]);
+  }, [emitClock, isPlaying, sampleClockMs]);
 
   // Load new audio source when audioSource changes
   useEffect(() => {
@@ -497,7 +482,6 @@ export function useAudioPlayback({
       isBufferingRef.current = false;
       const ms = resetAnchor(0, false, false);
       emitClock(ms, false, true);
-      emitReactTime(ms, true);
       setIsPlaying(false);
       setIsBuffering(false);
       setError(null);
@@ -510,7 +494,6 @@ export function useAudioPlayback({
     isBufferingRef.current = false;
     const ms = resetAnchor(0, false, false);
     emitClock(ms, false, true);
-    emitReactTime(ms, true);
     setIsEnded(false);
     setIsBuffering(false);
     setError(null);
@@ -520,7 +503,7 @@ export function useAudioPlayback({
         console.warn('Autoplay prevented:', err);
       });
     }
-  }, [audioSource, autoPlay, emitClock, emitReactTime, resetAnchor]);
+  }, [audioSource, autoPlay, emitClock, resetAnchor]);
 
   // Handle src prop change from parent only when the prop itself changes
   useEffect(() => {
@@ -597,9 +580,8 @@ export function useAudioPlayback({
       };
 
       emitClock(clampedMs, isPlayingRef.current, true);
-      emitReactTime(clampedMs, true);
     },
-    [emitClock, emitReactTime],
+    [emitClock],
   );
 
   // Jump relative milliseconds using the live interpolated clock
@@ -703,18 +685,17 @@ export function useAudioPlayback({
     durationMsRef.current = 0;
     const ms = resetAnchor(0, false, false);
     emitClock(ms, false, true);
-    emitReactTime(ms, true);
     setAudioSource(null);
     setIsPlaying(false);
     setIsBuffering(false);
     setDurationMs(0);
     setIsEnded(false);
     setError(null);
-  }, [emitClock, emitReactTime, resetAnchor]);
+  }, [emitClock, resetAnchor]);
 
   return {
     isPlaying,
-    currentTimeMs,
+    clock,
     durationMs,
     playbackRate,
     volume,

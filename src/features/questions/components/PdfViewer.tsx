@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.mjs?url';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle } from '../../../ui/icons';
 
 // Configure Vite Web Worker for offline-first pdfjs-dist rendering
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -11,6 +11,7 @@ interface PdfViewerProps {
   data: Uint8Array;
   currentPage: number;
   zoom: number;
+  isResizing?: boolean;
   onPageCountLoaded?: (pages: number) => void;
 }
 
@@ -38,6 +39,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   data,
   currentPage,
   zoom,
+  isResizing = false,
   onPageCountLoaded,
 }) => {
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -56,22 +58,27 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
   // 0. Measure scroll container width so PDF auto-fits cleanly on resize/split drag
   useEffect(() => {
+    // While dragging, let CSS fit the existing canvas without rerasterizing it.
+    if (isResizing) return;
     const el = scrollContainerRef.current;
     if (!el) return;
 
     const updateWidth = (rawWidth: number) => {
-      const next = Math.round(rawWidth);
+      const next = Math.floor(rawWidth);
       if (next > 0) {
-        setContainerWidth((prev) => (Math.abs(next - prev) >= 2 ? next : prev));
+        setContainerWidth(next);
       }
     };
 
-    updateWidth(el.clientWidth);
+    const measureContentWidth = () => {
+      const style = getComputedStyle(el);
+      updateWidth(el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+    };
+    measureContentWidth();
 
     if (typeof ResizeObserver === 'undefined') {
-      const handleResize = () => updateWidth(el.clientWidth);
-      window.addEventListener('resize', handleResize);
-      return () => window.removeEventListener('resize', handleResize);
+      window.addEventListener('resize', measureContentWidth);
+      return () => window.removeEventListener('resize', measureContentWidth);
     }
 
     const observer = new ResizeObserver((entries) => {
@@ -82,7 +89,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     observer.observe(el);
 
     return () => observer.disconnect();
-  }, []);
+  }, [isResizing]);
 
   // 1. Load PDF Document from Uint8Array offline-first (no external CDNs)
   useEffect(() => {
@@ -174,11 +181,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         if (currentSeq !== renderSeqRef.current) return;
 
         const unscaledViewport = page.getViewport({ scale: 1.0 });
-        const measuredWidth =
-          containerWidth > 0 ? containerWidth : scrollContainerRef.current?.clientWidth || 640;
+        const contentWidth = containerWidth || 640;
+        // The page frame adds a 1px border on each side.
         const baseFitScale = Math.min(
           1.5,
-          Math.max(0.5, (measuredWidth - 48) / unscaledViewport.width),
+          Math.max(1, contentWidth - 2) / unscaledViewport.width,
         );
         const effectiveScale = baseFitScale * zoom;
 
@@ -191,7 +198,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         canvas.width = Math.floor(viewport.width * dpr);
         canvas.height = Math.floor(viewport.height * dpr);
         canvas.style.width = `${Math.floor(viewport.width)}px`;
-        canvas.style.height = `${Math.floor(viewport.height)}px`;
 
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx) return;
@@ -236,10 +242,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   }, [pdfDoc, currentPage, zoom, containerWidth]);
 
   return (
-    <div ref={scrollContainerRef} className="h-full overflow-auto bg-[#F4F2ED] p-4 sm:p-6">
+    <div ref={scrollContainerRef} className="h-full overflow-auto bg-[var(--bg-canvas)] p-4 sm:p-6">
       {loading && (
-        <div className="flex h-full flex-col items-center justify-center p-12 text-[#5C5852]">
-          <div className="mb-3 h-6 w-6 animate-spin rounded-full border-2 border-[#E4E0D8] border-t-[#E05A3A]" />
+        <div className="flex h-full flex-col items-center justify-center p-12 text-[var(--text-secondary)]">
+          <div className="mb-3 h-6 w-6 animate-spin rounded-full border-2 border-[var(--border-subtle)] border-t-[var(--accent-primary)]" />
           <p className="text-[13px] font-medium">Loading PDF document...</p>
         </div>
       )}
@@ -250,7 +256,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-lg border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B]">
               <AlertTriangle className="h-4 w-4" strokeWidth={1.75} />
             </div>
-            <p className="text-[14px] font-semibold text-[#1D1C1A]">Unable to display PDF</p>
+            <p className="text-[14px] font-semibold text-[var(--text-primary)]">Unable to display PDF</p>
             <p className="mt-1 text-[13px] leading-relaxed text-[#C93B2B]">{error}</p>
           </div>
         </div>
@@ -258,11 +264,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
       {!error && (
         <div
-          className={`mx-auto w-fit overflow-hidden rounded-lg border border-[#E4E0D8] bg-[#FFFFFF] shadow-[0_1px_3px_rgba(29,28,26,0.06)] ${
+          className={`document-sheet mx-auto w-fit overflow-hidden border border-[var(--border-subtle)] bg-white ${zoom <= 1 ? 'max-w-full' : ''} ${
             loading ? 'hidden' : 'block'
           }`}
         >
-          <canvas ref={pdfCanvasRef} className="block" />
+          <canvas ref={pdfCanvasRef} className={`block h-auto ${zoom <= 1 ? 'max-w-full' : ''}`} />
         </div>
       )}
     </div>

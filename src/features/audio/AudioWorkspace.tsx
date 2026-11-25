@@ -1,20 +1,14 @@
 /**
- * AudioWorkspace component for IELTS Listening Studio.
- * Clean, professional workspace displaying:
- * - Empty state with AudioDropzone when no audio is loaded.
- * - Loaded state with AudioFileCard (metadata, transcribe action, replace/remove)
- *   and compact AudioPlayer when audio is present.
+ * Audio import, file management, and transcription controls.
  */
 
 import React, { useState } from 'react';
 import { AudioDropzone } from './AudioDropzone';
 import { AudioFileCard } from './AudioFileCard';
-import { AudioPlayer } from './AudioPlayer';
 import type { AudioWorkspaceProps, AudioMetadata } from './types';
 
 export const AudioWorkspace: React.FC<AudioWorkspaceProps> = ({
   metadata,
-  playback,
   transcriptionState,
   transcriptionError,
   hasTranscript = false,
@@ -48,11 +42,11 @@ export const AudioWorkspace: React.FC<AudioWorkspaceProps> = ({
         <div className="flex flex-col gap-2">
           {isReplacingAudio && (
             <div className="flex items-center justify-between pb-1">
-              <span className="text-[13px] font-medium text-[#1D1C1A]">Replace Audio File</span>
+              <span className="text-[13px] font-medium text-[var(--text-primary)]">Replace Audio File</span>
               <button
                 type="button"
                 onClick={handleCancelReplace}
-                className="text-[12px] font-medium text-[#5C5852] hover:text-[#1D1C1A] hover:underline"
+                className="text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
               >
                 Cancel replace
               </button>
@@ -64,24 +58,15 @@ export const AudioWorkspace: React.FC<AudioWorkspaceProps> = ({
           />
         </div>
       ) : (
-        /* 2. Loaded State: File Card + Audio Player */
-        <div className="flex flex-col gap-2.5">
-          <AudioFileCard
-            metadata={metadata}
-            transcriptionState={transcriptionState}
-            transcriptionError={transcriptionError}
-            hasTranscript={hasTranscript}
-            onTranscribeClick={onTranscribeClick}
-            onReplaceAudio={handleStartReplace}
-            onRemoveAudio={onRemoveAudio}
-          />
-
-          <AudioPlayer
-            src={playback?.audioSource || metadata.sourceUrl}
-            metadata={metadata}
-            playback={playback}
-          />
-        </div>
+        <AudioFileCard
+          metadata={metadata}
+          transcriptionState={transcriptionState}
+          transcriptionError={transcriptionError}
+          hasTranscript={hasTranscript}
+          onTranscribeClick={onTranscribeClick}
+          onReplaceAudio={handleStartReplace}
+          onRemoveAudio={onRemoveAudio}
+        />
       )}
     </div>
   );

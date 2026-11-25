@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { renderAsync } from 'docx-preview';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle } from '../../../ui/icons';
 
 interface DocxViewerProps {
   documentId: string;
@@ -151,12 +151,12 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
   const zoomRatio = zoom > 0 ? zoom : 1;
 
   return (
-    <div className="h-full overflow-auto bg-[#F4F2ED] p-4 sm:p-6">
+    <div className="h-full overflow-auto bg-[var(--bg-canvas)] p-4 sm:p-6">
       <style>{DOCX_FLOW_STYLES}</style>
 
       {loading && (
-        <div className="flex h-full flex-col items-center justify-center p-12 text-[#5C5852]">
-          <div className="mb-3 h-6 w-6 animate-spin rounded-full border-2 border-[#E4E0D8] border-t-[#E05A3A]" />
+        <div className="flex h-full flex-col items-center justify-center p-12 text-[var(--text-secondary)]">
+          <div className="mb-3 h-6 w-6 animate-spin rounded-full border-2 border-[var(--border-subtle)] border-t-[var(--accent-primary)]" />
           <p className="text-[13px] font-medium">Loading Word document...</p>
         </div>
       )}
@@ -167,7 +167,7 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
             <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-lg border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B]">
               <AlertTriangle className="h-4 w-4" strokeWidth={1.75} />
             </div>
-            <p className="text-[14px] font-semibold text-[#1D1C1A]">Unable to display DOCX</p>
+            <p className="text-[14px] font-semibold text-[var(--text-primary)]">Unable to display DOCX</p>
             <p className="mt-1 text-[13px] leading-relaxed text-[#C93B2B]">{error}</p>
           </div>
         </div>
@@ -175,7 +175,7 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
 
       {!error && (
         <div
-          className={`mx-auto w-full max-w-[760px] overflow-hidden rounded-xl border border-[#E4E0D8] bg-[#FFFFFF] p-5 shadow-[0_1px_2px_rgba(29,28,26,0.04)] sm:p-7 ${
+          className={`document-sheet mx-auto w-full max-w-[760px] overflow-hidden border border-[var(--border-subtle)] bg-white p-5 sm:p-7 ${
             loading ? 'hidden' : 'block'
           }`}
         >

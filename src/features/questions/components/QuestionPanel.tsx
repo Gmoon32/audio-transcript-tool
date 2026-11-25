@@ -1,5 +1,5 @@
 import React, { Suspense, useState, useEffect, useCallback, useRef } from 'react';
-import { AlertTriangle, Ban, FileText, Upload, X } from 'lucide-react';
+import { AlertTriangle, Ban, FileText, Upload, X } from '../../../ui/icons';
 import type { DocumentMetadata } from '../types';
 import {
   attachDocumentToSession,
@@ -64,20 +64,22 @@ const EMPTY_LOADED_CONTENT: LoadedDocContent = {
 };
 
 export interface QuestionPanelProps {
+  isResizing?: boolean;
   sessionId?: string | null;
   onDocumentImported?: (doc: DocumentMetadata) => void;
   className?: string;
 }
 
 const ViewerFallback: React.FC<{ label: string }> = ({ label }) => (
-  <div className="flex h-full flex-col items-center justify-center bg-[#F4F2ED] p-8 text-[#5C5852]">
-    <div className="mb-2.5 h-6 w-6 animate-spin rounded-full border-2 border-[#E4E0D8] border-t-[#E05A3A]" />
+  <div className="flex h-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-8 text-[var(--text-secondary)]">
+    <div className="mb-2.5 h-6 w-6 animate-spin rounded-full border-2 border-[var(--border-subtle)] border-t-[var(--accent-primary)]" />
     <p className="text-[13px] font-medium">{label}</p>
   </div>
 );
 
 export const QuestionPanel: React.FC<QuestionPanelProps> = ({
   sessionId = null,
+  isResizing = false,
   onDocumentImported,
   className = '',
 }) => {
@@ -569,7 +571,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`relative flex h-full flex-col overflow-hidden bg-[#F4F2ED] ${className}`}
+      className={`relative flex h-full flex-col overflow-hidden ${className}`}
     >
       <input
         type="file"
@@ -578,6 +580,11 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
         accept=".pdf,.docx,.txt,.text,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
         className="hidden"
       />
+
+      <div className="studio-panel-heading">
+        <FileText aria-hidden="true" size={20} strokeWidth={1.75} />
+        <h2>Question paper</h2>
+      </div>
 
       {/* Security / Validation Alert Banner */}
       {dropError && (
@@ -594,7 +601,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
             onClick={() => setDropError(null)}
             aria-label="Dismiss error"
             title="Dismiss error"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B] transition-colors hover:bg-[#FEE2E2] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E05A3A]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#FECACA] bg-[var(--bg-surface)] text-[#C93B2B] transition-colors hover:bg-[#FEE2E2] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -604,18 +611,18 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
       {/* Drag & Drop Visual Overlay */}
       {dragState !== 'none' && (
         <div
-          className={`absolute inset-0 z-40 flex flex-col items-center justify-center p-6 backdrop-blur-xs transition-all ${
+          className={`absolute inset-0 z-40 flex flex-col items-center justify-center p-6  ${
             dragState === 'invalid'
               ? 'border-2 border-dashed border-[#C93B2B] bg-[#FEF2F2]/95'
-              : 'border-2 border-dashed border-[#E05A3A] bg-[#FEF2EE]/92'
+              : 'border-2 border-dashed border-[var(--accent-primary)] bg-[var(--accent-soft)]/92'
           }`}
         >
           {dragState === 'invalid' ? (
             <div className="max-w-xs space-y-2 text-center">
-              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B] shadow-2xs">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[#FECACA] bg-[var(--bg-surface)] text-[#C93B2B] shadow-2xs">
                 <Ban className="h-5 w-5" strokeWidth={1.75} />
               </div>
-              <p className="text-[15px] font-semibold text-[#1D1C1A]">Unsupported or unsafe file</p>
+              <p className="text-[15px] font-semibold text-[var(--text-primary)]">Unsupported or unsafe file</p>
               <p className="text-[13px] text-[#C93B2B]">
                 Executables, archives, and disk images (.exe, .iso, .zip) are blocked. Drop a PDF,
                 DOCX, or TXT file instead.
@@ -623,11 +630,11 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
             </div>
           ) : (
             <div className="max-w-xs space-y-2 text-center">
-              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[#F7CFC3] bg-[#FFFFFF] text-[#E05A3A] shadow-2xs">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--accent-border)] bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs">
                 <Upload className="h-5 w-5" strokeWidth={1.75} />
               </div>
-              <p className="text-[15px] font-semibold text-[#1D1C1A]">Drop document to open</p>
-              <p className="text-[13px] text-[#5C5852]">Supports PDF, DOCX and TXT</p>
+              <p className="text-[15px] font-semibold text-[var(--text-primary)]">Drop document to open</p>
+              <p className="text-[13px] text-[var(--text-secondary)]">Supports PDF, DOCX and TXT</p>
             </div>
           )}
         </div>
@@ -650,30 +657,24 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
       )}
 
       {/* Main Content Area */}
-      <div className="relative flex-1 overflow-hidden bg-[#F4F2ED]">
+      <div className="relative min-h-0 flex-1 overflow-hidden bg-[var(--bg-subtle)]">
         {!activeDoc && !loadingDocs ? (
           /* Clean Empty State */
-          <div className="flex h-full items-center justify-center p-6">
-            <div className="flex max-w-sm flex-col items-center text-center">
-              <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-xl border border-[#E4E0D8] bg-[#FFFFFF] text-[#5C5852] shadow-[0_1px_2px_rgba(29,28,26,0.04)]">
-                <FileText className="h-5 w-5" strokeWidth={1.75} />
-              </div>
-              <h2 className="text-[15px] font-semibold text-[#1D1C1A]">
-                No document imported yet
-              </h2>
-              <p className="mt-1.5 text-[13px] leading-relaxed text-[#5C5852]">
-                Import an IELTS question paper to view it alongside your transcript.
+          <div className="question-empty flex overflow-y-auto">
+            <div className="question-sheet">
+              <h3 className="font-[family-name:var(--font-heading)] text-[21px] font-bold tracking-tight">Open a question paper</h3>
+              <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
+                Drop a PDF, DOCX or TXT file here.
               </p>
               <button
                 type="button"
                 onClick={handleImportClick}
                 data-testid="import-document-btn"
-                className="mt-5 inline-flex h-9 items-center gap-2 rounded-lg border border-[#C94B2D] bg-[#E05A3A] px-4 text-[13px] font-medium text-white shadow-[0_2px_0_0_#A93C21] transition-all hover:bg-[#D14F30] active:translate-y-[1px] active:shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] focus-visible:ring-offset-2"
+                className="studio-secondary-button mt-4 inline-flex min-h-9 items-center gap-2 rounded-lg px-3.5 text-[13px] font-semibold"
               >
                 <Upload className="h-4 w-4" strokeWidth={1.75} />
-                <span>Import Document</span>
+                <span>Import document</span>
               </button>
-              <p className="mt-3 text-[12px] text-[#8A847A]">Supports PDF, DOCX and TXT</p>
             </div>
           </div>
         ) : loadingDocs || contentLoading || !isActiveContentReady ? (
@@ -681,10 +682,10 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
         ) : contentError ? (
           <div className="flex h-full items-center justify-center p-6">
             <div className="max-w-md rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-5 text-center">
-              <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-lg border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B]">
+              <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-lg border border-[#FECACA] bg-[var(--bg-surface)] text-[#C93B2B]">
                 <AlertTriangle className="h-4 w-4" strokeWidth={1.75} />
               </div>
-              <p className="text-[14px] font-semibold text-[#1D1C1A]">Unable to load document</p>
+              <p className="text-[14px] font-semibold text-[var(--text-primary)]">Unable to load document</p>
               <p className="mt-1 text-[13px] leading-relaxed text-[#C93B2B]">{contentError}</p>
             </div>
           </div>
@@ -696,6 +697,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
               data={loadedContent.bytes}
               currentPage={currentPage}
               zoom={zoom}
+              isResizing={isResizing}
               onPageCountLoaded={setNumPages}
             />
           </Suspense>

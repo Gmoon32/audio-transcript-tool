@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Loader2, CheckCircle2, AlertCircle, Ban, X } from 'lucide-react';
+import { Loader2, CheckCircle2, AlertCircle, Ban, X } from '../../../ui/icons';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { isTauri } from '@tauri-apps/api/core';
 import type {
@@ -145,25 +145,25 @@ export const TranscriptionProgress: React.FC<TranscriptionProgressProps> = ({
     <div
       role="status"
       aria-live="polite"
-      className={`rounded-lg border border-[#E4E0D8] bg-[#FFFFFF] p-3.5 shadow-xs transition-all select-none ${className}`}
+      className={`rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 shadow-xs motion-safe:transition-colors select-none ${className}`}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#1D1C1A] text-[#FAF8F5] shadow-[0_1.5px_0_0_rgba(0,0,0,0.28)]">
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--text-primary)] text-[var(--bg-subtle)] shadow-[0_1.5px_0_0_rgba(0,0,0,0.28)]">
             {status === 'Completed' ? (
               <CheckCircle2 className="h-4 w-4 text-emerald-400" strokeWidth={1.75} />
             ) : status === 'Failed' ? (
               <AlertCircle className="h-4 w-4 text-[#C93B2B]" strokeWidth={1.75} />
             ) : status === 'Cancelled' ? (
-              <Ban className="h-4 w-4 text-[#8A847A]" strokeWidth={1.75} />
+              <Ban className="h-4 w-4 text-[var(--text-muted)]" strokeWidth={1.75} />
             ) : (
-              <Loader2 className="h-4 w-4 animate-spin text-[#E05A3A]" strokeWidth={1.75} />
+              <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-primary)]" strokeWidth={1.75} />
             )}
           </div>
 
           <div>
             <div className="flex items-center gap-2">
-              <h4 className="text-xs font-semibold text-[#1D1C1A]">
+              <h4 className="text-xs font-semibold text-[var(--text-primary)]">
                 {status === 'Completed'
                   ? 'Transcription Finished'
                   : status === 'Cancelled'
@@ -173,13 +173,13 @@ export const TranscriptionProgress: React.FC<TranscriptionProgressProps> = ({
                       : 'Transcribing Audio...'}
               </h4>
               {hasNumericProgress && status === 'Running' && (
-                <span className="rounded bg-[#ECE9E2] px-1.5 py-0.2 font-mono text-[10px] text-[#5C5852] font-semibold tabular-nums border border-[#E4E0D8]">
+                <span className="rounded bg-[var(--bg-tray)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)] font-semibold tabular-nums border border-[var(--border-subtle)]">
                   {percent}%
                 </span>
               )}
             </div>
 
-            <p className="text-[11px] text-[#8A847A]">
+            <p className="text-[11px] text-[var(--text-muted)]">
               {stage}
               {message ? ` • ${message}` : ''}
             </p>
@@ -191,7 +191,7 @@ export const TranscriptionProgress: React.FC<TranscriptionProgressProps> = ({
             type="button"
             onClick={handleCancel}
             disabled={isCancelling}
-            className="flex items-center gap-1 rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] px-2 py-1 text-xs font-medium text-[#1D1C1A] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] active:translate-y-[1px] active:shadow-none transition-all disabled:opacity-40"
+            className="flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] active:translate-y-[1px] active:shadow-none motion-safe:transition-colors disabled:opacity-40"
             title="Cancel running transcription job"
             aria-label="Cancel transcription"
           >
@@ -202,28 +202,28 @@ export const TranscriptionProgress: React.FC<TranscriptionProgressProps> = ({
       </div>
 
       {/* Progress Track: Real numeric progress bar or indeterminate CSS animation */}
-      <div className="mt-2.5 overflow-hidden rounded-full bg-[#ECE9E2] h-1.5 relative">
+      <div className="mt-2.5 overflow-hidden rounded-full bg-[var(--bg-tray)] h-1.5 relative">
         {hasNumericProgress || status !== 'Running' ? (
           <div
-            className={`h-full transition-all duration-300 rounded-full ${
+            className={`h-full motion-safe:transition-[width] duration-300 rounded-full ${
               status === 'Completed'
                 ? 'bg-[#1F7A5A]'
                 : status === 'Failed'
                   ? 'bg-[#C93B2B]'
                   : status === 'Cancelled'
-                    ? 'bg-[#8A847A]'
-                    : 'bg-[#E05A3A]'
+                    ? 'bg-[var(--text-muted)]'
+                    : 'bg-[var(--accent-primary)]'
             }`}
             style={{ width: `${status === 'Completed' ? 100 : percent}%` }}
           />
         ) : (
           /* Clean Indeterminate CSS Progress Bar */
-          <div className="h-full bg-[#E05A3A] w-1/3 rounded-full animate-indeterminate" />
+          <div className="h-full bg-[var(--accent-primary)] w-1/3 rounded-full animate-indeterminate" />
         )}
       </div>
 
       {errorText && (
-        <div className="mt-2 text-xs text-[#C93B2B] bg-[#FEF2EE] p-2 rounded-lg border border-[#F7CFC3]">
+        <div className="mt-2 text-xs text-[#C93B2B] bg-[var(--accent-soft)] p-2 rounded-lg border border-[var(--accent-border)]">
           {errorText}
         </div>
       )}

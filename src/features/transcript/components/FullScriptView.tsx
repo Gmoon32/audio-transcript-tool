@@ -207,7 +207,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
     <div
       ref={scrollContainerRef ? undefined : fallbackScrollRef}
       onMouseUp={handleMouseUp}
-      className="max-w-[70ch] mx-auto space-y-6 font-sans text-[16px] leading-[1.8] text-[#1D1C1A] select-text py-2"
+      className="max-w-[70ch] mx-auto space-y-6 font-sans text-[16px] leading-[1.8] text-[var(--text-primary)] select-text py-2"
     >
       {paragraphs.map((para, paraIdx) => (
         <p key={`para-${paraIdx}`} className="text-justify [text-align-last:left]">
@@ -225,7 +225,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
                   if (onSentenceClick) onSentenceClick(sent);
                 }}
                 className={`transition-colors duration-100 ${
-                  matchesSearch ? 'bg-[#FDE7DF] text-[#7C2D12] rounded px-0.5' : ''
+                  matchesSearch ? 'bg-[var(--selection-bg)] text-[var(--selection-text)] rounded px-0.5' : ''
                 }`}
               >
                 {sentenceWords.length > 0 ? (

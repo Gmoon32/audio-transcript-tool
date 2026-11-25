@@ -78,7 +78,7 @@ export const WordSpan: React.FC<WordSpanProps> = memo(({
       }}
       title={`${formatTimeMs(word.startMs, true)} - ${formatTimeMs(word.endMs, true)} | Confidence: ${Math.round(word.confidence * 100)}%${isUserEdited ? ' (User Edited)' : ''}`}
       className={`karaoke-word group relative inline cursor-pointer px-[2px] -mx-[1px] py-0.5 rounded-[3px] select-text ${
-        isUserEdited ? 'border-b border-[#E05A3A]' : ''
+        isUserEdited ? 'border-b border-[var(--accent-primary)]' : ''
       }`}
     >
       {displayText}{' '}

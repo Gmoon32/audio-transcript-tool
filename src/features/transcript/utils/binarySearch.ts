@@ -8,6 +8,19 @@ export interface TimeInterval {
   endMs: number;
 }
 
+export const SENTENCE_HIGHLIGHT_TAIL_MS = 800;
+
+export function findTimeBoundary(boundaries: number[], timeMs: number): number {
+  let low = 0;
+  let high = boundaries.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (boundaries[mid] <= timeMs) low = mid + 1;
+    else high = mid;
+  }
+  return boundaries[low - 1] ?? 0;
+}
+
 /**
  * Performs a binary search to find the index of the item that contains the specified timeMs.
  * Returns -1 if time falls into silence or outside the collection boundaries.
@@ -68,7 +81,7 @@ export function findActiveSentenceIndex<T extends TimeInterval>(sentences: T[], 
     const s = sentences[candidate];
     // Keep active if within 800ms of end of sentence before the next one starts
     const nextStart = sentences[candidate + 1]?.startMs ?? Infinity;
-    if (timeMs >= s.startMs && timeMs < Math.min(s.endMs + 800, nextStart)) {
+    if (timeMs >= s.startMs && timeMs < Math.min(s.endMs + SENTENCE_HIGHLIGHT_TAIL_MS, nextStart)) {
       return candidate;
     }
   }

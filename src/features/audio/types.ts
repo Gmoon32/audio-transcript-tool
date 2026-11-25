@@ -1,3 +1,5 @@
+import type { PlaybackClock } from './playbackClock';
+
 /**
  * Types and interfaces for the IELTS Listening Studio Audio Workspace.
  */
@@ -43,7 +45,7 @@ export interface AudioPlaybackState {
 export interface UseAudioPlaybackReturn {
   // State
   isPlaying: boolean;
-  currentTimeMs: number;
+  clock: PlaybackClock;
   durationMs: number;
   playbackRate: PlaybackRate;
   volume: number;
@@ -69,7 +71,6 @@ export interface UseAudioPlaybackReturn {
 
 export interface AudioWorkspaceProps {
   metadata: AudioMetadata | null;
-  playback: UseAudioPlaybackReturn;
   transcriptionState: TranscriptionActionState;
   transcriptionError?: string | null;
   hasTranscript?: boolean;
