@@ -166,3 +166,68 @@
 .animate-indeterminate {
   animation: indeterminate-slide 1.35s ease-in-out infinite;
 }
+
+/* Zero-reflow 60fps karaoke word & timeline block states (driven via data-* attributes) */
+.karaoke-word {
+  color: #5C5852;
+  transition: background-color 45ms linear, color 45ms linear;
+}
+
+.karaoke-word:hover {
+  background-color: #F5F2EB;
+}
+
+.karaoke-word[data-word-state="past"] {
+  color: #1D1C1A;
+}
+
+.karaoke-word[data-word-state="active"] {
+  background-color: #FDE7DF;
+  color: #7C2D12;
+}
+
+.karaoke-word[data-low-confidence="true"]:not([data-word-state="active"]) {
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: rgba(138, 132, 122, 0.6);
+  text-underline-offset: 3px;
+}
+
+.timeline-block {
+  border-color: #E4E0D8;
+  background-color: #FFFFFF;
+  transition: background-color 80ms ease, border-color 80ms ease, box-shadow 80ms ease;
+}
+
+.timeline-block:hover {
+  border-color: #D8D3C8;
+  background-color: #FAF8F5;
+}
+
+.timeline-block[data-block-active="true"] {
+  border-color: #E4E0D8;
+  background-color: rgba(254, 242, 238, 0.5);
+  box-shadow: inset 3px 0 0 0 #E05A3A, 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+}
+
+.timeline-block[data-block-active="true"] .timeline-play-btn {
+  background-color: #E05A3A;
+  border-color: #E05A3A;
+  color: #FFFFFF;
+  box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+}
+
+.timeline-silence {
+  border-color: #E4E0D8;
+  background-color: #FAF8F5;
+  transition: background-color 80ms ease, border-color 80ms ease;
+}
+
+.timeline-silence:hover {
+  background-color: #F5F2EB;
+}
+
+.timeline-silence[data-block-active="true"] {
+  border-color: #E05A3A;
+  background-color: rgba(254, 242, 238, 0.6);
+}

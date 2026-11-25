@@ -8,11 +8,29 @@ pub const DEFAULT_MAX_PAUSE_MS: u64 = 750;
 /// Default maximum words allowed in a single sentence before forcing a boundary.
 pub const MAX_WORDS_PER_SENTENCE: usize = 35;
 
-/// Checks if a word ends with sentence-terminating punctuation (. ? !).
+/// Known abbreviations ending in '.' that should not trigger a sentence break.
+const COMMON_ABBREVIATIONS: &[&str] = &[
+    "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.", "vs.", "etc.", "e.g.", "i.e.",
+    "approx.", "dept.", "inc.", "ltd.", "co.", "corp.", "a.m.", "p.m.", "u.s.", "u.k.", "no.",
+    "fig.",
+];
+
+/// Checks if a word ends with sentence-terminating punctuation (. ? !),
+/// tolerating trailing closing quotes/brackets and ignoring common abbreviations.
 fn is_sentence_terminator(word: &Word) -> bool {
     let check_str = word.punctuated_text.as_deref().unwrap_or(&word.text);
-    let trimmed = check_str.trim_end();
-    trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!')
+    let trimmed = check_str
+        .trim_end()
+        .trim_end_matches(|c| matches!(c, '"' | '\'' | '”' | '’' | ')' | ']' | '}'));
+
+    if trimmed.ends_with('?') || trimmed.ends_with('!') {
+        return true;
+    }
+    if trimmed.ends_with('.') {
+        let lower = trimmed.to_ascii_lowercase();
+        return !COMMON_ABBREVIATIONS.contains(&lower.as_str());
+    }
+    false
 }
 
 /// Segments an ordered sequence of words into sentences using terminal punctuation (. ? !),

@@ -11,7 +11,9 @@ pub mod spoken_english;
 mod tests;
 
 pub use fallback::fallback_align_segment;
-pub use monotonic::{enforce_monotonic_alignment, validate_monotonic, MIN_WORD_DURATION_MS};
+pub use monotonic::{
+    enforce_monotonic_alignment, validate_monotonic, validate_non_overlapping, MIN_WORD_DURATION_MS,
+};
 pub use reconstruction::{clean_word_text, is_special_token, reconstruct_words_from_tokens};
 pub use sentence::{segment_sentences, DEFAULT_MAX_PAUSE_MS};
 pub use spoken_english::{
@@ -65,31 +67,51 @@ pub fn align_words_with_options(
 
     for segment in segments {
         let is_empty_tokens = segment.tokens.is_empty();
-        let all_zero_timestamps = !segment.tokens.is_empty()
-            && segment
-                .tokens
+        let text_tokens: Vec<_> = segment
+            .tokens
+            .iter()
+            .filter(|t| !is_special_token(&t.text) && !clean_word_text(&t.text).is_empty())
+            .collect();
+
+        let all_zero_timestamps = !text_tokens.is_empty()
+            && text_tokens
                 .iter()
                 .all(|t| t.start_ms == 0 && t.end_ms == 0);
 
-        // Calculate average token confidence
-        let avg_conf: f32 = if !segment.tokens.is_empty() {
-            segment.tokens.iter().map(|t| t.probability).sum::<f32>() / segment.tokens.len() as f32
+        // Calculate average confidence over real spoken text tokens (ignoring special/timestamp tokens)
+        let avg_conf: f32 = if !text_tokens.is_empty() {
+            text_tokens.iter().map(|t| t.probability).sum::<f32>() / text_tokens.len() as f32
         } else {
             0.0
         };
 
         let use_fallback = is_empty_tokens
+            || text_tokens.is_empty()
             || all_zero_timestamps
             || (avg_conf < options.low_confidence_threshold && avg_conf > 0.0);
 
+        let fallback_conf = (1.0 - segment.no_speech_prob).clamp(0.2, 0.9);
         let segment_words = if use_fallback {
-            fallback_align_segment(segment, (1.0 - segment.no_speech_prob).clamp(0.2, 0.9))
+            fallback_align_segment(segment, fallback_conf)
         } else {
             let reconstructed = reconstruct_words_from_tokens(&segment.tokens)?;
             if reconstructed.is_empty() {
                 fallback_align_segment(segment, 0.85)
             } else {
-                reconstructed
+                // Detect degenerate collapsed-segment alignment where all words share one timestamp
+                // despite the segment itself having a real duration.
+                let min_start = reconstructed.iter().map(|w| w.start_ms).min().unwrap_or(0);
+                let max_end = reconstructed.iter().map(|w| w.end_ms).max().unwrap_or(0);
+                let seg_span = segment.end_ms.saturating_sub(segment.start_ms);
+                let collapsed_multi_word = reconstructed.len() > 1
+                    && max_end.saturating_sub(min_start) < MIN_WORD_DURATION_MS
+                    && seg_span >= reconstructed.len() as u64 * MIN_WORD_DURATION_MS;
+
+                if collapsed_multi_word {
+                    fallback_align_segment(segment, avg_conf.clamp(0.2, 0.95))
+                } else {
+                    reconstructed
+                }
             }
         };
 

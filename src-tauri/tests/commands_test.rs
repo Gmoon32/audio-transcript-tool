@@ -1,11 +1,14 @@
 use chrono::Utc;
 use ielts_speaking_studio_lib::commands::{
-    attach_document_to_session_inner, import_audio_bytes_inner, import_document_bytes_inner,
+    attach_document_to_session_inner, compute_transcription_settings_hash, get_timeline_inner,
+    get_word_at_time_inner, import_audio_bytes_inner, import_document_bytes_inner,
     percent_decode_utf8, resolve_transcript_inner, start_transcription_with_model_dirs,
-    CommandError, ExportTranscriptResponse, FullScriptResponse, FullScriptSentencePayload,
+    translate_text_inner, translate_transcript_inner, CommandError, CurrentWordPayload,
+    ExportTranscriptResponse, FullScriptResponse, FullScriptSentencePayload,
     ImportAudioBytesResponse, ImportAudioResponse, ImportDocumentResponse,
-    StartTranscriptionResponse, TimelineBlockPayload, TimelineResponse, TimelineWordPayload,
-    TranscriptionStatusResponse, WordAtTimeResponse,
+    StartTranscriptionOptions, StartTranscriptionResponse, TimelineBlockPayload, TimelineResponse,
+    TimelineWordPayload, TranscriptTranslationResponse, TranscriptionStatusResponse,
+    TranslationResponse, WordAtTimeResponse, TRANSCRIPT_ALIGNMENT_CACHE_VERSION,
 };
 use ielts_speaking_studio_lib::events::{
     TranscriptionProgressPayload, TranscriptionStateChangedPayload, EVENT_TRANSCRIPTION_PROGRESS,
@@ -335,10 +338,11 @@ async fn test_ipc_payload_serialization_matches_api_contract() {
             formatted_time: "[00:00 - 00:01]".to_string(),
             start_ms: 0,
             end_ms: 1000,
-            text: "Hello".to_string(),
+            text: "Hello,".to_string(),
             words: vec![TimelineWordPayload {
                 id: "w1".to_string(),
                 text: "Hello".to_string(),
+                punctuated_text: Some("Hello,".to_string()),
                 start_ms: 0,
                 end_ms: 500,
                 confidence: 0.99,
@@ -350,12 +354,22 @@ async fn test_ipc_payload_serialization_matches_api_contract() {
     let json_str = serde_json::to_string(&timeline_resp).unwrap();
     assert!(json_str.contains("\"formattedTime\""));
     assert!(json_str.contains("\"blockIndex\""));
+    assert!(json_str.contains("\"punctuatedText\":\"Hello,\""));
 
     // 8. WordAtTimeResponse
     let word_time_resp = WordAtTimeResponse {
         time_ms: 500,
         is_silence: false,
-        current_word: None,
+        current_word: Some(CurrentWordPayload {
+            index: 0,
+            id: Uuid::new_v4(),
+            text: "Hello".to_string(),
+            punctuated_text: Some("Hello,".to_string()),
+            start_ms: 100,
+            end_ms: 400,
+            confidence: 0.99,
+            status: "AcousticAligned".to_string(),
+        }),
         current_sentence: None,
         current_segment_index: Some(0),
         next_word_start_ms: Some(800),
@@ -364,6 +378,7 @@ async fn test_ipc_payload_serialization_matches_api_contract() {
     assert!(json_str.contains("\"timeMs\""));
     assert!(json_str.contains("\"isSilence\""));
     assert!(json_str.contains("\"nextWordStartMs\""));
+    assert!(json_str.contains("\"punctuatedText\":\"Hello,\""));
 
     // 9. ImportDocumentResponse
     let doc_resp = ImportDocumentResponse {
@@ -815,5 +830,310 @@ async fn test_percent_decode_utf8_and_import_document_bytes_and_attach_session()
         .await
         .expect_err("missing doc must return error");
     assert_eq!(missing_err.error.code, "NOT_FOUND");
+}
+
+#[tokio::test]
+async fn test_resolve_opus_model_dir_requires_all_model_files() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+
+    let empty_dir = temp_dir.path().join("empty_opus");
+    fs::create_dir_all(&empty_dir).expect("create empty dir");
+
+    let partial_dir = temp_dir.path().join("partial_opus");
+    fs::create_dir_all(&partial_dir).expect("create partial dir");
+    fs::write(partial_dir.join("encoder_model_quantized.onnx"), b"stub").expect("write encoder");
+    fs::write(partial_dir.join("tokenizer.json"), b"{}").expect("write tokenizer");
+
+    let complete_dir = temp_dir.path().join("appdata_opus");
+    fs::create_dir_all(&complete_dir).expect("create complete dir");
+    for file in [
+        "encoder_model_quantized.onnx",
+        "decoder_model_quantized.onnx",
+        "decoder_with_past_model_quantized.onnx",
+        "tokenizer.json",
+    ] {
+        fs::write(complete_dir.join(file), b"stub").expect("write model file");
+    }
+
+    let selected = AppState::select_opus_model_dir(&[
+        empty_dir.clone(),
+        partial_dir.clone(),
+        complete_dir.clone(),
+    ]);
+    assert_eq!(selected, complete_dir);
+
+    let fallback = AppState::select_opus_model_dir(&[empty_dir, partial_dir]);
+    assert_eq!(
+        fallback,
+        std::path::PathBuf::from("models").join("opus-mt-en-vi")
+    );
+}
+
+#[tokio::test]
+async fn test_translate_text_and_transcript_inner_ipc() {
+    use speaking_core::models::translation::CachedTranslation;
+    use speaking_core::translation::OpusMtEngine;
+
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    // 1. Empty / whitespace input short-circuits cleanly via spawn_blocking without loading ONNX
+    let empty_resp: TranslationResponse = translate_text_inner("   ".to_string(), None, &state)
+        .await
+        .expect("whitespace translate_text_inner should succeed");
+    assert_eq!(empty_resp.original_text, "   ");
+    assert_eq!(empty_resp.normalized_text, "");
+    assert_eq!(empty_resp.translated_text, "");
+    assert_eq!(empty_resp.model_name, "opus-mt-en-vi-int8");
+    assert!(!empty_resp.cached);
+
+    // 2. Cached idiom-adapted translation through translate_text_inner + camelCase JSON wire check
+    let adapted_text = "It is very easy.";
+    state
+        .database
+        .save_translation(&CachedTranslation {
+            source_hash: OpusMtEngine::compute_cache_hash(adapted_text, "opus-mt-en-vi-int8"),
+            source_text: adapted_text.to_string(),
+            translated_text: "Nó rất dễ dàng.".to_string(),
+            model_name: "opus-mt-en-vi-int8".to_string(),
+            metadata: None,
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .expect("Save cached translation");
+
+    let cached_resp: TranslationResponse =
+        translate_text_inner("It is a piece of cake.".to_string(), None, &state)
+            .await
+            .expect("cached translate_text_inner should succeed");
+    assert_eq!(cached_resp.original_text, "It is a piece of cake.");
+    assert_eq!(cached_resp.normalized_text, adapted_text);
+    assert_eq!(cached_resp.translated_text, "Nó rất dễ dàng.");
+    assert_eq!(cached_resp.model_name, "opus-mt-en-vi-int8");
+    assert!(cached_resp.cached);
+    assert_eq!(cached_resp.idioms_detected.len(), 1);
+    assert_eq!(cached_resp.idioms_detected[0].phrase, "a piece of cake");
+
+    let json = serde_json::to_string(&cached_resp).expect("serialize TranslationResponse");
+    assert!(json.contains("\"originalText\""));
+    assert!(json.contains("\"normalizedText\""));
+    assert!(json.contains("\"translatedText\""));
+    assert!(json.contains("\"modelName\""));
+    assert!(json.contains("\"latencyMs\""));
+    assert!(json.contains("\"idiomsDetected\""));
+
+    // 3. Cached transcript translation through translate_transcript_inner (spawn_blocking)
+    let session_id = Uuid::new_v4();
+    let (transcript, _, _) = create_sample_transcript(session_id);
+    state
+        .database
+        .save_transcript(&transcript)
+        .expect("Save transcript");
+
+    for (src, vi) in [
+        ("Hello world.", "Chào thế giới."),
+        ("this is IELTS.", "đây là IELTS."),
+    ] {
+        state
+            .database
+            .save_translation(&CachedTranslation {
+                source_hash: OpusMtEngine::compute_cache_hash(src, "opus-mt-en-vi-int8"),
+                source_text: src.to_string(),
+                translated_text: vi.to_string(),
+                model_name: "opus-mt-en-vi-int8".to_string(),
+                metadata: None,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .expect("Save sentence cache entry");
+    }
+
+    let tr_resp: TranscriptTranslationResponse =
+        translate_transcript_inner(session_id, None, &state)
+            .await
+            .expect("translate_transcript_inner should succeed");
+    assert_eq!(tr_resp.session_id, session_id);
+    assert_eq!(tr_resp.total_sentences, 2);
+    assert_eq!(tr_resp.cached_sentences, 2);
+    assert_eq!(tr_resp.sentences[0].translated_text, "Chào thế giới.");
+    assert_eq!(tr_resp.sentences[1].translated_text, "đây là IELTS.");
+}
+
+#[tokio::test]
+async fn test_translate_text_inner_live_if_model_present() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let model_dir = AppState::resolve_opus_model_dir(&state.app_dir);
+    if !AppState::has_required_opus_files(&model_dir) {
+        return;
+    }
+
+    let live_resp = translate_text_inner("talking".to_string(), None, &state)
+        .await
+        .expect("live translate_text_inner for 'talking' should succeed");
+
+    assert!(!live_resp.cached);
+    assert!(!live_resp.translated_text.trim().is_empty());
+    assert!(!live_resp.translated_text.contains("y y y"));
+    assert!(
+        live_resp.translated_text.split_whitespace().count() <= 8,
+        "unexpectedly verbose/repetitive translation for 'talking': {}",
+        live_resp.translated_text
+    );
+    assert!(state.translation_engine.is_loaded());
+
+    let status = state.resource_manager.get_memory_status().await;
+    assert!(status.translation_loaded);
+
+    let cached_resp = translate_text_inner("talking".to_string(), None, &state)
+        .await
+        .expect("subsequent cached translate_text_inner should succeed");
+    assert!(cached_resp.cached);
+    assert_eq!(cached_resp.translated_text, live_resp.translated_text);
+}
+
+#[tokio::test]
+async fn test_transcript_cache_settings_hash_invalidates_pre_dtw_entries() {
+    use speaking_core::models::storage::CacheKey;
+    use speaking_core::storage::cache::{compute_file_sha256, compute_settings_hash};
+
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let opts: Option<StartTranscriptionOptions> = None;
+    let legacy_hash = compute_settings_hash(&opts).expect("legacy settings hash");
+    let v2_hash = compute_transcription_settings_hash(&opts);
+    assert_eq!(TRANSCRIPT_ALIGNMENT_CACHE_VERSION, "align_v2_dtw");
+    assert_ne!(
+        v2_hash, legacy_hash,
+        "alignment/DTW cache version must invalidate legacy transcript_cache keys"
+    );
+
+    let wav_bytes = build_minimal_wav(16_000, 300);
+    let imported = import_audio_bytes_inner("speech.wav".to_string(), &wav_bytes, &state)
+        .await
+        .expect("import wav");
+    let audio_hash = compute_file_sha256(&imported.file_path).expect("audio sha256");
+
+    let session_id = Uuid::new_v4();
+    let (mut legacy_transcript, _, _) = create_sample_transcript(session_id);
+    legacy_transcript.audio_hash = audio_hash.clone();
+    state
+        .database
+        .save_transcript(&legacy_transcript)
+        .expect("save legacy transcript");
+    state
+        .database
+        .cache_transcript_direct(
+            &CacheKey::new(&audio_hash, "base.en", &legacy_hash),
+            &legacy_transcript,
+        )
+        .expect("cache legacy transcript");
+
+    let empty_models_dir = temp_dir.path().join("empty_models");
+    fs::create_dir_all(&empty_models_dir).expect("create empty models dir");
+
+    // Pre-DTW cache entry must be bypassed instead of returning stale timestamps
+    let miss_resp = start_transcription_with_model_dirs(
+        Some(imported.file_path.clone()),
+        None,
+        None,
+        Some("base.en".to_string()),
+        Some(session_id),
+        None,
+        &state,
+        vec![empty_models_dir.clone()],
+    )
+    .await
+    .expect("job submission should succeed when legacy cache is bypassed");
+    assert!(!miss_resp.is_cached);
+    assert_eq!(miss_resp.status, "Queued");
+
+    // Versioned align_v2_dtw cache entry must hit deterministically
+    let (mut v2_transcript, _, _) = create_sample_transcript(session_id);
+    v2_transcript.audio_hash = audio_hash.clone();
+    state
+        .database
+        .save_transcript(&v2_transcript)
+        .expect("save v2 transcript");
+    state
+        .database
+        .cache_transcript_direct(
+            &CacheKey::new(&audio_hash, "base.en", &v2_hash),
+            &v2_transcript,
+        )
+        .expect("cache v2 transcript");
+
+    let hit_resp = start_transcription_with_model_dirs(
+        Some(imported.file_path),
+        None,
+        None,
+        Some("base.en".to_string()),
+        Some(session_id),
+        None,
+        &state,
+        vec![empty_models_dir],
+    )
+    .await
+    .expect("v2 cache lookup should succeed");
+    assert!(hit_resp.is_cached);
+    assert_eq!(hit_resp.status, "Completed");
+    assert_eq!(hit_resp.transcript_id, Some(v2_transcript.id));
+}
+
+#[tokio::test]
+async fn test_get_timeline_and_word_at_time_preserve_punctuated_text() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let session_id = Uuid::new_v4();
+    let now = Utc::now();
+    let mut w1 = Word::new("Hello", 100, 400, 0.98);
+    w1.punctuated_text = Some("Hello,".to_string());
+    let mut w2 = Word::new("world", 450, 800, 0.96);
+    w2.punctuated_text = Some("world.".to_string());
+
+    let s1 = Sentence::new("Hello, world.", 100, 800, vec![w1.clone(), w2.clone()]);
+    let transcript = Transcript {
+        id: Uuid::new_v4(),
+        session_id: Some(session_id),
+        audio_hash: "punct_hash_123".to_string(),
+        mode: TranscriptMode::RawAsr,
+        language: "en".to_string(),
+        full_text: "Hello, world.".to_string(),
+        words: vec![w1, w2],
+        sentences: vec![s1],
+        version: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    state
+        .database
+        .save_transcript(&transcript)
+        .expect("save punctuated transcript");
+
+    let timeline = get_timeline_inner(Some(session_id), None, &state)
+        .await
+        .expect("get_timeline_inner should succeed");
+    let speech_block = timeline
+        .blocks
+        .iter()
+        .find(|b| !b.is_silence)
+        .expect("speech block must exist");
+    assert_eq!(speech_block.words.len(), 2);
+    assert_eq!(speech_block.words[0].text, "Hello");
+    assert_eq!(speech_block.words[0].punctuated_text.as_deref(), Some("Hello,"));
+    assert_eq!(speech_block.words[1].text, "world");
+    assert_eq!(speech_block.words[1].punctuated_text.as_deref(), Some("world."));
+
+    let lookup = get_word_at_time_inner(Some(session_id), None, 200, &state)
+        .await
+        .expect("get_word_at_time_inner should succeed");
+    let current = lookup.current_word.expect("current_word should exist");
+    assert_eq!(current.text, "Hello");
+    assert_eq!(current.punctuated_text.as_deref(), Some("Hello,"));
 }
 

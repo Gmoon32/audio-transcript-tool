@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Languages,
   Copy,
@@ -34,6 +34,18 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
   const [data, setData] = useState<TranslationResponse | null>(cachedResponse || null);
   const [copied, setCopied] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const requestIdRef = useRef<number>(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Invalidate any in-flight requests (including retries) and clear timers on unmount
+  useEffect(() => {
+    return () => {
+      requestIdRef.current += 1;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // Close on Escape key
   useEffect(() => {
@@ -49,34 +61,43 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
 
   // Fetch translation
   useEffect(() => {
-    if (!isOpen || !text) return;
-
-    if (cachedResponse && cachedResponse.originalText === text) {
-      setData(cachedResponse);
+    if (!isOpen || !text) {
+      requestIdRef.current += 1;
+      setLoading(false);
       return;
     }
 
-    let isMounted = true;
+    const reqId = ++requestIdRef.current;
+
+    if (cachedResponse && cachedResponse.originalText === text) {
+      setData(cachedResponse);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     setError(null);
 
     translateText(text)
       .then((res) => {
-        if (isMounted) {
+        if (requestIdRef.current === reqId) {
           setData(res);
           setLoading(false);
         }
       })
       .catch((err) => {
-        if (isMounted) {
-          const errMsg = typeof err === 'string' ? err : err.message || 'Translation unavailable';
+        if (requestIdRef.current === reqId) {
+          const errMsg = typeof err === 'string' ? err : err?.message || 'Translation unavailable';
           setError(errMsg);
           setLoading(false);
         }
       });
 
     return () => {
-      isMounted = false;
+      if (requestIdRef.current === reqId) {
+        requestIdRef.current += 1;
+      }
     };
   }, [isOpen, text, cachedResponse]);
 
@@ -87,24 +108,36 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
     try {
       await navigator.clipboard.writeText(data.translatedText);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch (err) {
       console.error('Failed to copy translation', err);
     }
   };
 
   const handleRetry = () => {
+    if (!isOpen || !text) return;
+    const reqId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     translateText(text, { useCache: false })
       .then((res) => {
-        setData(res);
-        setLoading(false);
+        if (requestIdRef.current === reqId) {
+          setData(res);
+          setLoading(false);
+        }
       })
       .catch((err) => {
-        const errMsg = typeof err === 'string' ? err : err.message || 'Translation unavailable';
-        setError(errMsg);
-        setLoading(false);
+        if (requestIdRef.current === reqId) {
+          const errMsg = typeof err === 'string' ? err : err?.message || 'Translation unavailable';
+          setError(errMsg);
+          setLoading(false);
+        }
       });
   };
 

@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import { memo, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import './App.css';
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
 import {
@@ -47,6 +47,10 @@ const SWAP_STORAGE_KEY = 'ielts_listening_swapped_v2';
 const MIN_SPLIT_PERCENT = 28;
 const MAX_SPLIT_PERCENT = 72;
 const DEFAULT_SPLIT_PERCENT = 50;
+
+const MemoQuestionPanel = memo(QuestionPanel);
+const MemoSessionSwitcher = memo(SessionSwitcher);
+const MemoModelMonitorPopover = memo(ModelMonitorPopover);
 
 interface SessionWorkspaceCache {
   audioMetadata: AudioMetadata | null;
@@ -1102,7 +1106,7 @@ export function App() {
 
           <div className="hidden sm:block h-4 w-px bg-[#E4E0D8]" />
 
-          <SessionSwitcher
+          <MemoSessionSwitcher
             sessions={sessions}
             activeSession={currentSession}
             onSelectSession={handleSelectSession}
@@ -1114,7 +1118,7 @@ export function App() {
 
         {/* Right: Honest Model Status + Tactile Swap Panels Button */}
         <div className="flex items-center gap-2 shrink-0">
-          <ModelMonitorPopover />
+          <MemoModelMonitorPopover />
 
           <button
             type="button"
@@ -1195,7 +1199,7 @@ export function App() {
               transcript={activeWorkspace.transcript}
               fullScript={activeWorkspace.fullScript}
               timeline={activeWorkspace.timeline}
-              currentTimeMs={playback.currentTimeMs}
+              audioRef={playback.audioRef}
               isPlaying={playback.isPlaying}
               hasAudio={hasAudio}
               isTranscribing={isTranscribing}
@@ -1276,7 +1280,7 @@ export function App() {
               : 'md:flex-1 md:min-w-[280px]'
           }`}
         >
-          <QuestionPanel
+          <MemoQuestionPanel
             sessionId={currentSessionId}
             onDocumentImported={handleDocumentImported}
             className="h-full"

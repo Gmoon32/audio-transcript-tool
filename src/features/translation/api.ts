@@ -132,6 +132,30 @@ function mapOptionsToWire(options?: TranslationOptions): any {
 // Real Tauri IPC Methods (Zero Fabricated Data)
 // ============================================================================
 
+// In-flight deduplication map keyed by (text, normalized options) so concurrent
+// identical calls (e.g. React StrictMode double-effects) share one IPC request.
+const inFlightTranslations = new Map<string, Promise<TranslationResponse>>();
+
+function buildTranslationRequestKey(
+  text: string,
+  options?: TranslationOptions,
+): string {
+  if (!options) {
+    return JSON.stringify([text, null]);
+  }
+  return JSON.stringify([
+    text,
+    {
+      model: options.model ?? null,
+      intraThreads: options.intraThreads ?? null,
+      maxTokens: options.maxTokens ?? null,
+      normalizeSpokenReductions: options.normalizeSpokenReductions ?? null,
+      adaptIeltsIdioms: options.adaptIeltsIdioms ?? null,
+      useCache: options.useCache ?? null,
+    },
+  ]);
+}
+
 export async function translateText(
   text: string,
   options?: TranslationOptions,
@@ -142,11 +166,25 @@ export async function translateText(
     );
   }
 
-  const raw = await invoke<any>('translate_text', {
+  const requestKey = buildTranslationRequestKey(text, options);
+  const existing = inFlightTranslations.get(requestKey);
+  if (existing) {
+    return existing;
+  }
+
+  const requestPromise = invoke<any>('translate_text', {
     text,
     options: mapOptionsToWire(options),
-  });
-  return normalizeTranslationResponse(raw);
+  })
+    .then((raw) => normalizeTranslationResponse(raw))
+    .finally(() => {
+      if (inFlightTranslations.get(requestKey) === requestPromise) {
+        inFlightTranslations.delete(requestKey);
+      }
+    });
+
+  inFlightTranslations.set(requestKey, requestPromise);
+  return requestPromise;
 }
 
 export async function translateTranscript(
