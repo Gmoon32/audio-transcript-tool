@@ -132,7 +132,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
               onSeek(block.startMs);
               if (onBlockClick) onBlockClick(block);
             }}
-            className={`group rounded-lg border p-3 transition-colors cursor-pointer ${
+            className={`transcript-timeline-block group rounded-lg border p-3 transition-colors cursor-pointer ${
               isActive
                 ? 'border-[var(--border-subtle)] border-l-4 border-l-[var(--accent-primary)] bg-[var(--accent-soft)]/50 shadow-xs'
                 : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]'

@@ -12,6 +12,7 @@ import {
   Info,
 } from '../../ui/icons';
 import { isTauri } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   fetchModelStatus,
   preloadTranslation,
@@ -40,13 +41,19 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
   >(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const statusRequestRef = useRef(0);
+
+  const syncStatus = useCallback(async () => {
+    const request = ++statusRequestRef.current;
+    const next = await fetchModelStatus();
+    if (request === statusRequestRef.current) setStatus(next);
+  }, []);
 
   const refreshStatus = useCallback(async () => {
     setBusyAction((prev) => prev || 'refresh');
     setErrorMsg(null);
     try {
-      const next = await fetchModelStatus();
-      setStatus(next);
+      await syncStatus();
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Unable to inspect model status',
@@ -54,13 +61,33 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
     } finally {
       setBusyAction(null);
     }
-  }, []);
+  }, [syncStatus]);
 
   useEffect(() => {
-    fetchModelStatus()
-      .then((next) => setStatus(next))
-      .catch(() => {});
-  }, []);
+    if (!isTauri()) return;
+
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    const update = () => {
+      if (!disposed) void syncStatus().catch(() => {});
+    };
+
+    // Listen first, then read the current status in case preload already finished.
+    listen('models://startup-preload-finished', update).then((stop) => {
+      if (disposed) {
+        stop();
+        return;
+      }
+      unlisten = stop;
+      update();
+    }, update);
+
+    return () => {
+      disposed = true;
+      statusRequestRef.current += 1;
+      unlisten?.();
+    };
+  }, [syncStatus]);
 
   useEffect(() => {
     if (isOpen) {

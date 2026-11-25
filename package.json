@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "predev": "node scripts/prepare-desktop-dev.mjs",
     "dev": "tauri dev",
     "dev:desktop-assets": "vite --mode desktop --logLevel warn",
     "dev:web": "vite",

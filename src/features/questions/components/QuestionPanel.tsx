@@ -64,7 +64,6 @@ const EMPTY_LOADED_CONTENT: LoadedDocContent = {
 };
 
 export interface QuestionPanelProps {
-  isResizing?: boolean;
   sessionId?: string | null;
   onDocumentImported?: (doc: DocumentMetadata) => void;
   className?: string;
@@ -79,7 +78,6 @@ const ViewerFallback: React.FC<{ label: string }> = ({ label }) => (
 
 export const QuestionPanel: React.FC<QuestionPanelProps> = ({
   sessionId = null,
-  isResizing = false,
   onDocumentImported,
   className = '',
 }) => {
@@ -697,7 +695,6 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
               data={loadedContent.bytes}
               currentPage={currentPage}
               zoom={zoom}
-              isResizing={isResizing}
               onPageCountLoaded={setNumPages}
             />
           </Suspense>

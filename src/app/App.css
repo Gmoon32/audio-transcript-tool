@@ -1,5 +1,11 @@
 @import "tailwindcss";
 
+@property --split-preview-position {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 50%;
+}
+
 :root {
   color-scheme: light;
   --paper-cream: #FFFBF2;
@@ -77,6 +83,18 @@
   }
 
   .studio-workspace {
+    --split-panel-min: 280px;
+    --split-gutter: 1.5rem;
+    --split-preview-position: var(--split-position);
+    grid-template-columns:
+      clamp(
+        var(--split-panel-min),
+        calc(var(--split-preview-position) - var(--split-gutter) / 2),
+        calc(100% - var(--split-panel-min) - var(--split-gutter))
+      )
+      var(--split-gutter)
+      minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     margin: 0.9rem clamp(0.75rem, 2.4vw, 2.1rem) 1rem;
   }
 
@@ -257,6 +275,16 @@
   }
 
   .audio-import-button:disabled { opacity: 0.6; }
+
+  /* Keep offscreen transcript text out of the resize layout. */
+  .transcript-paragraph,
+  .transcript-timeline-block {
+    content-visibility: auto;
+    overflow-clip-margin: 4px;
+  }
+
+  .transcript-paragraph { contain-intrinsic-block-size: auto 6lh; }
+  .transcript-timeline-block { contain-intrinsic-block-size: auto 6rem; }
 
   .transcript-empty {
     min-height: 0;
@@ -523,6 +551,47 @@
 }
 
 .resizer-rail:focus-visible { outline-offset: -2px; }
+
+.workspace-divider-grip {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: grid;
+  width: 14px;
+  height: 36px;
+  translate: -50% -50%;
+  place-items: center;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+.resizer-rail[data-dragging] > .workspace-divider-grip { visibility: hidden; }
+
+.workspace-divider-preview {
+  position: absolute;
+  inset: 0 auto 0 50%;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--accent-primary);
+  pointer-events: none;
+}
+
+.workspace-divider-badge {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  translate: -50% 0;
+  min-width: 92px;
+  border-radius: 999px;
+  padding: 2px 9px;
+  background: var(--text-primary);
+  color: var(--bg-subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
 * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 .no-scrollbar { scrollbar-width: none; }
 .no-scrollbar::-webkit-scrollbar { display: none; }

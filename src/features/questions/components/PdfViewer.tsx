@@ -11,7 +11,6 @@ interface PdfViewerProps {
   data: Uint8Array;
   currentPage: number;
   zoom: number;
-  isResizing?: boolean;
   onPageCountLoaded?: (pages: number) => void;
 }
 
@@ -39,7 +38,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   data,
   currentPage,
   zoom,
-  isResizing = false,
   onPageCountLoaded,
 }) => {
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -48,7 +46,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const [containerWidth, setContainerWidth] = useState<number>(0);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const pdfCanvasRef = useRef<HTMLCanvasElement>(null);
+  const pageFrameRef = useRef<HTMLDivElement>(null);
   const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
   const loadingTaskRef = useRef<pdfjsLib.PDFDocumentLoadingTask | null>(null);
   const renderSeqRef = useRef<number>(0);
@@ -56,40 +54,53 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const onPageCountLoadedRef = useRef(onPageCountLoaded);
   onPageCountLoadedRef.current = onPageCountLoaded;
 
-  // 0. Measure scroll container width so PDF auto-fits cleanly on resize/split drag
+  // Resize the existing canvas with CSS during a split drag and redraw at rest.
   useEffect(() => {
-    // While dragging, let CSS fit the existing canvas without rerasterizing it.
-    if (isResizing) return;
     const el = scrollContainerRef.current;
     if (!el) return;
+    const workspace = el.closest('.studio-workspace');
 
+    const isSplitResizing = () => workspace?.hasAttribute('data-split-resizing');
     const updateWidth = (rawWidth: number) => {
-      const next = Math.floor(rawWidth);
+      const next = Math.round(rawWidth);
       if (next > 0) {
         setContainerWidth(next);
       }
     };
 
     const measureContentWidth = () => {
+      if (isSplitResizing()) return;
       const style = getComputedStyle(el);
       updateWidth(el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
     };
     measureContentWidth();
 
+    const resizeEndObserver = new MutationObserver(measureContentWidth);
+    if (workspace) {
+      resizeEndObserver.observe(workspace, { attributeFilter: ['data-split-resizing'] });
+    }
+
     if (typeof ResizeObserver === 'undefined') {
       window.addEventListener('resize', measureContentWidth);
-      return () => window.removeEventListener('resize', measureContentWidth);
+      return () => {
+        window.removeEventListener('resize', measureContentWidth);
+        resizeEndObserver.disconnect();
+      };
     }
 
     const observer = new ResizeObserver((entries) => {
+      if (isSplitResizing()) return;
       for (const entry of entries) {
         updateWidth(entry.contentRect.width);
       }
     });
     observer.observe(el);
 
-    return () => observer.disconnect();
-  }, [isResizing]);
+    return () => {
+      observer.disconnect();
+      resizeEndObserver.disconnect();
+    };
+  }, []);
 
   // 1. Load PDF Document from Uint8Array offline-first (no external CDNs)
   useEffect(() => {
@@ -192,12 +203,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
         const viewport = page.getViewport({ scale: effectiveScale });
 
-        const canvas = pdfCanvasRef.current;
-        if (!canvas) return;
-
+        // Keep the previous canvas visible until the new bitmap is ready.
+        const canvas = document.createElement('canvas');
+        canvas.className = 'block h-auto w-full';
         canvas.width = Math.floor(viewport.width * dpr);
         canvas.height = Math.floor(viewport.height * dpr);
-        canvas.style.width = `${Math.floor(viewport.width)}px`;
 
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx) return;
@@ -215,6 +225,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
         if (currentSeq === renderSeqRef.current) {
           renderTaskRef.current = null;
+          const frame = pageFrameRef.current;
+          frame?.style.setProperty('--pdf-fit-limit', `${unscaledViewport.width * 1.5}px`);
+          frame?.replaceChildren(canvas);
         }
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'RenderingCancelledException') {
@@ -242,7 +255,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   }, [pdfDoc, currentPage, zoom, containerWidth]);
 
   return (
-    <div ref={scrollContainerRef} className="h-full overflow-auto bg-[var(--bg-canvas)] p-4 sm:p-6">
+    <div ref={scrollContainerRef} className="h-full overflow-auto bg-[var(--bg-canvas)] p-4 sm:p-6 [scrollbar-gutter:stable]">
       {loading && (
         <div className="flex h-full flex-col items-center justify-center p-12 text-[var(--text-secondary)]">
           <div className="mb-3 h-6 w-6 animate-spin rounded-full border-2 border-[var(--border-subtle)] border-t-[var(--accent-primary)]" />
@@ -264,12 +277,12 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
       {!error && (
         <div
-          className={`document-sheet mx-auto w-fit overflow-hidden border border-[var(--border-subtle)] bg-white ${zoom <= 1 ? 'max-w-full' : ''} ${
+          ref={pageFrameRef}
+          style={{ width: `calc(clamp(1px, 100% - 2px, var(--pdf-fit-limit, 640px)) * ${zoom} + 2px)` }}
+          className={`document-sheet mx-auto overflow-hidden border border-[var(--border-subtle)] bg-white ${
             loading ? 'hidden' : 'block'
           }`}
-        >
-          <canvas ref={pdfCanvasRef} className={`block h-auto ${zoom <= 1 ? 'max-w-full' : ''}`} />
-        </div>
+        />
       )}
     </div>
   );

@@ -51,6 +51,10 @@ const DOCX_FLOW_STYLES = `
   margin-bottom: 0.4em !important;
   line-height: 1.65 !important;
 }
+.docx-flow-root section.docx > article > p {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 3lh;
+}
 .docx-flow-root p:has(> strong:only-child),
 .docx-flow-root h1,
 .docx-flow-root h2,
