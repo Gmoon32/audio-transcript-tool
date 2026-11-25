@@ -5,29 +5,30 @@ import tailwindcss from "@tailwindcss/vite";
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
-// https://vite.dev/config/
-export default defineConfig(() => ({
-  plugins: [react(), tailwindcss()],
+export default defineConfig(({ mode }) => {
+  const isDesktop = mode === "desktop";
 
-  // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
-  //
-  // 1. prevent Vite from obscuring rust errors
-  clearScreen: false,
-  // 2. tauri expects a fixed port, fail if that port is not available
-  server: {
-    port: 1420,
-    strictPort: true,
-    host: host || false,
-    hmr: host
-      ? {
-          protocol: "ws",
-          host,
-          port: 1421,
-        }
-      : undefined,
-    watch: {
-      // Cargo and Tauri manage Rust sources and build artifacts.
-      ignored: ["**/src-tauri/**", "**/target/**"],
+  return {
+    plugins: [react(), tailwindcss()],
+    clearScreen: false,
+    // The browser preview and the desktop WebView can run simultaneously.
+    cacheDir: isDesktop ? "node_modules/.vite-desktop" : undefined,
+    server: {
+      port: isDesktop ? 1422 : 1420,
+      strictPort: true,
+      open: false,
+      host: host || false,
+      warmup: isDesktop ? { clientFiles: ["./src/main.tsx", "./src/app/App.tsx"] } : undefined,
+      hmr: host
+        ? {
+            protocol: "ws",
+            host,
+            port: 1421,
+          }
+        : undefined,
+      watch: {
+        ignored: ["**/src-tauri/**", "**/target/**"],
+      },
     },
-  },
-}));
+  };
+});

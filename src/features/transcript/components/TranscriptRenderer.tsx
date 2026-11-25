@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import {
   FileText,
@@ -9,7 +9,7 @@ import {
   X,
   ChevronDown,
   Languages,
-} from 'lucide-react';
+} from '../../../ui/icons';
 import type {
   ExportFormat,
   FullScriptResponse,
@@ -22,12 +22,15 @@ import type {
   Word,
 } from '../types';
 import type { IdiomMatch } from '../../translation/types';
+import type { PlaybackClock } from '../../audio/playbackClock';
 import { FullScriptView } from './FullScriptView';
 import { TimelineView } from './TimelineView';
 import { TranslationPopover } from '../../translation/components/TranslationPopover';
 import {
   findActiveIndex,
   findActiveSentenceIndex,
+  findTimeBoundary,
+  SENTENCE_HIGHLIGHT_TAIL_MS,
 } from '../utils/binarySearch';
 import {
   exportTranscript,
@@ -40,8 +43,7 @@ export interface TranscriptRendererProps {
   transcript?: Transcript | null;
   fullScript?: FullScriptResponse | null;
   timeline?: TimelineResponse | null;
-  currentTimeMs: number;
-  isPlaying?: boolean;
+  playbackClock: PlaybackClock;
   hasAudio?: boolean;
   isTranscribing?: boolean;
   onSeek: (timeMs: number) => void;
@@ -118,10 +120,9 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
   transcript: initialTranscript,
   fullScript: initialFullScript,
   timeline: initialTimeline,
-  currentTimeMs,
-  isPlaying: _isPlaying = false,
-  hasAudio: _hasAudio = false,
-  isTranscribing: _isTranscribing = false,
+  playbackClock,
+  hasAudio = false,
+  isTranscribing = false,
   onSeek,
   onWordClick,
   sessionId,
@@ -249,10 +250,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     return [];
   }, [transcriptData]);
 
-  const activeWordIndex = useMemo(() => {
-    return findActiveIndex(wordsList, currentTimeMs);
-  }, [wordsList, currentTimeMs]);
-
   // Efficient O(log N) Binary Search for active sentence
   const sentencesList = useMemo<(Sentence | FullScriptSentencePayload)[]>(() => {
     if (transcriptData?.sentences && transcriptData.sentences.length > 0) {
@@ -264,18 +261,44 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     return [];
   }, [transcriptData, fullScriptData]);
 
-  const activeSentenceIndex = useMemo(() => {
-    return findActiveSentenceIndex(sentencesList, currentTimeMs);
-  }, [sentencesList, currentTimeMs]);
-
   // Efficient O(log N) Binary Search for active timeline block
   const timelineBlocks = useMemo(() => {
     return timelineData?.blocks || [];
   }, [timelineData]);
 
-  const activeBlockIndex = useMemo(() => {
-    return findActiveIndex(timelineBlocks, currentTimeMs);
-  }, [timelineBlocks, currentTimeMs]);
+  // Highlighting can only change at a word, sentence, or block boundary.
+  const highlightBoundaries = useMemo(() => {
+    const times = new Set<number>();
+    const addRange = ({ startMs, endMs }: { startMs: number; endMs: number }) => {
+      times.add(startMs);
+      times.add(endMs);
+    };
+    if (viewMode === 'timeline') {
+      for (const block of timelineBlocks) {
+        addRange(block);
+        block.words?.forEach(addRange);
+      }
+    } else {
+      wordsList.forEach(addRange);
+      for (const sentence of sentencesList) {
+        addRange(sentence);
+        times.add(sentence.endMs + SENTENCE_HIGHLIGHT_TAIL_MS);
+        if ('words' in sentence) sentence.words?.forEach(addRange);
+      }
+    }
+    return [...times].sort((a, b) => a - b);
+  }, [viewMode, timelineBlocks, wordsList, sentencesList]);
+
+  const getHighlightTime = useCallback(
+    () => findTimeBoundary(highlightBoundaries, playbackClock.getTimeMs()),
+    [highlightBoundaries, playbackClock],
+  );
+  const currentTimeMs = useSyncExternalStore(playbackClock.subscribe, getHighlightTime);
+  const activeWordIndex = viewMode === 'script' ? findActiveIndex(wordsList, currentTimeMs) : -1;
+  const activeSentenceIndex = viewMode === 'script'
+    ? findActiveSentenceIndex(sentencesList, currentTimeMs)
+    : -1;
+  const activeBlockIndex = viewMode === 'timeline' ? findActiveIndex(timelineBlocks, currentTimeMs) : -1;
 
   // Search match statistics
   const searchMatchesCount = useMemo(() => {
@@ -384,59 +407,59 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
   );
 
   return (
-    <div className={`flex flex-col h-full bg-[#FFFFFF] select-none overflow-hidden ${className}`}>
+    <div className={`flex flex-col h-full bg-[var(--bg-surface)] select-none overflow-hidden ${className}`}>
       {/* Focused Toolbar: Render ONLY when real transcript has sentences */}
       {hasContent && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E0D8] bg-[#FFFFFF] px-3.5 py-2 text-xs">
-          {/* Mode Selector Segmented Toggle: Subtle Lofree Recessed Tray */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs">
+          {/* Script and timeline views */}
           <div className="flex items-center gap-1.5">
-            <div className="flex rounded-lg border border-[#DFDBD2] bg-[#ECE9E2] p-0.5 shadow-2xs">
+            <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tray)] p-0.5 shadow-2xs">
               <button
                 type="button"
                 onClick={() => setViewMode('script')}
-                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs whitespace-nowrap transition-all ${
+                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs whitespace-nowrap motion-safe:transition-colors ${
                   viewMode === 'script'
-                    ? 'bg-[#FFFFFF] text-[#1D1C1A] font-semibold shadow-[0_1px_0_0_#D5D0C5]'
-                    : 'text-[#5C5852] hover:text-[#1D1C1A] font-medium'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium'
                 }`}
                 aria-pressed={viewMode === 'script'}
               >
-                <FileText className="h-3.5 w-3.5 text-[#5C5852]" strokeWidth={1.75} />
+                <FileText className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
                 <span>Full Script</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setViewMode('timeline')}
-                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs whitespace-nowrap transition-all ${
+                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs whitespace-nowrap motion-safe:transition-colors ${
                   viewMode === 'timeline'
-                    ? 'bg-[#FFFFFF] text-[#1D1C1A] font-semibold shadow-[0_1px_0_0_#D5D0C5]'
-                    : 'text-[#5C5852] hover:text-[#1D1C1A] font-medium'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium'
                 }`}
                 aria-pressed={viewMode === 'timeline'}
               >
-                <List className="h-3.5 w-3.5 text-[#5C5852]" strokeWidth={1.75} />
+                <List className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
                 <span>Timeline</span>
               </button>
             </div>
           </div>
 
           {/* Action Tools: Search, Auto-scroll, Export */}
-          <div className="flex items-center gap-1.5">
+          <div className="flex max-w-full flex-wrap items-center gap-1.5">
             {/* Search Input / Toggle */}
             {isSearchOpen ? (
-              <div className="flex items-center rounded-lg border border-[#D8D3C8] bg-[#FFFFFF] px-2 py-0.5 text-xs shadow-2xs">
-                <Search className="h-3.5 w-3.5 text-[#8A847A] mr-1.5 shrink-0" strokeWidth={1.75} />
+              <div className="flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs shadow-2xs">
+                <Search className="h-3.5 w-3.5 text-[var(--text-muted)] mr-1.5 shrink-0" strokeWidth={1.75} />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Find in transcript..."
-                  className="w-32 bg-transparent text-xs text-[#1D1C1A] placeholder-[#8A847A] focus:outline-hidden"
+                  className="w-32 bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-hidden"
                   autoFocus
                 />
                 {searchQuery && (
-                  <span className="text-[10px] text-[#8A847A] font-medium px-1">
+                  <span className="text-[10px] text-[var(--text-muted)] font-medium px-1">
                     {searchMatchesCount}
                   </span>
                 )}
@@ -446,7 +469,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
                     setSearchQuery('');
                     setIsSearchOpen(false);
                   }}
-                  className="text-[#8A847A] hover:text-[#1D1C1A] ml-0.5"
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] ml-0.5"
                   aria-label="Close search"
                 >
                   <X className="h-3 w-3" strokeWidth={1.75} />
@@ -456,7 +479,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
               <button
                 type="button"
                 onClick={() => setIsSearchOpen(true)}
-                className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] hover:text-[#1D1C1A] active:translate-y-[1px] active:shadow-none transition-all"
+                className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:translate-y-[1px] active:shadow-none motion-safe:transition-colors"
                 title="Search transcript text"
                 aria-label="Search transcript"
               >
@@ -468,15 +491,15 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
             <button
               type="button"
               onClick={() => setAutoScroll((prev) => !prev)}
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs whitespace-nowrap transition-all ${
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs whitespace-nowrap motion-safe:transition-colors ${
                 autoScroll
-                  ? 'bg-[#FEF2EE] border-[#F7CFC3] text-[#C94B2D] font-medium shadow-[0_1.5px_0_0_#F7CFC3]'
-                  : 'border border-[#D8D3C8] bg-[#FDFCFA] text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] hover:text-[#1D1C1A] active:translate-y-[1px] active:shadow-none'
+                  ? 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-hover)] font-medium'
+                  : 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:translate-y-[1px] active:shadow-none'
               }`}
               title={autoScroll ? 'Auto-scroll is on' : 'Auto-scroll is paused'}
               aria-pressed={autoScroll}
             >
-              <Compass className={`h-3.5 w-3.5 ${autoScroll ? 'text-[#C94B2D]' : 'text-[#8A847A]'}`} strokeWidth={1.75} />
+              <Compass className={`h-3.5 w-3.5 ${autoScroll ? 'text-[var(--accent-hover)]' : 'text-[var(--text-muted)]'}`} strokeWidth={1.75} />
               <span>Auto-scroll</span>
             </button>
 
@@ -485,45 +508,45 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
               <button
                 type="button"
                 onClick={() => setIsExportOpen((prev) => !prev)}
-                className="flex items-center gap-1.5 rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] px-2.5 py-1 text-xs font-medium text-[#1D1C1A] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] active:translate-y-[1px] active:shadow-none whitespace-nowrap transition-all"
+                className="flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] active:translate-y-[1px] active:shadow-none whitespace-nowrap motion-safe:transition-colors"
                 aria-expanded={isExportOpen}
                 aria-haspopup="true"
               >
-                <Download className="h-3.5 w-3.5 text-[#5C5852]" strokeWidth={1.75} />
+                <Download className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
                 <span>Export</span>
-                <ChevronDown className="h-3 w-3 text-[#8A847A]" strokeWidth={1.75} />
+                <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" strokeWidth={1.75} />
               </button>
 
               {isExportOpen && (
-                <div className="absolute right-0 top-full z-30 mt-1 w-44 rounded-lg border border-[#E4E0D8] bg-[#FFFFFF] py-1 shadow-lg text-xs animate-in fade-in zoom-in-95 duration-100">
-                  <div className="px-3 py-1 font-semibold text-[10px] uppercase tracking-wider text-[#8A847A] border-b border-[#FAF8F5]">
+                <div className="absolute right-0 top-full z-30 mt-1 w-44 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 shadow-lg text-xs duration-100">
+                  <div className="px-3 py-1 font-semibold text-[10px] uppercase tracking-wider text-[var(--text-muted)] border-b border-[var(--bg-subtle)]">
                     Export Format
                   </div>
                   <button
                     type="button"
                     onClick={() => handleExport('srt')}
-                    className="flex w-full items-center justify-between px-3 py-1.5 hover:bg-[#FAF8F5] text-[#1D1C1A] text-left font-normal"
+                    className="flex w-full items-center justify-between px-3 py-1.5 hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-left font-normal"
                   >
                     <span>Subtitles (.srt)</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleExport('vtt')}
-                    className="flex w-full items-center justify-between px-3 py-1.5 hover:bg-[#FAF8F5] text-[#1D1C1A] text-left font-normal"
+                    className="flex w-full items-center justify-between px-3 py-1.5 hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-left font-normal"
                   >
                     <span>WebVTT (.vtt)</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleExport('txt')}
-                    className="flex w-full items-center justify-between px-3 py-1.5 hover:bg-[#FAF8F5] text-[#1D1C1A] text-left font-normal"
+                    className="flex w-full items-center justify-between px-3 py-1.5 hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-left font-normal"
                   >
                     <span>Plain Text (.txt)</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleExport('json')}
-                    className="flex w-full items-center justify-between px-3 py-1.5 hover:bg-[#FAF8F5] text-[#1D1C1A] text-left font-normal"
+                    className="flex w-full items-center justify-between px-3 py-1.5 hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-left font-normal"
                   >
                     <span>JSON Alignment (.json)</span>
                   </button>
@@ -536,7 +559,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
 
       {/* Export notification toast */}
       {exportNotice && (
-        <div className="bg-[#1D1C1A] text-[#FAF8F5] text-xs px-4 py-1.5 flex items-center justify-between shadow-xs">
+        <div className="bg-[var(--text-primary)] text-[var(--bg-subtle)] text-xs px-4 py-1.5 flex items-center justify-between shadow-xs">
           <span>{exportNotice}</span>
           <button type="button" onClick={() => setExportNotice(null)} aria-label="Dismiss export notice">
             <X className="h-3 w-3" strokeWidth={1.75} />
@@ -545,22 +568,15 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
       )}
 
       {/* Main Transcript Body Container */}
-      <div className="flex-1 overflow-y-auto p-4 scroll-smooth">
+      <div className={`relative min-h-0 flex-1 overflow-y-auto ${hasContent ? 'p-4 motion-safe:scroll-smooth' : 'transcript-empty'}`}>
         {!hasContent ? (
-          /* Clean Centered Empty State (Required string: "Your transcript will appear here after transcription.") */
-          <div className="flex flex-col items-center justify-center h-full py-16 text-center space-y-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#E4E0D8] bg-[#FAF8F5] text-[#8A847A] shadow-[0_1.5px_0_0_#D8D3C8]">
-              <FileText className="h-6 w-6 text-[#8A847A]" strokeWidth={1.75} />
-            </div>
-            <div className="space-y-1">
-              <h4 className="text-sm font-semibold text-[#1D1C1A]">No transcript available</h4>
-              <p className="text-xs text-[#5C5852] max-w-sm">
-                Your transcript will appear here after transcription.
-              </p>
-              <p className="text-xs text-[#8A847A] max-w-sm pt-0.5">
-                Import an audio file and select Transcribe Audio to generate an English transcript.
-              </p>
-            </div>
+          <div className="transcript-placeholder">
+            <List aria-hidden="true" size={20} strokeWidth={1.6} />
+            <p>{isTranscribing
+              ? 'Preparing your transcript…'
+              : hasAudio
+                ? 'Your transcript will appear here after transcription.'
+                : 'Add an audio file to get started.'}</p>
           </div>
         ) : viewMode === 'script' ? (
           <FullScriptView
@@ -603,7 +619,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
             top: `${selectionChip.top}px`,
             left: `${selectionChip.left}px`,
           }}
-          className="z-50 inline-flex items-center gap-1.5 rounded-full border border-[#C94B2D] bg-[#E05A3A] px-2.5 py-1 text-xs font-medium text-white shadow-[0_2px_0_0_#A93C21] hover:bg-[#D14F30] active:translate-y-[1px] active:shadow-none transition-all animate-in fade-in zoom-in-95 duration-100 cursor-pointer"
+          className="z-50 inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-hover)] bg-[var(--accent-primary)] px-2.5 py-1 text-xs font-medium text-white hover:bg-[var(--accent-hover)] active:translate-y-[1px] active:shadow-none motion-safe:transition-colors duration-100 cursor-pointer"
           title="Translate selected text"
           aria-label="Translate selected text"
         >

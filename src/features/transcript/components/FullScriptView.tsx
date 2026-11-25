@@ -44,7 +44,6 @@ export const FullScriptView: React.FC<FullScriptViewProps> = ({
     const activeEl = sentenceRefs.current[activeSentenceIndex];
     if (activeEl) {
       activeEl.scrollIntoView({
-        behavior: 'smooth',
         block: 'nearest',
         inline: 'nearest',
       });
@@ -108,7 +107,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = ({
   return (
     <div
       onMouseUp={handleMouseUp}
-      className="max-w-[70ch] mx-auto space-y-6 font-sans text-[16px] leading-[1.8] text-[#1D1C1A] select-text py-2"
+      className="max-w-[70ch] mx-auto space-y-6 font-sans text-[16px] leading-[1.8] text-[var(--text-primary)] select-text py-2"
     >
       {paragraphs.map((para, paraIdx) => (
         <p key={`para-${paraIdx}`} className="text-justify [text-align-last:left]">
@@ -132,7 +131,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = ({
                   if (onSentenceClick) onSentenceClick(sent);
                 }}
                 className={`transition-colors duration-100 ${
-                  matchesSearch ? 'bg-[#FDE7DF] text-[#7C2D12] rounded px-0.5' : ''
+                  matchesSearch ? 'bg-[var(--selection-bg)] text-[var(--selection-text)] rounded px-0.5' : ''
                 }`}
               >
                 {hasWords && sentenceWords.length > 0 ? (
@@ -166,8 +165,8 @@ export const FullScriptView: React.FC<FullScriptViewProps> = ({
                     }}
                     className={`cursor-pointer px-1 py-0.5 rounded-[3px] transition-colors duration-75 ${
                       isActiveSentence
-                        ? 'bg-[#FDE7DF] text-[#7C2D12]'
-                        : 'hover:bg-[#F5F2EB]'
+                        ? 'bg-[var(--selection-bg)] text-[var(--selection-text)]'
+                        : 'hover:bg-[var(--bg-hover)]'
                     }`}
                   >
                     {sent.text}{' '}

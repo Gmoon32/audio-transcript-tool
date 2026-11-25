@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.ieltslisteningstudio.client",
   "build": {
-    "beforeDevCommand": "npm run dev:web -- --port 1422",
+    "beforeDevCommand": "npm run --silent dev:desktop-assets",
     "devUrl": "http://localhost:1422",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"

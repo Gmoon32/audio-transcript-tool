@@ -10,7 +10,7 @@ import {
   ChevronDown,
   AlertCircle,
   Info,
-} from 'lucide-react';
+} from '../../ui/icons';
 import { isTauri } from '@tauri-apps/api/core';
 import {
   fetchModelStatus,
@@ -153,24 +153,24 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
         aria-haspopup="dialog"
         aria-label="Inspect offline AI model status"
         title="Inspect local Whisper ASR & OPUS-MT model RAM usage"
-        className="flex h-8 items-center gap-1.5 rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] px-2.5 text-[13px] font-medium text-[#1D1C1A] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
+        className="studio-toolbar-button flex items-center gap-1.5 px-2.5 text-[13px] font-medium"
       >
         <span
           className={`h-2 w-2 rounded-full shrink-0 ${
             !status.runtimeAvailable
-              ? 'bg-[#B8B1A6]'
+              ? 'bg-[var(--text-muted)]'
               : loadedCount > 0
                 ? 'bg-[#1F7A5A]'
-                : 'bg-[#B8B1A6]'
+                : 'bg-[var(--text-muted)]'
           }`}
         />
-        <Cpu className="h-4 w-4 text-[#5C5852]" strokeWidth={1.75} />
-        <span className="hidden sm:inline">Models</span>
-        <span className="text-[12px] text-[#8A847A] tabular-nums">
+        <Cpu className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
+        <span className="hidden max-[359px]:inline sm:inline">Models</span>
+        <span className="hidden text-[12px] text-[var(--text-muted)] tabular-nums min-[360px]:inline">
           {status.runtimeAvailable ? `${loadedCount}/2 loaded` : 'Browser Preview'}
         </span>
         <ChevronDown
-          className={`hidden sm:block h-3.5 w-3.5 text-[#8A847A] transition-transform duration-150 ${
+          className={`hidden sm:block h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150 ${
             isOpen ? 'rotate-180' : ''
           }`}
           strokeWidth={1.75}
@@ -180,17 +180,17 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
       {isOpen && (
         <div
           data-testid="model-monitor-popover"
-          className="absolute right-0 top-full mt-1.5 w-80 rounded-xl border border-[#E4E0D8] bg-[#FFFFFF] p-3 shadow-lg z-50 space-y-2.5"
+          className="absolute right-0 top-full z-50 mt-1.5 w-[calc(100vw-1.5rem)] max-w-80 space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 shadow-lg"
           role="dialog"
           aria-label="Offline Model Status"
         >
           {/* Header */}
-          <div className="flex items-center justify-between border-b border-[#E4E0D8] pb-2">
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
             <div>
-              <h3 className="text-[13px] font-semibold text-[#1D1C1A]">
+              <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
                 Offline Model Status
               </h3>
-              <p className="text-[12px] text-[#8A847A]">
+              <p className="text-[12px] text-[var(--text-muted)]">
                 Manage local ASR &amp; translation memory
               </p>
             </div>
@@ -204,7 +204,7 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
                   ? 'Refresh model RAM status'
                   : 'Requires Tauri desktop runtime'
               }
-              className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] active:translate-y-[1px] active:shadow-none disabled:opacity-45 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
+              className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] active:translate-y-[1px] active:shadow-none disabled:opacity-45 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${
@@ -216,9 +216,9 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
           </div>
 
           {!status.runtimeAvailable && (
-            <div className="flex items-start gap-2 rounded-lg border border-[#E4E0D8] bg-[#FAF8F5] p-2.5 text-[12px] leading-relaxed text-[#5C5852]">
+            <div className="flex items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
               <Info
-                className="h-4 w-4 shrink-0 text-[#E05A3A] mt-0.5"
+                className="h-4 w-4 shrink-0 text-[var(--accent-primary)] mt-0.5"
                 strokeWidth={1.75}
               />
               <span>
@@ -239,24 +239,24 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
           )}
 
           {/* Whisper ASR Row */}
-          <div className="rounded-lg border border-[#E4E0D8] bg-[#FAF8F5]/60 p-2.5">
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 p-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#ECE9E2] text-[#5C5852]">
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--bg-tray)] text-[var(--text-secondary)]">
                   <Brain className="h-4 w-4" strokeWidth={1.75} />
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[13px] font-medium text-[#1D1C1A]">
+                    <span className="text-[13px] font-medium text-[var(--text-primary)]">
                       Whisper ASR
                     </span>
                     <span
                       className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
                         !status.runtimeAvailable
-                          ? 'bg-[#ECE9E2] text-[#5C5852]'
+                          ? 'bg-[var(--bg-tray)] text-[var(--text-secondary)]'
                           : status.whisperLoaded
                             ? 'bg-[#E7F5EF] text-[#1F7A5A]'
-                            : 'bg-[#ECE9E2] text-[#5C5852]'
+                            : 'bg-[var(--bg-tray)] text-[var(--text-secondary)]'
                       }`}
                     >
                       {!status.runtimeAvailable
@@ -267,7 +267,7 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
                     </span>
                   </div>
                   {status.runtimeAvailable && (
-                    <p className="truncate text-[12px] text-[#8A847A]">
+                    <p className="truncate text-[12px] text-[var(--text-muted)]">
                       {status.whisperModel || 'Loads during transcription'}
                     </p>
                   )}
@@ -287,7 +287,7 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
                     ? 'Requires Tauri desktop runtime'
                     : 'Free Whisper model memory from RAM'
                 }
-                className="flex h-7 items-center gap-1 rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] px-2 text-[12px] font-medium text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] active:translate-y-[1px] active:shadow-none disabled:opacity-45 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
+                className="flex h-7 items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] active:translate-y-[1px] active:shadow-none disabled:opacity-45 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
               >
                 <Power className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>
@@ -298,24 +298,24 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
           </div>
 
           {/* OPUS-MT Translation Row */}
-          <div className="rounded-lg border border-[#E4E0D8] bg-[#FAF8F5]/60 p-2.5">
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 p-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#ECE9E2] text-[#5C5852]">
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--bg-tray)] text-[var(--text-secondary)]">
                   <Languages className="h-4 w-4" strokeWidth={1.75} />
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[13px] font-medium text-[#1D1C1A]">
+                    <span className="text-[13px] font-medium text-[var(--text-primary)]">
                       OPUS-MT EN-VI
                     </span>
                     <span
                       className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
                         !status.runtimeAvailable
-                          ? 'bg-[#ECE9E2] text-[#5C5852]'
+                          ? 'bg-[var(--bg-tray)] text-[var(--text-secondary)]'
                           : status.translationLoaded
                             ? 'bg-[#E7F5EF] text-[#1F7A5A]'
-                            : 'bg-[#ECE9E2] text-[#5C5852]'
+                            : 'bg-[var(--bg-tray)] text-[var(--text-secondary)]'
                       }`}
                     >
                       {!status.runtimeAvailable
@@ -326,7 +326,7 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
                     </span>
                   </div>
                   {status.runtimeAvailable && (
-                    <p className="truncate text-[12px] text-[#8A847A]">
+                    <p className="truncate text-[12px] text-[var(--text-muted)]">
                       {status.translationModel || 'Not loaded'}
                     </p>
                   )}
@@ -339,7 +339,7 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
                   onClick={handleUnloadTranslation}
                   disabled={!status.runtimeAvailable || busyAction !== null}
                   title="Free OPUS-MT ONNX session from RAM"
-                  className="flex h-7 items-center gap-1 rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] px-2 text-[12px] font-medium text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] active:translate-y-[1px] active:shadow-none disabled:opacity-45 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
+                  className="flex h-7 items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] active:translate-y-[1px] active:shadow-none disabled:opacity-45 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
                 >
                   <Power className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>
@@ -356,7 +356,7 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
                       ? 'Requires Tauri desktop runtime'
                       : 'Load OPUS-MT INT8 model into RAM'
                   }
-                  className="flex h-7 items-center gap-1 rounded-lg border border-[#F7CFC3] bg-[#FEF2EE] px-2 text-[12px] font-medium text-[#C94B2D] shadow-[0_1.5px_0_0_#F7CFC3] hover:bg-[#FDE7DF] active:translate-y-[1px] active:shadow-none disabled:border-[#D8D3C8] disabled:bg-[#FDFCFA] disabled:text-[#8A847A] disabled:opacity-45 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
+                  className="flex h-7 items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 text-[12px] font-medium text-[var(--accent-hover)] hover:bg-[var(--selection-bg)] active:translate-y-[1px] active:shadow-none disabled:border-[var(--border-strong)] disabled:bg-[var(--bg-surface)] disabled:text-[var(--text-muted)] disabled:opacity-45 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer"
                 >
                   <Zap className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>
@@ -368,7 +368,7 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
           </div>
 
           {status.runtimeAvailable && (
-            <div className="flex items-center gap-1.5 border-t border-[#E4E0D8] pt-2 text-[12px] text-[#8A847A]">
+            <div className="flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2 text-[12px] text-[var(--text-muted)]">
               <Database className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>SQLite Local Storage</span>
             </div>

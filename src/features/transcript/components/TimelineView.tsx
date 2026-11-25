@@ -1,5 +1,5 @@
 import React, { useRef, useEffect } from 'react';
-import { Play, VolumeX, Timer, AlertTriangle, Clock, Languages } from 'lucide-react';
+import { Play, VolumeX, Timer, AlertTriangle, Clock, Languages } from '../../../ui/icons';
 import type { TimelineBlockPayload, TimelineWordPayload } from '../types';
 import { WordSpan } from './WordSpan';
 import { analyzePause, formatTimeMs } from '../utils/binarySearch';
@@ -39,7 +39,6 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     const activeEl = blockRefs.current[activeBlockIndex];
     if (activeEl) {
       activeEl.scrollIntoView({
-        behavior: 'smooth',
         block: 'nearest',
         inline: 'nearest',
       });
@@ -89,33 +88,33 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
               onClick={() => onSeek(block.startMs)}
               className={`flex items-center justify-between rounded-lg border border-dashed px-3 py-1.5 transition-colors cursor-pointer ${
                 isActive
-                  ? 'border-[#E05A3A] bg-[#FEF2EE]/60'
-                  : 'border-[#E4E0D8] bg-[#FAF8F5] hover:bg-[#F5F2EB]'
+                  ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)]/60'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)]'
               }`}
             >
               <div className="flex items-center gap-2">
-                <div className="flex h-5 w-5 items-center justify-center rounded bg-[#ECE9E2] text-[#5C5852]">
+                <div className="flex h-5 w-5 items-center justify-center rounded bg-[var(--bg-tray)] text-[var(--text-secondary)]">
                   {pauseInfo.severity === 'long' ? (
                     <AlertTriangle className="h-3 w-3 text-amber-600" strokeWidth={1.75} />
                   ) : pauseInfo.severity === 'hesitation' ? (
                     <Timer className="h-3 w-3 text-amber-500" strokeWidth={1.75} />
                   ) : (
-                    <VolumeX className="h-3 w-3 text-[#5C5852]" strokeWidth={1.75} />
+                    <VolumeX className="h-3 w-3 text-[var(--text-secondary)]" strokeWidth={1.75} />
                   )}
                 </div>
 
                 <div className="flex items-baseline gap-2">
-                  <span className="font-mono text-xs text-[#5C5852] tabular-nums">
+                  <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
                     {formatRange(block.startMs, block.endMs)}
                   </span>
-                  <span className="text-xs text-[#8A847A]">
+                  <span className="text-xs text-[var(--text-muted)]">
                     {pauseInfo.label}
                   </span>
                 </div>
               </div>
 
               <div className="flex items-center gap-1.5">
-                <span className="rounded bg-[#ECE9E2] px-1.5 py-0.5 font-mono text-[11px] text-[#5C5852] tabular-nums border border-[#E4E0D8]">
+                <span className="rounded bg-[var(--bg-tray)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] tabular-nums border border-[var(--border-subtle)]">
                   {pauseInfo.durationSec}
                 </span>
               </div>
@@ -135,12 +134,12 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             }}
             className={`group rounded-lg border p-3 transition-colors cursor-pointer ${
               isActive
-                ? 'border-[#E4E0D8] border-l-4 border-l-[#E05A3A] bg-[#FEF2EE]/50 shadow-xs'
-                : 'border-[#E4E0D8] bg-white hover:border-[#D8D3C8] hover:bg-[#FAF8F5]'
-            } ${matchesSearch ? 'ring-2 ring-[#E05A3A] bg-[#FEF2EE]/70' : ''}`}
+                ? 'border-[var(--border-subtle)] border-l-4 border-l-[var(--accent-primary)] bg-[var(--accent-soft)]/50 shadow-xs'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]'
+            } ${matchesSearch ? 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/70' : ''}`}
           >
             {/* Header bar: time range, block index, play seek, translate */}
-            <div className="flex items-center justify-between text-xs text-[#8A847A] mb-2 border-b border-[#FAF8F5] pb-1.5">
+            <div className="flex items-center justify-between text-xs text-[var(--text-muted)] mb-2 border-b border-[var(--bg-subtle)] pb-1.5">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -148,10 +147,10 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                     e.stopPropagation();
                     onSeek(block.startMs);
                   }}
-                  className={`flex h-5 w-5 items-center justify-center rounded transition-all ${
+                  className={`flex h-5 w-5 items-center justify-center rounded motion-safe:transition-colors ${
                     isActive
-                      ? 'bg-[#E05A3A] text-white shadow-xs'
-                      : 'border border-[#D8D3C8] bg-[#FDFCFA] text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] hover:text-[#1D1C1A] active:translate-y-[1px] active:shadow-none'
+                      ? 'bg-[var(--accent-primary)] text-white shadow-xs'
+                      : 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:translate-y-[1px] active:shadow-none'
                   }`}
                   title={`Play from ${formatTimeMs(block.startMs, true)}`}
                   aria-label={`Play from ${formatTimeMs(block.startMs, true)}`}
@@ -159,18 +158,18 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                   <Play className="h-2.5 w-2.5 fill-current ml-0.5" strokeWidth={1.75} />
                 </button>
 
-                <span className="font-mono text-xs font-medium text-[#1D1C1A] tabular-nums">
+                <span className="font-mono text-xs font-medium text-[var(--text-primary)] tabular-nums">
                   {formatRange(block.startMs, block.endMs)}
                 </span>
 
-                <span className="rounded bg-[#ECE9E2] px-1.5 py-0.5 font-mono text-[10px] text-[#5C5852] font-medium">
+                <span className="rounded bg-[var(--bg-tray)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] font-medium">
                   #{block.blockIndex + 1}
                 </span>
               </div>
 
               <div className="flex items-center gap-2">
-                <div className="flex items-center gap-1 font-mono text-[11px] text-[#8A847A] tabular-nums">
-                  <Clock className="h-3 w-3 text-[#8A847A]" strokeWidth={1.75} />
+                <div className="flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                  <Clock className="h-3 w-3 text-[var(--text-muted)]" strokeWidth={1.75} />
                   <span>{durationSec}s</span>
                 </div>
 
@@ -182,9 +181,9 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                       onTranslateBlock(block.text);
                     }}
                     title="Translate block to Vietnamese"
-                    className="opacity-80 group-hover:opacity-100 flex items-center gap-1 rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] px-2 py-0.5 text-[11px] font-medium text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] hover:text-[#E05A3A] hover:border-[#F7CFC3] active:translate-y-[1px] active:shadow-none transition-all"
+                    className="opacity-80 group-hover:opacity-100 flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] hover:border-[var(--accent-border)] active:translate-y-[1px] active:shadow-none motion-safe:transition-colors"
                   >
-                    <Languages className="h-3 w-3 text-[#E05A3A]" strokeWidth={1.75} />
+                    <Languages className="h-3 w-3 text-[var(--accent-primary)]" strokeWidth={1.75} />
                     <span>Translate</span>
                   </button>
                 )}
@@ -192,7 +191,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             </div>
 
             {/* Word list or text fallback */}
-            <div className="text-[14px] leading-relaxed text-[#1D1C1A]">
+            <div className="text-[14px] leading-relaxed text-[var(--text-primary)]">
               {block.words && block.words.length > 0 ? (
                 block.words.map((w) => {
                   const isWordActive =
@@ -221,8 +220,8 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                   }}
                   className={`cursor-pointer px-1 py-0.5 rounded-[3px] transition-colors ${
                     isActive
-                      ? 'bg-[#FDE7DF] text-[#7C2D12] font-medium'
-                      : 'text-[#1D1C1A] hover:bg-[#F5F2EB]'
+                      ? 'bg-[var(--selection-bg)] text-[var(--selection-text)] font-medium'
+                      : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                   }`}
                 >
                   {block.text}

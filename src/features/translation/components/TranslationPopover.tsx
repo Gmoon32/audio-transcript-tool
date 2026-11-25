@@ -10,7 +10,7 @@ import {
   Cpu,
   Loader2,
   AlertCircle,
-} from 'lucide-react';
+} from '../../../ui/icons';
 import type { TranslationResponse, IdiomMatch } from '../types';
 import { translateText } from '../api';
 import { getIdiomMeanings } from '../types';
@@ -119,17 +119,17 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
       role="dialog"
       aria-modal="false"
       aria-label="Contextual Translation"
-      className="fixed bottom-5 right-5 z-50 w-[380px] max-w-[calc(100vw-2rem)] rounded-xl border border-[#E4E0D8] bg-[#FFFFFF] p-4 shadow-xl select-text animate-in slide-in-from-bottom-2 fade-in duration-150"
+      className="fixed bottom-5 right-5 z-50 w-[380px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xl select-text animate-in slide-in-from-bottom-2 fade-in duration-150"
     >
       {/* Popover Header */}
-      <div className="flex items-center justify-between border-b border-[#E4E0D8] pb-2.5 mb-3">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-3">
         <div className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-[#FEF2EE] text-[#E05A3A]">
+          <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)]">
             <Languages className="h-3.5 w-3.5" strokeWidth={1.75} />
           </div>
           <div>
-            <h3 className="text-xs font-semibold text-[#1D1C1A]">Translation</h3>
-            <p className="text-[10px] text-[#8A847A]">
+            <h3 className="text-xs font-semibold text-[var(--text-primary)]">Translation</h3>
+            <p className="text-[10px] text-[var(--text-muted)]">
               Marian OPUS-MT EN-VI
             </p>
           </div>
@@ -142,7 +142,7 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
             disabled={loading}
             title="Re-translate"
             aria-label="Re-translate"
-            className="flex h-6 w-6 items-center justify-center rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] hover:text-[#1D1C1A] active:translate-y-[1px] active:shadow-none transition-all disabled:opacity-40"
+            className="flex h-6 w-6 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:translate-y-[1px] active:shadow-none transition-all disabled:opacity-40"
           >
             <RotateCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
           </button>
@@ -151,7 +151,7 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
             onClick={onClose}
             title="Close (Esc)"
             aria-label="Close translation popover"
-            className="flex h-6 w-6 items-center justify-center rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] hover:text-[#1D1C1A] active:translate-y-[1px] active:shadow-none transition-all"
+            className="flex h-6 w-6 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:translate-y-[1px] active:shadow-none transition-all"
           >
             <X className="h-3 w-3" strokeWidth={1.75} />
           </button>
@@ -161,18 +161,18 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
       {/* Body */}
       {loading ? (
         <div className="flex flex-col items-center justify-center py-6 space-y-2">
-          <Loader2 className="h-5 w-5 animate-spin text-[#E05A3A]" strokeWidth={1.75} />
-          <span className="text-[11px] text-[#8A847A]">
+          <Loader2 className="h-5 w-5 animate-spin text-[var(--accent-primary)]" strokeWidth={1.75} />
+          <span className="text-[11px] text-[var(--text-muted)]">
             Translating with OPUS-MT...
           </span>
         </div>
       ) : error ? (
-        <div className="rounded-lg bg-[#FAF8F5] p-3 text-xs border border-[#E4E0D8] space-y-1.5">
+        <div className="rounded-lg bg-[var(--bg-subtle)] p-3 text-xs border border-[var(--border-subtle)] space-y-1.5">
           <div className="flex items-center gap-1.5 text-[#B45309] font-medium">
             <AlertCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
             <span>Translation Unavailable</span>
           </div>
-          <p className="text-[#5C5852] leading-relaxed text-[11px]">
+          <p className="text-[var(--text-secondary)] leading-relaxed text-[11px]">
             {isDesktopRequiredError
               ? 'Offline neural translation requires the Tauri desktop environment with Marian OPUS-MT models.'
               : error}
@@ -181,25 +181,25 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
       ) : data ? (
         <div className="space-y-3">
           {/* Original Source English */}
-          <div className="rounded-lg bg-[#FAF8F5] p-2.5 border border-[#E4E0D8]">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8A847A] block mb-1">
+          <div className="rounded-lg bg-[var(--bg-subtle)] p-2.5 border border-[var(--border-subtle)]">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] block mb-1">
               English Source
             </span>
-            <p className="text-xs text-[#1D1C1A] leading-relaxed line-clamp-3">
+            <p className="text-xs text-[var(--text-primary)] leading-relaxed line-clamp-3">
               "{data.originalText}"
             </p>
           </div>
 
           {/* Vietnamese Translation */}
-          <div className="rounded-lg bg-[#FEF2EE] p-3 border border-[#F7CFC3]">
+          <div className="rounded-lg bg-[var(--accent-soft)] p-3 border border-[var(--accent-border)]">
             <div className="flex items-center justify-between mb-1">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#E05A3A]">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--accent-primary)]">
                 Tiếng Việt
               </span>
               <button
                 type="button"
                 onClick={handleCopy}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#E05A3A] hover:text-[#D14F30] transition-colors"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-primary)] hover:text-[var(--accent-hover)] transition-colors"
               >
                 {copied ? (
                   <>
@@ -214,16 +214,16 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
                 )}
               </button>
             </div>
-            <p className="text-xs font-medium text-[#1D1C1A] leading-relaxed">
+            <p className="text-xs font-medium text-[var(--text-primary)] leading-relaxed">
               {data.translatedText}
             </p>
           </div>
 
           {/* Detected IELTS Idioms */}
           {data.idiomsDetected && data.idiomsDetected.length > 0 && (
-            <div className="space-y-1.5 border-t border-[#E4E0D8] pt-2">
-              <div className="flex items-center gap-1 text-xs font-semibold text-[#E05A3A]">
-                <Sparkles className="h-3 w-3 text-[#E05A3A]" strokeWidth={1.75} />
+            <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+              <div className="flex items-center gap-1 text-xs font-semibold text-[var(--accent-primary)]">
+                <Sparkles className="h-3 w-3 text-[var(--accent-primary)]" strokeWidth={1.75} />
                 <span>IELTS Lexicon ({data.idiomsDetected.length})</span>
               </div>
 
@@ -234,23 +234,23 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
                     <div
                       key={idx}
                       onClick={() => onSelectIdiom && onSelectIdiom(idiom)}
-                      className="rounded border border-[#E4E0D8] bg-[#FFFFFF] p-2 text-xs space-y-0.5 hover:border-[#E05A3A] hover:bg-[#FEF2EE]/40 transition-colors cursor-pointer"
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 text-xs space-y-0.5 hover:border-[var(--accent-primary)] hover:bg-[var(--accent-soft)]/40 transition-colors cursor-pointer"
                     >
                       <div className="flex items-center justify-between">
-                        <span className="font-semibold text-[#1D1C1A] italic text-[11px]">
+                        <span className="font-semibold text-[var(--text-primary)] italic text-[11px]">
                           "{idiom.phrase}"
                         </span>
-                        <span className="rounded bg-[#FEF2EE] px-1.5 py-0.2 text-[9px] font-semibold text-[#E05A3A]">
+                        <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[9px] font-semibold text-[var(--accent-primary)]">
                           Band 7+
                         </span>
                       </div>
                       {ieltsMeaning && (
-                        <p className="text-[#5C5852] text-[10px] leading-snug">
+                        <p className="text-[var(--text-secondary)] text-[10px] leading-snug">
                           {ieltsMeaning}
                         </p>
                       )}
                       {vietnameseMeaning && (
-                        <p className="text-[#E05A3A] text-[10px] font-medium leading-snug">
+                        <p className="text-[var(--accent-primary)] text-[10px] font-medium leading-snug">
                           → {vietnameseMeaning}
                         </p>
                       )}
@@ -262,15 +262,15 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
           )}
 
           {/* Footer Metrics */}
-          <div className="flex items-center justify-between border-t border-[#E4E0D8] pt-2 text-[10px] text-[#8A847A]">
+          <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[10px] text-[var(--text-muted)]">
             <div className="flex items-center gap-2">
               <span className="flex items-center gap-1 font-mono">
-                <Cpu className="h-3 w-3 text-[#8A847A]" strokeWidth={1.75} />
+                <Cpu className="h-3 w-3 text-[var(--text-muted)]" strokeWidth={1.75} />
                 {data.modelName}
               </span>
               <span>•</span>
               <span className="flex items-center gap-0.5">
-                <Zap className="h-3 w-3 text-[#E05A3A]" strokeWidth={1.75} />
+                <Zap className="h-3 w-3 text-[var(--accent-primary)]" strokeWidth={1.75} />
                 {data.latencyMs} ms
               </span>
             </div>
@@ -278,10 +278,10 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
             <div className="flex items-center gap-1">
               <span
                 className={`inline-block h-1.5 w-1.5 rounded-full ${
-                  data.cached ? 'bg-[#1F7A5A]' : 'bg-[#E05A3A]'
+                  data.cached ? 'bg-[#1F7A5A]' : 'bg-[var(--accent-primary)]'
                 }`}
               />
-              <span className="font-medium text-[#5C5852]">
+              <span className="font-medium text-[var(--text-secondary)]">
                 {data.cached ? 'Cached' : 'Live Inference'}
               </span>
             </div>

@@ -3,11 +3,13 @@ import './App.css';
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
 import {
   ArrowLeftRight,
+  AudioLines,
   GripVertical,
-  Headphones,
   FileText,
-} from 'lucide-react';
+  TextAlignStart,
+} from '../ui/icons';
 import {
+  AudioPlayer,
   AudioWorkspace,
   useAudioPlayback,
   type AudioMetadata,
@@ -90,9 +92,9 @@ function readStoredSplitPercent(): number {
 
 function readStoredSwapped(): boolean {
   try {
-    return localStorage.getItem(SWAP_STORAGE_KEY) === 'true';
+    return localStorage.getItem(SWAP_STORAGE_KEY) !== 'false';
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -195,6 +197,7 @@ export function App() {
   const [activeJob, setActiveJob] = useState<ActiveJobContext | null>(null);
 
   const mainRef = useRef<HTMLElement | null>(null);
+  const splitPointerId = useRef<number | null>(null);
   const activeRequestSeqRef = useRef<number>(0);
   const activeAudioIdRef = useRef<string | null>(null);
   const completedJobsRef = useRef<Set<string>>(new Set());
@@ -226,12 +229,13 @@ export function App() {
 
   // Persist splitPercent to localStorage
   useEffect(() => {
+    if (isDraggingSplit) return;
     try {
       localStorage.setItem(SPLIT_STORAGE_KEY, String(splitPercent));
     } catch {
       // Ignore storage errors
     }
-  }, [splitPercent]);
+  }, [isDraggingSplit, splitPercent]);
 
   // Persist swap preference to localStorage
   useEffect(() => {
@@ -262,15 +266,9 @@ export function App() {
       const target = loaded.find((s) => s.id === savedId) || loaded[0];
 
       setCurrentSessionId(target.id);
-      setWorkspaces((prev) => {
-        const next = { ...prev };
-        for (const sess of loaded) {
-          if (!next[sess.id]) {
-            next[sess.id] = createInitialWorkspaceForSession(sess);
-          }
-        }
-        return next;
-      });
+      setWorkspaces((prev) => prev[target.id]
+        ? prev
+        : { ...prev, [target.id]: createInitialWorkspaceForSession(target) });
 
       const restoredAudioId = target.audio_file_path
         ? `audio-${target.id}`
@@ -350,24 +348,45 @@ export function App() {
 
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
+    let frame: number | null = null;
+    let pendingX: number | null = null;
+
+    const applyPendingSplit = () => {
+      frame = null;
+      if (pendingX === null) return;
+      updateSplitFromClientX(pendingX);
+      pendingX = null;
+    };
 
     const handleWindowPointerMove = (e: PointerEvent) => {
-      updateSplitFromClientX(e.clientX);
+      if (e.pointerId !== splitPointerId.current) return;
+      pendingX = e.clientX;
+      frame ??= requestAnimationFrame(applyPendingSplit);
     };
-    const handleWindowPointerUp = () => {
+    const finishDrag = () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      applyPendingSplit();
+      splitPointerId.current = null;
       setIsDraggingSplit(false);
+    };
+    const handleWindowPointerUp = (e: PointerEvent) => {
+      if (e.pointerId === splitPointerId.current) finishDrag();
     };
 
     window.addEventListener('pointermove', handleWindowPointerMove);
     window.addEventListener('pointerup', handleWindowPointerUp);
     window.addEventListener('pointercancel', handleWindowPointerUp);
+    window.addEventListener('blur', finishDrag);
 
     return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      splitPointerId.current = null;
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       window.removeEventListener('pointermove', handleWindowPointerMove);
       window.removeEventListener('pointerup', handleWindowPointerUp);
       window.removeEventListener('pointercancel', handleWindowPointerUp);
+      window.removeEventListener('blur', finishDrag);
     };
   }, [isDraggingSplit, updateSplitFromClientX]);
 
@@ -1014,10 +1033,10 @@ export function App() {
     handleTranscriptionError,
   ]);
 
-  // Smooth Pointer-Event Center Resizer Handlers
   const handleResizerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || splitPointerId.current !== null) return;
     e.preventDefault();
+    splitPointerId.current = e.pointerId;
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -1025,23 +1044,6 @@ export function App() {
     }
     setIsDraggingSplit(true);
     updateSplitFromClientX(e.clientX);
-  };
-
-  const handleResizerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDraggingSplit) return;
-    updateSplitFromClientX(e.clientX);
-  };
-
-  const handleResizerPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDraggingSplit) return;
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // Ignore pointer capture release errors
-    }
-    setIsDraggingSplit(false);
   };
 
   const handleResizerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -1071,6 +1073,9 @@ export function App() {
 
   const audioIsVisualLeft = !isSwapped;
   const docIsVisualLeft = isSwapped;
+  const leftPanelWidth = isDesktop
+    ? `calc(${splitPercent}% - var(--split-gutter) / 2)`
+    : undefined;
   const roundedSplit = Math.round(splitPercent);
   const hasRealTranscript = Boolean(
     activeWorkspace.transcript && activeWorkspace.transcript.sentences.length > 0,
@@ -1080,28 +1085,17 @@ export function App() {
     activeWorkspace.transcriptionState === 'transcribing' ||
     Boolean(activeJob);
 
-  const mobileTabOrder: ('audio_transcript' | 'document')[] = isSwapped
-    ? ['document', 'audio_transcript']
-    : ['audio_transcript', 'document'];
-
   return (
-    <div className="flex h-dvh w-screen flex-col bg-[#F4F2ED] text-[#1D1C1A] overflow-hidden">
-      {/* ==================================================================== */}
-      {/* Compact 48px Studio AppHeader (Figma Web × Subtle Lofree)            */}
-      {/* ==================================================================== */}
-      <header className="safe-area-pt flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#E4E0D8] bg-[#FAF8F5] px-3 sm:px-4 z-30">
-        {/* Left: Matte Espresso IL Keycap Mark, Title, Session Switcher */}
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#1D1C1A] text-[12px] font-semibold text-[#FAF8F5] tracking-tight shadow-[0_1.5px_0_0_rgba(0,0,0,0.28)]">
-            IL
-          </div>
-
-          <h1 className="hidden sm:block text-[16px] font-semibold tracking-tight text-[#1D1C1A] whitespace-nowrap">
+    <div className="studio-shell flex h-dvh w-full flex-col overflow-hidden">
+      <header className="studio-header safe-area-pt z-30 flex min-h-14 shrink-0 items-center justify-between gap-2 px-3 sm:min-h-16 sm:px-6">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <span className="studio-mark" aria-hidden="true">
+            <AudioLines size={19} strokeWidth={1.7} />
+          </span>
+          <h1 className="sr-only whitespace-nowrap font-[family-name:var(--font-heading)] text-[17px] font-bold tracking-tight sm:not-sr-only">
             IELTS Listening Studio
           </h1>
-
-          <div className="hidden sm:block h-4 w-px bg-[#E4E0D8]" />
-
+          <span className="mx-1 hidden h-5 w-px bg-[var(--border-subtle)] sm:block" aria-hidden="true" />
           <SessionSwitcher
             sessions={sessions}
             activeSession={currentSession}
@@ -1112,7 +1106,6 @@ export function App() {
           />
         </div>
 
-        {/* Right: Honest Model Status + Tactile Swap Panels Button */}
         <div className="flex items-center gap-2 shrink-0">
           <ModelMonitorPopover />
 
@@ -1120,14 +1113,9 @@ export function App() {
             type="button"
             data-testid="swap-panels-btn"
             onClick={handleToggleSwap}
-            aria-pressed={isSwapped}
             aria-label="Swap left and right panels"
             title="Swap left and right panels"
-            className={`hidden md:flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[13px] font-medium active:translate-y-[1px] active:shadow-none transition-all cursor-pointer ${
-              isSwapped
-                ? 'border-[#F7CFC3] bg-[#FEF2EE] text-[#C94B2D] shadow-[0_1.5px_0_0_#F7CFC3] hover:bg-[#FDE7DF]'
-                : 'border-[#D8D3C8] bg-[#FDFCFA] text-[#1D1C1A] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE]'
-            }`}
+            className="studio-toolbar-button hidden items-center gap-1.5 px-2.5 text-[13px] font-medium md:flex"
           >
             <ArrowLeftRight className="h-4 w-4" strokeWidth={1.75} />
             <span className="hidden lg:inline">Swap</span>
@@ -1135,78 +1123,59 @@ export function App() {
         </div>
       </header>
 
-      {/* ==================================================================== */}
-      {/* Resizable Swappable Two-Panel Main Workspace                         */}
-      {/* ==================================================================== */}
+      <nav aria-label="Study views" className="studio-view-switcher md:hidden">
+        <button
+          type="button"
+          data-testid="mobile-tab-document"
+          aria-controls="question-panel"
+          aria-current={mobileTab === 'document' ? 'page' : undefined}
+          onClick={() => setMobileTab('document')}
+          className="mobile-workspace-tab"
+        >
+          <FileText aria-hidden="true" size={16} />
+          Question paper
+        </button>
+        <button
+          type="button"
+          data-testid="mobile-tab-audio-transcript"
+          aria-controls="transcript-panel"
+          aria-current={mobileTab === 'audio_transcript' ? 'page' : undefined}
+          onClick={() => setMobileTab('audio_transcript')}
+          className="mobile-workspace-tab"
+        >
+          <TextAlignStart aria-hidden="true" size={16} />
+          Transcript
+        </button>
+      </nav>
       <main
         ref={mainRef}
-        className="flex flex-1 min-h-0 overflow-hidden relative bg-[#F4F2ED]"
+        className="studio-workspace relative flex min-h-0 flex-1 [--split-gutter:1.5rem]"
       >
-        {/* PANEL 1: Audio & Transcript (Visual Left by default, Right when swapped) */}
         <section
-          data-testid="panel-audio-transcript"
+          data-testid="panel-document"
+          id="question-panel"
           style={{
-            order: audioIsVisualLeft ? 1 : 3,
-            width: isDesktop && audioIsVisualLeft ? `${splitPercent}%` : undefined,
+            order: docIsVisualLeft ? 1 : 3,
+            width: docIsVisualLeft ? leftPanelWidth : undefined,
           }}
-          className={`flex flex-col min-w-0 min-h-0 overflow-hidden bg-[#FFFFFF] ${
+          aria-label="Question paper"
+          className={`studio-panel studio-panel--folio flex flex-col min-w-0 min-h-0 overflow-hidden ${
             isDraggingSplit ? 'pointer-events-none' : ''
-          } ${
-            mobileTab === 'audio_transcript'
-              ? 'flex-1 w-full'
-              : 'hidden md:flex'
-          } ${
-            audioIsVisualLeft
-              ? 'md:flex-none md:min-w-[280px]'
+          } ${mobileTab === 'document' ? 'flex-1 w-full' : 'hidden md:flex'} ${
+            docIsVisualLeft
+              ? 'md:flex-initial md:min-w-[280px]'
               : 'md:flex-1 md:min-w-[280px]'
           }`}
         >
-          {/* Top Audio Workspace */}
-          <div className="shrink-0 border-b border-[#E4E0D8] bg-[#FAF8F5]/75 p-3 sm:p-4">
-            <AudioWorkspace
-              key={workspaceKey}
-              metadata={activeWorkspace.audioMetadata}
-              playback={playback}
-              transcriptionState={activeWorkspace.transcriptionState}
-              transcriptionError={activeWorkspace.transcriptionError}
-              hasTranscript={hasRealTranscript}
-              onAudioImported={handleAudioImported}
-              onRemoveAudio={handleRemoveAudio}
-              onTranscribeClick={isTauri() ? handleStartTranscription : undefined}
-            />
-          </div>
-
-          {/* Real Tauri Transcription Progress (only while an actual job is running) */}
-          {activeJob && isTauri() && (
-            <div className="shrink-0 border-b border-[#E4E0D8] bg-[#FAF8F5] px-4 py-2.5">
-              <TranscriptionProgress
-                jobId={activeJob.jobId}
-                onCompleted={handleTranscriptionCompleted}
-                onCancelled={handleTranscriptionCancelled}
-                onError={handleTranscriptionError}
-              />
-            </div>
-          )}
-
-          {/* Transcript Workspace */}
-          <div className="flex-1 min-h-0 overflow-hidden bg-[#FFFFFF]">
-            <TranscriptRenderer
-              key={`${workspaceKey}:${activeWorkspace.revision}`}
-              transcript={activeWorkspace.transcript}
-              fullScript={activeWorkspace.fullScript}
-              timeline={activeWorkspace.timeline}
-              currentTimeMs={playback.currentTimeMs}
-              isPlaying={playback.isPlaying}
-              hasAudio={hasAudio}
-              isTranscribing={isTranscribing}
-              onSeek={playback.seek}
-              sessionId={currentSessionId ?? undefined}
-              className="h-full"
-            />
-          </div>
+          <QuestionPanel
+            sessionId={currentSessionId}
+            isResizing={isDraggingSplit}
+            onDocumentImported={handleDocumentImported}
+            className="h-full"
+          />
         </section>
 
-        {/* CENTER 12PX SMOOTH POINTER-EVENT RESIZE RAIL (always order 2 on desktop) */}
+        {/* Desktop panel divider */}
         <div
           data-testid="split-resizer"
           role="separator"
@@ -1218,133 +1187,112 @@ export function App() {
           tabIndex={0}
           style={{ order: 2 }}
           onPointerDown={handleResizerPointerDown}
-          onPointerMove={handleResizerPointerMove}
-          onPointerUp={handleResizerPointerUp}
-          onPointerCancel={handleResizerPointerUp}
           onDoubleClick={() => setSplitPercent(DEFAULT_SPLIT_PERCENT)}
           onKeyDown={handleResizerKeyDown}
           title="Drag to resize panels · Double-click to reset 50/50 · Use ArrowLeft/ArrowRight"
-          className={`resizer-rail hidden md:flex relative z-20 shrink-0 w-3 items-center justify-center cursor-col-resize touch-none select-none group transition-colors ${
-            isDraggingSplit
-              ? 'bg-[#FEF2EE]'
-              : 'bg-[#F4F2ED] hover:bg-[#ECE9E2]'
-          }`}
+          className="resizer-rail group relative z-20 hidden w-(--split-gutter) shrink-0 cursor-col-resize touch-none select-none items-center justify-center md:flex"
         >
-          {/* Crisp Centered 1px Hairline */}
-          <div
-            className={`h-full transition-colors pointer-events-none ${
-              isDraggingSplit
-                ? 'w-[2px] bg-[#E05A3A]'
-                : 'w-px bg-[#E4E0D8] group-hover:w-[2px] group-hover:bg-[#E05A3A]'
-            }`}
-          />
-
           {/* Floating % Indicator (only visible while actively dragging) */}
           {isDraggingSplit && (
             <div
               data-testid="split-percent-badge"
-              className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[#1D1C1A] px-2.5 py-0.5 text-[12px] font-medium text-[#FAF8F5] tabular-nums shadow-sm z-30"
+              className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--text-primary)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--bg-subtle)] tabular-nums shadow-sm z-30"
             >
               {roundedSplit}% / {100 - roundedSplit}%
             </div>
           )}
 
-          {/* Centered Tactile Grip Pill */}
           <div
             className={`pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex h-9 w-3.5 items-center justify-center rounded-full border transition-colors ${
               isDraggingSplit
-                ? 'border-[#C94B2D] bg-[#E05A3A] text-white shadow-[0_1px_0_0_#A93C21]'
-                : 'border-[#D8D3C8] bg-[#FDFCFA] text-[#8A847A] shadow-[0_1px_0_0_#D8D3C8] group-hover:border-[#F7CFC3] group-hover:text-[#E05A3A]'
+                ? 'border-[var(--accent-hover)] bg-[var(--accent-primary)] text-white'
+                : 'border-transparent text-[var(--text-muted)] group-hover:bg-[var(--bg-tray)] group-hover:text-[var(--accent-primary)]'
             }`}
           >
             <GripVertical className="h-3.5 w-3.5" strokeWidth={1.75} />
           </div>
         </div>
 
-        {/* PANEL 2: Question Paper Document Viewer (Visual Right by default, Left when swapped) */}
         <section
-          data-testid="panel-document"
+          data-testid="panel-audio-transcript"
+          id="transcript-panel"
           style={{
-            order: docIsVisualLeft ? 1 : 3,
-            width: isDesktop && docIsVisualLeft ? `${splitPercent}%` : undefined,
+            order: audioIsVisualLeft ? 1 : 3,
+            width: audioIsVisualLeft ? leftPanelWidth : undefined,
           }}
-          className={`flex flex-col min-w-0 min-h-0 overflow-hidden bg-[#F4F2ED] ${
+          aria-label="Audio and transcript"
+          className={`studio-panel studio-panel--notebook flex flex-col min-w-0 min-h-0 overflow-hidden ${
             isDraggingSplit ? 'pointer-events-none' : ''
-          } ${mobileTab === 'document' ? 'flex-1 w-full' : 'hidden md:flex'} ${
-            docIsVisualLeft
-              ? 'md:flex-none md:min-w-[280px]'
+          } ${
+            mobileTab === 'audio_transcript'
+              ? 'flex-1 w-full'
+              : 'hidden md:flex'
+          } ${
+            audioIsVisualLeft
+              ? 'md:flex-initial md:min-w-[280px]'
               : 'md:flex-1 md:min-w-[280px]'
           }`}
         >
-          <QuestionPanel
-            sessionId={currentSessionId}
-            onDocumentImported={handleDocumentImported}
-            className="h-full"
-          />
+          {/* Top Audio Workspace */}
+          <div className="shrink-0">
+            <div className="studio-panel-heading">
+              <TextAlignStart aria-hidden="true" size={20} strokeWidth={1.75} />
+              <h2>Transcript</h2>
+            </div>
+            <div className="studio-audio-inset">
+              <AudioWorkspace
+                key={workspaceKey}
+                metadata={activeWorkspace.audioMetadata}
+                transcriptionState={activeWorkspace.transcriptionState}
+                transcriptionError={activeWorkspace.transcriptionError}
+                hasTranscript={hasRealTranscript}
+                onAudioImported={handleAudioImported}
+                onRemoveAudio={handleRemoveAudio}
+                onTranscribeClick={isTauri() ? handleStartTranscription : undefined}
+              />
+            </div>
+          </div>
+
+          {/* Real Tauri Transcription Progress (only while an actual job is running) */}
+          {activeJob && isTauri() && (
+            <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 py-2.5">
+              <TranscriptionProgress
+                jobId={activeJob.jobId}
+                onCompleted={handleTranscriptionCompleted}
+                onCancelled={handleTranscriptionCancelled}
+                onError={handleTranscriptionError}
+              />
+            </div>
+          )}
+
+          {/* Transcript Workspace */}
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <TranscriptRenderer
+              key={`${workspaceKey}:${activeWorkspace.revision}`}
+              transcript={activeWorkspace.transcript}
+              fullScript={activeWorkspace.fullScript}
+              timeline={activeWorkspace.timeline}
+              playbackClock={playback.clock}
+              hasAudio={hasAudio}
+              isTranscribing={isTranscribing}
+              onSeek={playback.seek}
+              sessionId={currentSessionId ?? undefined}
+              className="h-full"
+            />
+          </div>
         </section>
       </main>
 
-      {/* ==================================================================== */}
-      {/* Mobile Bottom Safe-Area Segmented Navigation (<768px)                */}
-      {/* ==================================================================== */}
-      <nav
-        aria-label="Mobile workspace view switcher"
-        className="flex md:hidden shrink-0 items-center justify-center border-t border-[#E4E0D8] bg-[#FAF8F5] px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] z-30"
-      >
-        <div className="grid w-full max-w-sm grid-cols-2 gap-1 rounded-xl border border-[#DFDBD2] bg-[#ECE9E2] p-1">
-          {mobileTabOrder.map((tab) =>
-            tab === 'audio_transcript' ? (
-              <button
-                key="audio_transcript"
-                type="button"
-                data-testid="mobile-tab-audio-transcript"
-                onClick={() => setMobileTab('audio_transcript')}
-                aria-current={
-                  mobileTab === 'audio_transcript' ? 'page' : undefined
-                }
-                className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 text-[13px] font-medium transition-all cursor-pointer ${
-                  mobileTab === 'audio_transcript'
-                    ? 'bg-[#FFFFFF] text-[#1D1C1A] shadow-[0_1px_0_0_#D5D0C5]'
-                    : 'text-[#5C5852] hover:text-[#1D1C1A]'
-                }`}
-              >
-                <Headphones
-                  className={`h-4 w-4 shrink-0 ${
-                    mobileTab === 'audio_transcript'
-                      ? 'text-[#E05A3A]'
-                      : 'text-[#8A847A]'
-                  }`}
-                  strokeWidth={1.75}
-                />
-                <span className="truncate">Audio &amp; Transcript</span>
-              </button>
-            ) : (
-              <button
-                key="document"
-                type="button"
-                data-testid="mobile-tab-document"
-                onClick={() => setMobileTab('document')}
-                aria-current={mobileTab === 'document' ? 'page' : undefined}
-                className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 text-[13px] font-medium transition-all cursor-pointer ${
-                  mobileTab === 'document'
-                    ? 'bg-[#FFFFFF] text-[#1D1C1A] shadow-[0_1px_0_0_#D5D0C5]'
-                    : 'text-[#5C5852] hover:text-[#1D1C1A]'
-                }`}
-              >
-                <FileText
-                  className={`h-4 w-4 shrink-0 ${
-                    mobileTab === 'document'
-                      ? 'text-[#E05A3A]'
-                      : 'text-[#8A847A]'
-                  }`}
-                  strokeWidth={1.75}
-                />
-                <span className="truncate">Question Paper</span>
-              </button>
-            ),
-          )}
-        </div>
-      </nav>
+      {activeWorkspace.audioMetadata && (
+        <footer className="studio-transport" aria-label="Audio playback">
+          <AudioPlayer
+            key={workspaceKey}
+            src={playback.audioSource || activeWorkspace.audioMetadata.sourceUrl}
+            metadata={activeWorkspace.audioMetadata}
+            playback={playback}
+          />
+        </footer>
+      )}
     </div>
   );
 }

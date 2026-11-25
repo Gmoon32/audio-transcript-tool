@@ -1,12 +1,11 @@
 /**
  * AudioDropzone component for IELTS Listening Studio.
- * Figma Web × Subtle Lofree design system with single signature terracotta accent #E05A3A.
  * Displays empty state with drag-and-drop zone and native/browser file picker.
  */
 
 import React, { useState, useRef } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
-import { Upload, FileAudio, Loader2, AlertCircle } from 'lucide-react';
+import { Upload, CassetteTape, Loader2, AlertCircle } from '../../ui/icons';
 import type { AudioDropzoneProps } from './types';
 import { extractWebAudioMetadata, importAudio, importAudioBytes, isAudioExtensionAllowed } from './api';
 
@@ -128,7 +127,7 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
   return (
     <div
       data-testid="audio-dropzone"
-      className={`flex flex-col gap-3 rounded-lg border border-[#E4E0D8] bg-white p-5 shadow-xs ${className}`}
+      className={`flex flex-col gap-2 ${className}`}
     >
       {/* Hidden browser file input */}
       <input
@@ -153,47 +152,35 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
-        className={`flex flex-col items-center justify-center gap-3 rounded-lg border-2 border-dashed p-8 text-center transition-all ${
-          isDragging
-            ? 'border-[#E05A3A] bg-[#FEF2EE]'
-            : 'border-[#E4E0D8] bg-[#FAF8F5] hover:bg-[#F7F4EE] hover:border-[#D8D3C8]'
-        }`}
+        className="audio-drop-target"
+        data-dragging={isDragging}
+        aria-busy={isProcessing}
       >
-        <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white shadow-xs border border-[#E4E0D8] text-[#5C5852]">
-          {isProcessing ? (
-            <Loader2 className="h-5 w-5 animate-spin text-[#E05A3A]" />
-          ) : (
-            <FileAudio className="h-5 w-5 stroke-[1.75]" />
-          )}
+        <div className="audio-drop-label">
+          <span className="audio-source-icon" aria-hidden="true"><CassetteTape size={21} strokeWidth={1.65} /></span>
+          <div className="min-w-0">
+            <h3 className="audio-drop-title">
+              {isProcessing
+                ? 'Reading audio…'
+                : isReplacing
+                  ? 'Choose a new track'
+                  : 'Add a listening track'}
+            </h3>
+            <p className="audio-drop-hint">Drop an audio file here.</p>
+          </div>
         </div>
-
-        <div className="flex flex-col gap-1">
-          <h3 className="text-[15px] font-semibold text-[#1D1C1A]">
-            {isProcessing
-              ? 'Reading audio metadata...'
-              : isReplacing
-                ? 'Replace current audio track'
-                : 'No audio imported yet'}
-          </h3>
-          <p className="text-[13px] text-[#8A847A]">
-            Drop an audio file here or browse your device to get started.
-          </p>
-        </div>
-
         <button
           type="button"
           data-testid="import-audio-btn"
           disabled={isProcessing}
           onClick={handleOpenFileDialog}
-          className="mt-1 flex h-9 items-center gap-2 rounded-lg border border-[#C94B2D] bg-[#E05A3A] px-4 text-[13px] font-medium text-white shadow-[0_2px_0_0_#A93C21] hover:bg-[#D14F30] active:translate-y-[1px] active:shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] focus-visible:ring-offset-2 transition-all disabled:opacity-50"
+          className="studio-primary-button audio-import-button"
         >
-          <Upload className="h-4 w-4 stroke-[1.75]" />
-          <span>Import Audio</span>
+          {isProcessing
+            ? <Loader2 aria-hidden="true" size={16} className="motion-safe:animate-spin" />
+            : <Upload aria-hidden="true" size={16} strokeWidth={1.75} />}
+          Import audio
         </button>
-
-        <span className="text-[12px] text-[#8A847A]">
-          Supports MP3, WAV and M4A
-        </span>
       </div>
     </div>
   );

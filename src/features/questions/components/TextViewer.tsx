@@ -13,11 +13,11 @@ export const TextViewer: React.FC<TextViewerProps> = ({
   const scaledFontPx = Math.round(15 * zoom * 10) / 10;
 
   return (
-    <div className="h-full overflow-auto bg-[#F4F2ED] p-4 sm:p-6">
-      <div className="mx-auto h-fit w-full max-w-[70ch] rounded-xl border border-[#E4E0D8] bg-[#FFFFFF] p-5 shadow-[0_1px_2px_rgba(29,28,26,0.04)] sm:p-7">
+    <div className="h-full overflow-auto bg-[var(--bg-canvas)] p-4 sm:p-6">
+      <div className="document-sheet mx-auto h-fit w-full max-w-[70ch] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-7">
         <pre
           style={{ fontSize: `${scaledFontPx}px` }}
-          className="whitespace-pre-wrap break-words border-0 bg-transparent p-0 font-sans leading-[1.7] text-[#1D1C1A]"
+          className="whitespace-pre-wrap break-words border-0 bg-transparent p-0 font-sans leading-[1.7] text-[var(--text-primary)]"
         >
           {initialText || 'This text document is empty.'}
         </pre>

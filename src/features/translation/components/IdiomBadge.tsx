@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { Sparkles, BookOpen, ChevronRight } from 'lucide-react';
+import { Sparkles, BookOpen, ChevronRight } from '../../../ui/icons';
 import type { IdiomMatch } from '../types';
 import { getIdiomMeanings } from '../types';
 
@@ -86,11 +86,11 @@ export const IdiomBadge: React.FC<IdiomBadgeProps> = ({
           size === 'sm'
             ? 'px-1.5 py-0.2 text-[10px]'
             : 'px-2 py-0.5 text-xs'
-        } bg-[#FEF2EE] text-[#E05A3A] border-[#F7CFC3] hover:bg-[#FDE7DF] hover:border-[#E05A3A]`}
+        } bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--accent-border)] hover:bg-[var(--selection-bg)] hover:border-[var(--accent-primary)]`}
         title={`IELTS Idiom: ${idiom.phrase}`}
         aria-label={`IELTS Idiom: ${idiom.phrase}`}
       >
-        <Sparkles className={size === 'sm' ? 'h-2.5 w-2.5 text-[#E05A3A]' : 'h-3 w-3 text-[#E05A3A]'} strokeWidth={1.75} />
+        <Sparkles className={size === 'sm' ? 'h-2.5 w-2.5 text-[var(--accent-primary)]' : 'h-3 w-3 text-[var(--accent-primary)]'} strokeWidth={1.75} />
         <span>{idiom.phrase}</span>
       </button>
 
@@ -105,43 +105,43 @@ export const IdiomBadge: React.FC<IdiomBadgeProps> = ({
             bottom: !coords.placeBelow ? `${window.innerHeight - coords.top}px` : undefined,
             width: `${coords.width}px`,
           }}
-          className="z-50 rounded-lg border border-[#E4E0D8] bg-[#FFFFFF] p-3.5 shadow-xl text-left pointer-events-auto animate-in fade-in zoom-in-95 duration-100"
+          className="z-50 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 shadow-xl text-left pointer-events-auto animate-in fade-in zoom-in-95 duration-100"
           onMouseEnter={() => setShowTooltip(true)}
           onMouseLeave={() => setShowTooltip(false)}
         >
-          <div className="flex items-center justify-between border-b border-[#E4E0D8] pb-1.5 mb-2">
-            <div className="flex items-center gap-1.5 text-[#E05A3A] font-semibold text-xs">
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-1.5 mb-2">
+            <div className="flex items-center gap-1.5 text-[var(--accent-primary)] font-semibold text-xs">
               <BookOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>IELTS Lexicon</span>
             </div>
-            <span className="rounded bg-[#FEF2EE] px-1.5 py-0.2 text-[9px] font-semibold text-[#E05A3A]">
+            <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[9px] font-semibold text-[var(--accent-primary)]">
               Band 7+
             </span>
           </div>
 
           <div className="space-y-2 text-xs">
             <div>
-              <span className="text-[10px] font-semibold tracking-wider uppercase text-[#8A847A] block">
+              <span className="text-[10px] font-semibold tracking-wider uppercase text-[var(--text-muted)] block">
                 Expression
               </span>
-              <p className="font-semibold text-[#1D1C1A] italic">"{idiom.phrase}"</p>
+              <p className="font-semibold text-[var(--text-primary)] italic">"{idiom.phrase}"</p>
             </div>
 
             {ieltsMeaning && (
               <div>
-                <span className="text-[10px] font-semibold tracking-wider uppercase text-[#8A847A] block">
+                <span className="text-[10px] font-semibold tracking-wider uppercase text-[var(--text-muted)] block">
                   Meaning in Context
                 </span>
-                <p className="text-[#5C5852] leading-snug text-[11px]">{ieltsMeaning}</p>
+                <p className="text-[var(--text-secondary)] leading-snug text-[11px]">{ieltsMeaning}</p>
               </div>
             )}
 
             {vietnameseMeaning && (
-              <div className="rounded-md bg-[#FEF2EE] p-2 border border-[#F7CFC3]">
-                <span className="text-[10px] font-semibold tracking-wider uppercase text-[#E05A3A] block flex items-center gap-1 mb-0.5">
+              <div className="rounded-md bg-[var(--accent-soft)] p-2 border border-[var(--accent-border)]">
+                <span className="text-[10px] font-semibold tracking-wider uppercase text-[var(--accent-primary)] block flex items-center gap-1 mb-0.5">
                   <ChevronRight className="h-3 w-3" strokeWidth={1.75} /> Nghĩa tiếng Việt
                 </span>
-                <p className="text-[#1D1C1A] font-medium leading-snug text-[11px]">{vietnameseMeaning}</p>
+                <p className="text-[var(--text-primary)] font-medium leading-snug text-[11px]">{vietnameseMeaning}</p>
               </div>
             )}
           </div>
@@ -149,7 +149,7 @@ export const IdiomBadge: React.FC<IdiomBadgeProps> = ({
           {/* Caret Arrow dynamically positioned and flipped */}
           <div
             style={{ left: `${coords.arrowLeft}px` }}
-            className={`absolute h-2 w-2 -translate-x-1/2 rotate-45 border-[#E4E0D8] bg-[#FFFFFF] ${
+            className={`absolute h-2 w-2 -translate-x-1/2 rotate-45 border-[var(--border-subtle)] bg-[var(--bg-surface)] ${
               coords.placeBelow
                 ? 'bottom-full -mb-1 border-l border-t'
                 : 'top-full -mt-1 border-r border-b'

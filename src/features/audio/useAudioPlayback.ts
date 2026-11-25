@@ -6,6 +6,7 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react';
 import type { PlaybackRate, UseAudioPlaybackReturn } from './types';
+import { createPlaybackClock } from './playbackClock';
 
 interface UseAudioPlaybackOptions {
   src?: string | null;
@@ -22,13 +23,12 @@ export function useAudioPlayback({
 }: UseAudioPlaybackOptions = {}): UseAudioPlaybackReturn {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const rafIdRef = useRef<number | null>(null);
-  const lastTimeMsRef = useRef<number>(0);
   const previousBlobUrlRef = useRef<string | null>(null);
   const prevSrcPropRef = useRef<string | null | undefined>(src);
 
   const [audioSource, setAudioSource] = useState<string | null>(src);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [currentTimeMs, setCurrentTimeMs] = useState<number>(0);
+  const [clock] = useState(createPlaybackClock);
   const [durationMs, setDurationMs] = useState<number>(initialDurationMs);
   const [playbackRate, setPlaybackRateState] = useState<PlaybackRate>(1.0);
   const [volume, setVolumeState] = useState<number>(initialVolume);
@@ -42,7 +42,7 @@ export function useAudioPlayback({
     let audio = audioRef.current;
     if (!audio) {
       audio = new Audio();
-      audio.preload = 'auto';
+      audio.preload = 'metadata';
       audioRef.current = audio;
     }
 
@@ -77,7 +77,7 @@ export function useAudioPlayback({
         rafIdRef.current = null;
       }
       if (audio) {
-        setCurrentTimeMs(Math.round(audio.currentTime * 1000));
+        clock.setTimeMs(Math.round(audio.currentTime * 1000));
       }
     };
 
@@ -90,7 +90,7 @@ export function useAudioPlayback({
         rafIdRef.current = null;
       }
       if (audio) {
-        setCurrentTimeMs(Math.round(audio.duration * 1000) || 0);
+        clock.setTimeMs(Math.round(audio.duration * 1000) || 0);
       }
     };
 
@@ -108,11 +108,7 @@ export function useAudioPlayback({
 
     const onTimeUpdate = () => {
       if (audio && !audio.paused) {
-        const ms = Math.round(audio.currentTime * 1000);
-        if (ms !== lastTimeMsRef.current) {
-          lastTimeMsRef.current = ms;
-          setCurrentTimeMs(ms);
-        }
+        clock.setTimeMs(Math.round(audio.currentTime * 1000));
       }
     };
 
@@ -165,7 +161,7 @@ export function useAudioPlayback({
         audio.load();
       }
     };
-  }, []);
+  }, [clock]);
 
   // Synchronize volume and mute state to HTMLAudioElement without tearing down listeners
   useEffect(() => {
@@ -207,11 +203,7 @@ export function useAudioPlayback({
     const tick = () => {
       const audio = audioRef.current;
       if (audio && !audio.paused) {
-        const ms = Math.round(audio.currentTime * 1000);
-        if (ms !== lastTimeMsRef.current) {
-          lastTimeMsRef.current = ms;
-          setCurrentTimeMs(ms);
-        }
+        clock.setTimeMs(Math.round(audio.currentTime * 1000));
         rafIdRef.current = requestAnimationFrame(tick);
       }
     };
@@ -224,7 +216,7 @@ export function useAudioPlayback({
         rafIdRef.current = null;
       }
     };
-  }, [isPlaying]);
+  }, [clock, isPlaying]);
 
   // Load new audio source when audioSource changes
   useEffect(() => {
@@ -237,7 +229,7 @@ export function useAudioPlayback({
         audio.removeAttribute('src');
         audio.load();
       }
-      setCurrentTimeMs(0);
+      clock.setTimeMs(0);
       setIsPlaying(false);
       setIsBuffering(false);
       setError(null);
@@ -246,7 +238,7 @@ export function useAudioPlayback({
 
     audio.src = audioSource;
     audio.load();
-    setCurrentTimeMs(0);
+    clock.setTimeMs(0);
     setIsEnded(false);
     setIsBuffering(false);
     setError(null);
@@ -256,7 +248,7 @@ export function useAudioPlayback({
         console.warn('Autoplay prevented:', err);
       });
     }
-  }, [audioSource, autoPlay]);
+  }, [audioSource, autoPlay, clock]);
 
   // Handle src prop change from parent only when the prop itself changes
   useEffect(() => {
@@ -308,22 +300,24 @@ export function useAudioPlayback({
     (timeMs: number) => {
       const audio = audioRef.current;
       const clampedMs = Math.max(0, Math.min(timeMs, durationMs || timeMs));
-      lastTimeMsRef.current = clampedMs;
-      setCurrentTimeMs(clampedMs);
+      clock.setTimeMs(clampedMs);
 
       if (audio) {
         audio.currentTime = clampedMs / 1000;
       }
     },
-    [durationMs],
+    [clock, durationMs],
   );
 
   // Jump relative milliseconds (e.g. -5000 or +5000)
   const jump = useCallback(
     (deltaMs: number) => {
-      seek(currentTimeMs + deltaMs);
+      const timeMs = audioRef.current
+        ? Math.round(audioRef.current.currentTime * 1000)
+        : clock.getTimeMs();
+      seek(timeMs + deltaMs);
     },
-    [currentTimeMs, seek],
+    [clock, seek],
   );
 
   // Set playback speed rate
@@ -405,15 +399,15 @@ export function useAudioPlayback({
     setAudioSource(null);
     setIsPlaying(false);
     setIsBuffering(false);
-    setCurrentTimeMs(0);
+    clock.setTimeMs(0);
     setDurationMs(0);
     setIsEnded(false);
     setError(null);
-  }, []);
+  }, [clock]);
 
   return {
     isPlaying,
-    currentTimeMs,
+    clock,
     durationMs,
     playbackRate,
     volume,

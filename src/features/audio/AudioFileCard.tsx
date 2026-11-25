@@ -1,13 +1,12 @@
 /**
  * AudioFileCard component for IELTS Listening Studio.
- * Figma Web × Subtle Lofree design system with single signature terracotta accent #E05A3A.
  * Displays loaded audio metadata, coherent transcription status badge,
  * primary Transcribe action button, and secondary Replace/Remove actions.
  */
 
 import React, { useState } from 'react';
 import {
-  FileAudio,
+  CassetteTape,
   Sparkles,
   Loader2,
   RotateCw,
@@ -15,9 +14,11 @@ import {
   Trash2,
   AlertCircle,
   AlertTriangle,
-} from 'lucide-react';
+} from '../../ui/icons';
 import type { AudioFileCardProps } from './types';
 import { formatTime, formatFileSize } from './api';
+
+const TRANSCRIBE_BUTTON = 'studio-primary-button flex min-h-9 items-center gap-2 rounded-lg px-3 text-[13px] font-semibold';
 
 export const AudioFileCard: React.FC<AudioFileCardProps> = ({
   metadata,
@@ -36,8 +37,8 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
     switch (transcriptionState) {
       case 'transcribing':
         return (
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#F7CFC3] bg-[#FEF2EE] px-2.5 py-0.5 text-[11px] font-medium text-[#C94B2D]">
-            <Loader2 className="h-3 w-3 animate-spin text-[#C94B2D]" />
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-hover)]">
+            <Loader2 className="h-3 w-3 animate-spin text-[var(--accent-hover)]" />
             <span>Transcribing…</span>
           </span>
         );
@@ -57,7 +58,7 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
         );
       case 'cancelled':
         return (
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E4E0D8] bg-[#FAF8F5] px-2.5 py-0.5 text-[11px] font-medium text-[#8A847A]">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
             <span>Cancelled</span>
           </span>
         );
@@ -71,8 +72,8 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
       case 'ready':
       default:
         return (
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E4E0D8] bg-[#FAF8F5] px-2.5 py-0.5 text-[11px] font-medium text-[#5C5852]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#8A847A]" />
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
             <span>Ready to transcribe</span>
           </span>
         );
@@ -88,7 +89,7 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
             type="button"
             data-testid="transcribe-audio-btn"
             disabled
-            className="flex h-9 items-center gap-2 rounded-lg border border-[#F7CFC3] bg-[#E05A3A]/70 px-4 text-[13px] font-medium text-white shadow-[0_1px_0_0_#A93C21] cursor-wait"
+            className={`${TRANSCRIBE_BUTTON} cursor-wait opacity-70`}
           >
             <Loader2 className="h-4 w-4 animate-spin stroke-[1.75]" />
             <span>Transcribing…</span>
@@ -100,9 +101,9 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
             type="button"
             data-testid="transcribe-audio-btn"
             onClick={onTranscribeClick}
-            className="flex h-9 items-center gap-2 rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] px-4 text-[13px] font-medium text-[#1D1C1A] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] active:translate-y-[1px] active:shadow-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] transition-all"
+            className="studio-secondary-button flex min-h-9 items-center gap-2 rounded-lg px-3 text-[13px] font-semibold"
           >
-            <RotateCw className="h-4 w-4 text-[#5C5852] stroke-[1.75]" />
+            <RotateCw className="h-4 w-4 text-[var(--text-secondary)] stroke-[1.75]" />
             <span>Re-transcribe</span>
           </button>
         );
@@ -112,7 +113,7 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
             type="button"
             data-testid="transcribe-audio-btn"
             onClick={onTranscribeClick}
-            className="flex h-9 items-center gap-2 rounded-lg border border-[#C94B2D] bg-[#E05A3A] px-4 text-[13px] font-medium text-white shadow-[0_2px_0_0_#A93C21] hover:bg-[#D14F30] active:translate-y-[1px] active:shadow-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] transition-all"
+            className={TRANSCRIBE_BUTTON}
           >
             <RotateCw className="h-4 w-4 stroke-[1.75]" />
             <span>Retry Transcription</span>
@@ -124,7 +125,7 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
             type="button"
             data-testid="transcribe-audio-btn"
             onClick={onTranscribeClick}
-            className="flex h-9 items-center gap-2 rounded-lg border border-[#C94B2D] bg-[#E05A3A] px-4 text-[13px] font-medium text-white shadow-[0_2px_0_0_#A93C21] hover:bg-[#D14F30] active:translate-y-[1px] active:shadow-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] transition-all"
+            className={TRANSCRIBE_BUTTON}
           >
             <Sparkles className="h-4 w-4 stroke-[1.75]" />
             <span>Restart Transcription</span>
@@ -136,7 +137,7 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
             type="button"
             data-testid="transcribe-audio-btn"
             onClick={onTranscribeClick}
-            className="flex h-9 items-center gap-2 rounded-lg border border-[#C94B2D] bg-[#E05A3A] px-4 text-[13px] font-medium text-white shadow-[0_2px_0_0_#A93C21] hover:bg-[#D14F30] active:translate-y-[1px] active:shadow-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] transition-all"
+            className={TRANSCRIBE_BUTTON}
           >
             <RotateCw className="h-4 w-4 stroke-[1.75]" />
             <span>Retry Transcription</span>
@@ -149,7 +150,7 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
             type="button"
             data-testid="transcribe-audio-btn"
             onClick={onTranscribeClick}
-            className="flex h-9 items-center gap-2 rounded-lg border border-[#C94B2D] bg-[#E05A3A] px-4 text-[13px] font-medium text-white shadow-[0_2px_0_0_#A93C21] hover:bg-[#D14F30] active:translate-y-[1px] active:shadow-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] transition-all"
+            className={TRANSCRIBE_BUTTON}
           >
             <Sparkles className="h-4 w-4 stroke-[1.75]" />
             <span>Transcribe Audio</span>
@@ -177,23 +178,23 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
   return (
     <div
       data-testid="audio-file-card"
-      className={`flex flex-col gap-3 rounded-lg border border-[#E4E0D8] bg-white p-3.5 shadow-xs ${className}`}
+      className={`audio-file-bay flex flex-col gap-2 px-3 py-2.5 ${className}`}
     >
       {/* File Information & Secondary Actions Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#E4E0D8] bg-[#FAF8F5] text-[#5C5852]">
-            <FileAudio className="h-5 w-5 stroke-[1.75]" />
+          <div className="audio-source-icon" aria-hidden="true">
+            <CassetteTape className="h-[19px] w-[19px] stroke-[1.75]" />
           </div>
           <div className="flex flex-col min-w-0">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <span className="truncate text-[14px] font-semibold text-[#1D1C1A]" title={metadata.fileName}>
+              <span className="truncate text-[14px] font-semibold text-[var(--text-primary)]" title={metadata.fileName}>
                 {metadata.fileName}
               </span>
               {onTranscribeClick && renderStatusBadge()}
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-[#8A847A] font-normal">
-              <span className="tabular-nums font-medium text-[#1D1C1A]">
+            <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--text-muted)] font-normal">
+              <span className="tabular-nums font-medium text-[var(--text-primary)]">
                 {formatTime(metadata.durationMs)}
               </span>
               <span>•</span>
@@ -207,7 +208,7 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
         </div>
 
         {/* Action Controls */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
           {onTranscribeClick && renderTranscribeButton()}
 
           <button
@@ -215,7 +216,7 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
             onClick={handleTriggerReplace}
             disabled={transcriptionState === 'transcribing'}
             aria-label="Replace audio"
-            className="flex h-8 items-center gap-1.5 rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] px-2.5 text-[12px] font-medium text-[#5C5852] shadow-[0_1.5px_0_0_#D8D3C8] hover:bg-[#F7F4EE] hover:text-[#1D1C1A] active:translate-y-[1px] active:shadow-none focus-visible:ring-2 focus-visible:ring-[#E05A3A] transition-all disabled:opacity-40"
+            className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:translate-y-[1px] active:shadow-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] transition-all disabled:opacity-40"
             title="Replace with another audio file"
           >
             <Upload className="h-3.5 w-3.5 stroke-[1.75]" />
@@ -228,7 +229,7 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
             disabled={transcriptionState === 'transcribing'}
             aria-label="Remove audio"
             title="Remove audio"
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#D8D3C8] bg-[#FDFCFA] text-[#8A847A] shadow-[0_1.5px_0_0_#D8D3C8] hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#C93B2B] active:translate-y-[1px] active:shadow-none focus-visible:ring-2 focus-visible:ring-[#C93B2B] transition-all disabled:opacity-40"
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#C93B2B] active:translate-y-[1px] active:shadow-none focus-visible:ring-2 focus-visible:ring-[#C93B2B] transition-all disabled:opacity-40"
           >
             <Trash2 className="h-3.5 w-3.5 stroke-[1.75]" />
           </button>
@@ -273,8 +274,8 @@ export const AudioFileCard: React.FC<AudioFileCardProps> = ({
       )}
 
       {!onTranscribeClick && (
-        <p className="text-[12px] text-[#5C5852]">
-          Run <code>npm run dev</code> and open the desktop window to transcribe this audio offline.
+        <p className="text-[12px] text-[var(--text-secondary)]">
+          Transcription is available in the desktop app.
         </p>
       )}
 

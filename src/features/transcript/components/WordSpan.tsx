@@ -57,12 +57,12 @@ export const WordSpan: React.FC<WordSpanProps> = memo(({
       title={`${formatTimeMs(word.startMs, true)} - ${formatTimeMs(word.endMs, true)} | Confidence: ${Math.round(word.confidence * 100)}%${isUserEdited ? ' (User Edited)' : ''}`}
       className={`group relative inline cursor-pointer px-[2px] -mx-[1px] py-0.5 rounded-[3px] transition-colors duration-75 select-text ${
         isActive
-          ? 'bg-[#FDE7DF] text-[#7C2D12]'
+          ? 'bg-[var(--selection-bg)] text-[var(--selection-text)]'
           : isPast
-            ? 'text-[#1D1C1A] hover:bg-[#F5F2EB]'
-            : 'text-[#5C5852] hover:bg-[#F5F2EB]'
-      } ${isLowConfidence && !isActive ? 'underline decoration-dotted decoration-[#8A847A]/60 underline-offset-3' : ''} ${
-        isUserEdited ? 'border-b border-[#E05A3A]' : ''
+            ? 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+      } ${isLowConfidence && !isActive ? 'underline decoration-dotted decoration-[var(--text-muted)]/60 underline-offset-3' : ''} ${
+        isUserEdited ? 'border-b border-[var(--accent-primary)]' : ''
       }`}
     >
       {word.text}{' '}
