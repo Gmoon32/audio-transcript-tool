@@ -6,7 +6,7 @@ pub mod state;
 
 use state::AppState;
 use std::path::PathBuf;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// Resolves a persistent per-user application data directory for SQLite, imported audio, and documents.
 fn resolve_persistent_app_dir<R: tauri::Runtime>(app: &tauri::App<R>) -> PathBuf {
@@ -50,7 +50,6 @@ pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<d
             EVENT_TRANSCRIPTION_STATE_CHANGED, EVENT_TRANSCRIPTION_STATE_CHANGED_LEGACY,
         };
         use speaking_core::models::jobs::JobState;
-        use tauri::Emitter;
         use tokio::sync::broadcast::error::RecvError;
 
         loop {
@@ -97,6 +96,7 @@ pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<d
     });
 
     // 2. Pre-warm / preload OPUS-MT translation engine in background if weights exist on disk
+    let app_handle = app.handle().clone();
     let translation_engine = state.translation_engine.clone();
     let resource_manager = state.resource_manager.clone();
     tauri::async_runtime::spawn(async move {
@@ -110,6 +110,7 @@ pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<d
             #[cfg(debug_assertions)]
             eprintln!("[speaking-core] OPUS-MT background preload note: {}", _err);
         }
+        let _ = app_handle.emit(events::EVENT_MODEL_STARTUP_PRELOAD_FINISHED, ());
     });
 
     Ok(())

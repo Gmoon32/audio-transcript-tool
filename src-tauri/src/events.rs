@@ -9,6 +9,7 @@ pub const EVENT_TRANSCRIPTION_PROGRESS: &str = "transcription://progress";
 pub const EVENT_TRANSCRIPTION_PROGRESS_LEGACY: &str = "transcription-progress";
 pub const EVENT_TRANSCRIPTION_STATE_CHANGED: &str = "transcription://state-changed";
 pub const EVENT_TRANSCRIPTION_STATE_CHANGED_LEGACY: &str = "transcription-state-changed";
+pub const EVENT_MODEL_STARTUP_PRELOAD_FINISHED: &str = "models://startup-preload-finished";
 
 /// Event payload for real-time transcription progress updates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

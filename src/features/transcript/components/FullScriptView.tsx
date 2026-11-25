@@ -210,7 +210,10 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
       className="max-w-[70ch] mx-auto space-y-6 font-sans text-[16px] leading-[1.8] text-[var(--text-primary)] select-text py-2"
     >
       {paragraphs.map((para, paraIdx) => (
-        <p key={`para-${paraIdx}`} className="text-justify [text-align-last:left]">
+        <p
+          key={`para-${paraIdx}`}
+          className="transcript-paragraph text-justify [text-align-last:left]"
+        >
           {para.entries.map(({ sent, sentIdx, sentenceWords, flatStartIndex }) => {
             const matchesSearch =
               normalizedQuery.length > 0 &&

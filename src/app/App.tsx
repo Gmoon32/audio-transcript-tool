@@ -1,10 +1,9 @@
-import { memo, useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import { memo, useState, useCallback, useEffect, useRef, useMemo, type CSSProperties } from 'react';
 import './App.css';
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
 import {
   ArrowLeftRight,
   AudioLines,
-  GripVertical,
   FileText,
   TextAlignStart,
 } from '../ui/icons';
@@ -42,13 +41,11 @@ import {
   type IeltsPart,
   type LearningSession,
 } from '../features/sessions';
+import { WorkspaceDivider, clampSplitPercent, DEFAULT_SPLIT_PERCENT } from './WorkspaceDivider';
 
 const DRAFT_WORKSPACE_KEY = '__draft__';
 const SPLIT_STORAGE_KEY = 'ielts_listening_split_percent_v2';
 const SWAP_STORAGE_KEY = 'ielts_listening_swapped_v2';
-const MIN_SPLIT_PERCENT = 28;
-const MAX_SPLIT_PERCENT = 72;
-const DEFAULT_SPLIT_PERCENT = 50;
 
 const MemoQuestionPanel = memo(QuestionPanel);
 const MemoSessionSwitcher = memo(SessionSwitcher);
@@ -71,13 +68,6 @@ interface ActiveJobContext {
   sessionId: string;
   reqSeq: number;
   audioId: string;
-}
-
-function clampSplitPercent(value: number): number {
-  return Math.max(
-    MIN_SPLIT_PERCENT,
-    Math.min(MAX_SPLIT_PERCENT, Math.round(value * 10) / 10),
-  );
 }
 
 function readStoredSplitPercent(): number {
@@ -189,10 +179,6 @@ export function App() {
     readStoredSplitPercent,
   );
   const [isSwapped, setIsSwapped] = useState<boolean>(readStoredSwapped);
-  const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
-  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
-  );
   const [mobileTab, setMobileTab] = useState<'audio_transcript' | 'document'>(
     'audio_transcript',
   );
@@ -200,8 +186,6 @@ export function App() {
   // Active Transcription Job Context
   const [activeJob, setActiveJob] = useState<ActiveJobContext | null>(null);
 
-  const mainRef = useRef<HTMLElement | null>(null);
-  const splitPointerId = useRef<number | null>(null);
   const activeRequestSeqRef = useRef<number>(0);
   const activeAudioIdRef = useRef<string | null>(null);
   const completedJobsRef = useRef<Set<string>>(new Set());
@@ -233,13 +217,12 @@ export function App() {
 
   // Persist splitPercent to localStorage
   useEffect(() => {
-    if (isDraggingSplit) return;
     try {
       localStorage.setItem(SPLIT_STORAGE_KEY, String(splitPercent));
     } catch {
       // Ignore storage errors
     }
-  }, [isDraggingSplit, splitPercent]);
+  }, [splitPercent]);
 
   // Persist swap preference to localStorage
   useEffect(() => {
@@ -249,15 +232,6 @@ export function App() {
       // Ignore storage errors
     }
   }, [isSwapped]);
-
-  // Track viewport breakpoint
-  useEffect(() => {
-    const mq = window.matchMedia('(min-width: 768px)');
-    const update = () => setIsDesktop(mq.matches);
-    update();
-    mq.addEventListener('change', update);
-    return () => mq.removeEventListener('change', update);
-  }, []);
 
   // Load persisted real user sessions (returns [] on fresh startup)
   useEffect(() => {
@@ -336,63 +310,6 @@ export function App() {
       cancelled = true;
     };
   }, [currentSession, activeWorkspace.transcript]);
-
-  // Smooth global pointer tracking while resizing
-  const updateSplitFromClientX = useCallback((clientX: number) => {
-    const container = mainRef.current;
-    if (!container) return;
-    const rect = container.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const pct = ((clientX - rect.left) / rect.width) * 100;
-    setSplitPercent(clampSplitPercent(pct));
-  }, []);
-
-  useEffect(() => {
-    if (!isDraggingSplit) return;
-
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-    let frame: number | null = null;
-    let pendingX: number | null = null;
-
-    const applyPendingSplit = () => {
-      frame = null;
-      if (pendingX === null) return;
-      updateSplitFromClientX(pendingX);
-      pendingX = null;
-    };
-
-    const handleWindowPointerMove = (e: PointerEvent) => {
-      if (e.pointerId !== splitPointerId.current) return;
-      pendingX = e.clientX;
-      frame ??= requestAnimationFrame(applyPendingSplit);
-    };
-    const finishDrag = () => {
-      if (frame !== null) cancelAnimationFrame(frame);
-      applyPendingSplit();
-      splitPointerId.current = null;
-      setIsDraggingSplit(false);
-    };
-    const handleWindowPointerUp = (e: PointerEvent) => {
-      if (e.pointerId === splitPointerId.current) finishDrag();
-    };
-
-    window.addEventListener('pointermove', handleWindowPointerMove);
-    window.addEventListener('pointerup', handleWindowPointerUp);
-    window.addEventListener('pointercancel', handleWindowPointerUp);
-    window.addEventListener('blur', finishDrag);
-
-    return () => {
-      if (frame !== null) cancelAnimationFrame(frame);
-      splitPointerId.current = null;
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      window.removeEventListener('pointermove', handleWindowPointerMove);
-      window.removeEventListener('pointerup', handleWindowPointerUp);
-      window.removeEventListener('pointercancel', handleWindowPointerUp);
-      window.removeEventListener('blur', finishDrag);
-    };
-  }, [isDraggingSplit, updateSplitFromClientX]);
 
   // Cancel any in-flight backend transcription job safely
   const abortRunningJobIfAny = useCallback(() => {
@@ -1037,50 +954,10 @@ export function App() {
     handleTranscriptionError,
   ]);
 
-  const handleResizerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || splitPointerId.current !== null) return;
-    e.preventDefault();
-    splitPointerId.current = e.pointerId;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Synthetic pointer events fall back to window listeners
-    }
-    setIsDraggingSplit(true);
-    updateSplitFromClientX(e.clientX);
-  };
-
-  const handleResizerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const step = e.shiftKey ? 5 : 2;
-    if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      setSplitPercent((prev) => clampSplitPercent(prev - step));
-    } else if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      setSplitPercent((prev) => clampSplitPercent(prev + step));
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      setSplitPercent(MIN_SPLIT_PERCENT);
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      setSplitPercent(MAX_SPLIT_PERCENT);
-    } else if (e.key === 'Enter' || e.key === '0') {
-      e.preventDefault();
-      setSplitPercent(DEFAULT_SPLIT_PERCENT);
-    }
-  };
-
   const handleToggleSwap = () => {
-    setIsDraggingSplit(false);
     setIsSwapped((prev) => !prev);
   };
 
-  const audioIsVisualLeft = !isSwapped;
-  const docIsVisualLeft = isSwapped;
-  const leftPanelWidth = isDesktop
-    ? `calc(${splitPercent}% - var(--split-gutter) / 2)`
-    : undefined;
-  const roundedSplit = Math.round(splitPercent);
   const hasRealTranscript = Boolean(
     activeWorkspace.transcript && activeWorkspace.transcript.sentences.length > 0,
   );
@@ -1152,89 +1029,36 @@ export function App() {
         </button>
       </nav>
       <main
-        ref={mainRef}
-        className="studio-workspace relative flex min-h-0 flex-1 [--split-gutter:1.5rem]"
+        className="studio-workspace relative flex min-h-0 flex-1 md:grid"
+        style={{ '--split-position': `${splitPercent}%` } as CSSProperties}
       >
         <section
           data-testid="panel-document"
           id="question-panel"
-          style={{
-            order: docIsVisualLeft ? 1 : 3,
-            width: docIsVisualLeft ? leftPanelWidth : undefined,
-          }}
+          style={{ order: isSwapped ? 1 : 3 }}
           aria-label="Question paper"
-          className={`studio-panel studio-panel--folio flex flex-col min-w-0 min-h-0 overflow-hidden ${
-            isDraggingSplit ? 'pointer-events-none' : ''
-          } ${mobileTab === 'document' ? 'flex-1 w-full' : 'hidden md:flex'} ${
-            docIsVisualLeft
-              ? 'md:flex-initial md:min-w-[280px]'
-              : 'md:flex-1 md:min-w-[280px]'
+          className={`studio-panel studio-panel--folio flex-col min-w-0 min-h-0 overflow-hidden ${
+            mobileTab === 'document' ? 'flex flex-1' : 'hidden md:flex'
           }`}
         >
           <MemoQuestionPanel
             sessionId={currentSessionId}
-            isResizing={isDraggingSplit}
             onDocumentImported={handleDocumentImported}
             className="h-full"
           />
         </section>
 
-        {/* Desktop panel divider */}
-        <div
-          data-testid="split-resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize left and right panels"
-          aria-valuenow={roundedSplit}
-          aria-valuemin={MIN_SPLIT_PERCENT}
-          aria-valuemax={MAX_SPLIT_PERCENT}
-          tabIndex={0}
-          style={{ order: 2 }}
-          onPointerDown={handleResizerPointerDown}
-          onDoubleClick={() => setSplitPercent(DEFAULT_SPLIT_PERCENT)}
-          onKeyDown={handleResizerKeyDown}
-          title="Drag to resize panels · Double-click to reset 50/50 · Use ArrowLeft/ArrowRight"
-          className="resizer-rail group relative z-20 hidden w-(--split-gutter) shrink-0 cursor-col-resize touch-none select-none items-center justify-center md:flex"
-        >
-          {/* Floating % Indicator (only visible while actively dragging) */}
-          {isDraggingSplit && (
-            <div
-              data-testid="split-percent-badge"
-              className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--text-primary)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--bg-subtle)] tabular-nums shadow-sm z-30"
-            >
-              {roundedSplit}% / {100 - roundedSplit}%
-            </div>
-          )}
-
-          <div
-            className={`pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex h-9 w-3.5 items-center justify-center rounded-full border transition-colors ${
-              isDraggingSplit
-                ? 'border-[var(--accent-hover)] bg-[var(--accent-primary)] text-white'
-                : 'border-transparent text-[var(--text-muted)] group-hover:bg-[var(--bg-tray)] group-hover:text-[var(--accent-primary)]'
-            }`}
-          >
-            <GripVertical className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </div>
-        </div>
+        <WorkspaceDivider percent={splitPercent} onResize={setSplitPercent} />
 
         <section
           data-testid="panel-audio-transcript"
           id="transcript-panel"
-          style={{
-            order: audioIsVisualLeft ? 1 : 3,
-            width: audioIsVisualLeft ? leftPanelWidth : undefined,
-          }}
+          style={{ order: isSwapped ? 3 : 1 }}
           aria-label="Audio and transcript"
-          className={`studio-panel studio-panel--notebook flex flex-col min-w-0 min-h-0 overflow-hidden ${
-            isDraggingSplit ? 'pointer-events-none' : ''
-          } ${
+          className={`studio-panel studio-panel--notebook flex-col min-w-0 min-h-0 overflow-hidden ${
             mobileTab === 'audio_transcript'
-              ? 'flex-1 w-full'
+              ? 'flex flex-1'
               : 'hidden md:flex'
-          } ${
-            audioIsVisualLeft
-              ? 'md:flex-initial md:min-w-[280px]'
-              : 'md:flex-1 md:min-w-[280px]'
           }`}
         >
           {/* Top Audio Workspace */}

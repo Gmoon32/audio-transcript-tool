@@ -293,7 +293,7 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
               onSeek(block.startMs);
               if (onBlockClick) onBlockClick(block);
             }}
-            className={`timeline-block group rounded-lg border p-3 cursor-pointer ${
+            className={`transcript-timeline-block timeline-block group rounded-lg border p-3 cursor-pointer ${
               matchesSearch ? 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/70' : ''
             }`}
           >
