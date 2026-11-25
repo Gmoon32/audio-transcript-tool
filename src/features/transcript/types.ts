@@ -64,6 +64,7 @@ export interface TimelineWordPayload {
   startMs: number;
   endMs: number;
   confidence: number;
+  punctuatedText?: string | null;
 }
 
 export interface TimelineBlockPayload {
@@ -90,6 +91,7 @@ export interface CurrentWordPayload {
   endMs: number;
   confidence: number;
   status: string; // "UserEdited" | "AcousticAligned"
+  punctuatedText?: string | null;
 }
 
 export interface CurrentSentencePayload {

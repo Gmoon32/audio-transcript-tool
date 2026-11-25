@@ -76,6 +76,201 @@ export function findActiveSentenceIndex<T extends TimeInterval>(sentences: T[], 
   return -1;
 }
 
+export interface WordLookupOptions {
+  /** Max inter-word pause (ms) to bridge smoothly without highlight flicker (default: 280ms). */
+  maxBridgeGapMs?: number;
+  /** Visual onset lead-in (ms) before word.startMs to compensate for visual perception lag (default: 35ms). */
+  onsetLeadMs?: number;
+  /** Optional O(1) hint index from the previous animation frame. */
+  hintIndex?: number;
+}
+
+export interface WordHighlightState {
+  /** Index of the currently active word, or -1 during genuine pauses/silences. */
+  activeIndex: number;
+  /** Greatest word index strictly in the 'past' state (< activeIndex when active). */
+  pastEndIndex: number;
+}
+
+function findLatestStartedIndex<T extends TimeInterval>(
+  items: T[],
+  timeMs: number,
+  hintIndex?: number,
+): number {
+  const len = items.length;
+  if (len === 0) return -1;
+
+  // O(1) fast-path for sequential frame playback
+  if (hintIndex !== undefined && hintIndex >= 0 && hintIndex < len) {
+    if (
+      items[hintIndex].startMs <= timeMs &&
+      (hintIndex + 1 >= len || items[hintIndex + 1].startMs > timeMs)
+    ) {
+      return hintIndex;
+    }
+    const nextIdx = hintIndex + 1;
+    if (
+      nextIdx < len &&
+      items[nextIdx].startMs <= timeMs &&
+      (nextIdx + 1 >= len || items[nextIdx + 1].startMs > timeMs)
+    ) {
+      return nextIdx;
+    }
+  }
+
+  let low = 0;
+  let high = len - 1;
+  let candidate = -1;
+
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (items[mid].startMs <= timeMs) {
+      candidate = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  return candidate;
+}
+
+/**
+ * Computes active and past word indices with smooth micro-gap bridging,
+ * slight visual onset lead-in, and genuine-silence preservation.
+ */
+export function findWordHighlightState<T extends TimeInterval>(
+  words: T[],
+  timeMs: number,
+  options: WordLookupOptions = {},
+): WordHighlightState {
+  const len = words.length;
+  if (len === 0 || timeMs < 0) {
+    return { activeIndex: -1, pastEndIndex: -1 };
+  }
+
+  const maxBridgeGapMs = options.maxBridgeGapMs ?? 280;
+  const onsetLeadMs = options.onsetLeadMs ?? 35;
+
+  const latestIdx = findLatestStartedIndex(words, timeMs, options.hintIndex);
+
+  if (latestIdx === -1) {
+    if (words[0].startMs - timeMs <= onsetLeadMs) {
+      return { activeIndex: 0, pastEndIndex: -1 };
+    }
+    return { activeIndex: -1, pastEndIndex: -1 };
+  }
+
+  const cur = words[latestIdx];
+  const next = latestIdx + 1 < len ? words[latestIdx + 1] : null;
+
+  // Directly inside word boundaries
+  if (timeMs < cur.endMs) {
+    return { activeIndex: latestIdx, pastEndIndex: latestIdx - 1 };
+  }
+
+  // Inside an inter-word gap or trailing after the final word
+  const untilNextStart = next ? next.startMs - timeMs : Infinity;
+  if (next && untilNextStart <= onsetLeadMs) {
+    return { activeIndex: latestIdx + 1, pastEndIndex: latestIdx };
+  }
+
+  const gapDuration = next ? next.startMs - cur.endMs : Infinity;
+  const sinceCurEnd = timeMs - cur.endMs;
+
+  // Bridge short fluent speech gaps so highlights never strobe/flicker between words;
+  // allow genuine silences (> maxBridgeGapMs) to unhighlight cleanly.
+  if (next && gapDuration <= maxBridgeGapMs && sinceCurEnd <= maxBridgeGapMs) {
+    return { activeIndex: latestIdx, pastEndIndex: latestIdx - 1 };
+  }
+
+  // Brief visibility floor for degenerate zero-duration words inside fluent speech
+  if (cur.endMs <= cur.startMs && sinceCurEnd <= 80 && (!next || gapDuration <= maxBridgeGapMs)) {
+    return { activeIndex: latestIdx, pastEndIndex: latestIdx - 1 };
+  }
+
+  return { activeIndex: -1, pastEndIndex: latestIdx };
+}
+
+/**
+ * Returns the active word index using smooth micro-gap bridging and onset lead-in.
+ */
+export function findActiveWordIndex<T extends TimeInterval>(
+  words: T[],
+  timeMs: number,
+  options?: WordLookupOptions,
+): number {
+  return findWordHighlightState(words, timeMs, options).activeIndex;
+}
+
+function resolveWordState(
+  idx: number,
+  activeIdx: number,
+  pastEndIdx: number,
+): 'active' | 'past' | 'upcoming' {
+  if (idx === activeIdx) return 'active';
+  if (idx <= pastEndIdx) return 'past';
+  return 'upcoming';
+}
+
+/**
+ * Applies minimal DOM `data-word-state` mutations between previous and next
+ * highlight states so only changed words are touched (zero React re-renders).
+ */
+export function applyWordHighlightRange(
+  domRefs: (HTMLElement | null)[],
+  prevActiveIdx: number,
+  prevPastEndIdx: number,
+  nextActiveIdx: number,
+  nextPastEndIdx: number,
+): void {
+  if (prevActiveIdx === nextActiveIdx && prevPastEndIdx === nextPastEndIdx) {
+    return;
+  }
+
+  // Fast path: sequential step from prevActiveIdx to prevActiveIdx + 1
+  if (
+    prevActiveIdx >= 0 &&
+    nextActiveIdx === prevActiveIdx + 1 &&
+    nextPastEndIdx === prevActiveIdx
+  ) {
+    const prevEl = domRefs[prevActiveIdx];
+    if (prevEl) prevEl.dataset.wordState = 'past';
+    const nextEl = domRefs[nextActiveIdx];
+    if (nextEl) nextEl.dataset.wordState = 'active';
+    return;
+  }
+
+  if (prevActiveIdx >= 0 && prevActiveIdx !== nextActiveIdx) {
+    const prevEl = domRefs[prevActiveIdx];
+    if (prevEl) {
+      prevEl.dataset.wordState = resolveWordState(prevActiveIdx, nextActiveIdx, nextPastEndIdx);
+    }
+  }
+
+  const maxIdx = domRefs.length - 1;
+  if (nextPastEndIdx > prevPastEndIdx) {
+    const start = Math.max(0, prevPastEndIdx + 1);
+    const end = Math.min(maxIdx, nextPastEndIdx);
+    for (let i = start; i <= end; i++) {
+      const el = domRefs[i];
+      if (el) el.dataset.wordState = resolveWordState(i, nextActiveIdx, nextPastEndIdx);
+    }
+  } else if (nextPastEndIdx < prevPastEndIdx) {
+    const start = Math.max(0, nextPastEndIdx + 1);
+    const end = Math.min(maxIdx, prevPastEndIdx);
+    for (let i = start; i <= end; i++) {
+      const el = domRefs[i];
+      if (el) el.dataset.wordState = resolveWordState(i, nextActiveIdx, nextPastEndIdx);
+    }
+  }
+
+  if (nextActiveIdx >= 0 && nextActiveIdx <= maxIdx) {
+    const nextEl = domRefs[nextActiveIdx];
+    if (nextEl) nextEl.dataset.wordState = 'active';
+  }
+}
+
 /**
  * Formats milliseconds into [mm:ss] or [mm:ss.ms] format.
  */

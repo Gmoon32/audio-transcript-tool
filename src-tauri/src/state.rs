@@ -64,7 +64,7 @@ impl AppState {
         let opus_model_dir = Self::resolve_opus_model_dir(&app_dir);
         let translation_engine = Arc::new(
             OpusMtEngine::new(opus_model_dir)
-                .with_threads(1)
+                .with_threads(2)
                 .with_database(database.clone()),
         );
 
@@ -99,7 +99,7 @@ impl AppState {
         let opus_model_dir = Self::resolve_opus_model_dir(&app_dir);
         let translation_engine = Arc::new(
             OpusMtEngine::new(opus_model_dir)
-                .with_threads(1)
+                .with_threads(2)
                 .with_database(database.clone()),
         );
 
@@ -147,8 +147,8 @@ impl AppState {
         unique
     }
 
-    /// Resolves the local OPUS-MT EN-VI ONNX model directory across dev, bundled, and app-data locations.
-    fn resolve_opus_model_dir(app_dir: &Path) -> PathBuf {
+    /// Candidate directories searched for local OPUS-MT EN-VI ONNX model files.
+    pub fn resolve_opus_model_candidates(app_dir: &Path) -> Vec<PathBuf> {
         let mut candidates = vec![
             PathBuf::from("models").join("opus-mt-en-vi"),
             PathBuf::from("..").join("models").join("opus-mt-en-vi"),
@@ -161,13 +161,35 @@ impl AppState {
         }
 
         candidates.push(app_dir.join("models").join("opus-mt-en-vi"));
+        candidates
+    }
 
-        for dir in &candidates {
-            if dir.is_dir() {
+    /// Returns true if `dir` exists and contains all required OPUS-MT ONNX model and tokenizer files.
+    pub fn has_required_opus_files(dir: &Path) -> bool {
+        const REQUIRED_FILES: &[&str] = &[
+            "encoder_model_quantized.onnx",
+            "decoder_model_quantized.onnx",
+            "decoder_with_past_model_quantized.onnx",
+            "tokenizer.json",
+        ];
+
+        dir.is_dir() && REQUIRED_FILES.iter().all(|file| dir.join(file).is_file())
+    }
+
+    /// Selects the first candidate directory containing all required OPUS-MT model files.
+    pub fn select_opus_model_dir(candidates: &[PathBuf]) -> PathBuf {
+        for dir in candidates {
+            if Self::has_required_opus_files(dir) {
                 return dir.clone();
             }
         }
 
         PathBuf::from("models").join("opus-mt-en-vi")
+    }
+
+    /// Resolves the local OPUS-MT EN-VI ONNX model directory across dev, bundled, and app-data locations.
+    pub fn resolve_opus_model_dir(app_dir: &Path) -> PathBuf {
+        let candidates = Self::resolve_opus_model_candidates(app_dir);
+        Self::select_opus_model_dir(&candidates)
     }
 }

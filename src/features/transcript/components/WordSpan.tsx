@@ -1,10 +1,12 @@
-import React, { memo } from 'react';
+import React, { memo, useCallback } from 'react';
 import type { TimelineWordPayload, Word } from '../types';
 import { formatTimeMs } from '../utils/binarySearch';
 
 export interface WordSpanProps {
   word: Word | TimelineWordPayload;
-  isActive: boolean;
+  wordIndex?: number;
+  registerWordRef?: (index: number, el: HTMLSpanElement | null) => void;
+  isActive?: boolean;
   isPast?: boolean;
   onSeek: (timeMs: number) => void;
   onWordClick?: (word: Word | TimelineWordPayload) => void;
@@ -14,16 +16,30 @@ export interface WordSpanProps {
 
 export const WordSpan: React.FC<WordSpanProps> = memo(({
   word,
-  isActive,
+  wordIndex,
+  registerWordRef,
+  isActive = false,
   isPast = false,
   onSeek,
   onWordClick,
   onTranslateWord,
   showConfidenceWarning = false,
 }) => {
+  const handleRef = useCallback(
+    (el: HTMLSpanElement | null) => {
+      if (registerWordRef && wordIndex !== undefined) {
+        registerWordRef(wordIndex, el);
+      }
+    },
+    [registerWordRef, wordIndex],
+  );
+
   const handleClick = (e: React.MouseEvent) => {
     const sel = window.getSelection()?.toString().trim();
-    if (sel && sel.length > 0) return;
+    if (sel && sel.length > 0) {
+      e.stopPropagation();
+      return;
+    }
     e.stopPropagation();
     onSeek(word.startMs);
     if (onWordClick) {
@@ -41,11 +57,17 @@ export const WordSpan: React.FC<WordSpanProps> = memo(({
 
   const isLowConfidence = showConfidenceWarning && word.confidence < 0.70;
   const isUserEdited = 'isUserEdited' in word && Boolean(word.isUserEdited);
+  const initialState = isActive ? 'active' : isPast ? 'past' : 'upcoming';
+  const displayText =
+    'punctuatedText' in word && word.punctuatedText ? word.punctuatedText : word.text;
 
   return (
     <span
+      ref={handleRef}
       role="button"
       tabIndex={0}
+      data-word-state={initialState}
+      data-low-confidence={isLowConfidence ? 'true' : undefined}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
       onKeyDown={(e) => {
@@ -55,17 +77,11 @@ export const WordSpan: React.FC<WordSpanProps> = memo(({
         }
       }}
       title={`${formatTimeMs(word.startMs, true)} - ${formatTimeMs(word.endMs, true)} | Confidence: ${Math.round(word.confidence * 100)}%${isUserEdited ? ' (User Edited)' : ''}`}
-      className={`group relative inline cursor-pointer px-[2px] -mx-[1px] py-0.5 rounded-[3px] transition-colors duration-75 select-text ${
-        isActive
-          ? 'bg-[#FDE7DF] text-[#7C2D12]'
-          : isPast
-            ? 'text-[#1D1C1A] hover:bg-[#F5F2EB]'
-            : 'text-[#5C5852] hover:bg-[#F5F2EB]'
-      } ${isLowConfidence && !isActive ? 'underline decoration-dotted decoration-[#8A847A]/60 underline-offset-3' : ''} ${
+      className={`karaoke-word group relative inline cursor-pointer px-[2px] -mx-[1px] py-0.5 rounded-[3px] select-text ${
         isUserEdited ? 'border-b border-[#E05A3A]' : ''
       }`}
     >
-      {word.text}{' '}
+      {displayText}{' '}
     </span>
   );
 });

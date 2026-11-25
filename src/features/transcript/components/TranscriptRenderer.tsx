@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { memo, useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import {
   FileText,
@@ -26,10 +26,6 @@ import { FullScriptView } from './FullScriptView';
 import { TimelineView } from './TimelineView';
 import { TranslationPopover } from '../../translation/components/TranslationPopover';
 import {
-  findActiveIndex,
-  findActiveSentenceIndex,
-} from '../utils/binarySearch';
-import {
   exportTranscript,
   getFullScript,
   getTimeline,
@@ -40,7 +36,8 @@ export interface TranscriptRendererProps {
   transcript?: Transcript | null;
   fullScript?: FullScriptResponse | null;
   timeline?: TimelineResponse | null;
-  currentTimeMs: number;
+  currentTimeMs?: number;
+  audioRef?: React.RefObject<HTMLAudioElement | null>;
   isPlaying?: boolean;
   hasAudio?: boolean;
   isTranscribing?: boolean;
@@ -114,11 +111,12 @@ function generateExportContent(
   return { content: transcript.fullText, mimeType: 'text/plain' };
 }
 
-export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
+export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
   transcript: initialTranscript,
   fullScript: initialFullScript,
   timeline: initialTimeline,
-  currentTimeMs,
+  currentTimeMs = 0,
+  audioRef,
   isPlaying: _isPlaying = false,
   hasAudio: _hasAudio = false,
   isTranscribing: _isTranscribing = false,
@@ -159,10 +157,11 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     left: number;
   } | null>(null);
 
-  // Export dropdown state
+  // Export dropdown & scroll container refs
   const [isExportOpen, setIsExportOpen] = useState<boolean>(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const exportRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   // React to prop changes
   useEffect(() => {
@@ -238,7 +237,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     };
   }, []);
 
-  // Efficient O(log N) Binary Search for active word
   const wordsList = useMemo(() => {
     if (transcriptData?.words && transcriptData.words.length > 0) {
       return transcriptData.words;
@@ -249,11 +247,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     return [];
   }, [transcriptData]);
 
-  const activeWordIndex = useMemo(() => {
-    return findActiveIndex(wordsList, currentTimeMs);
-  }, [wordsList, currentTimeMs]);
-
-  // Efficient O(log N) Binary Search for active sentence
   const sentencesList = useMemo<(Sentence | FullScriptSentencePayload)[]>(() => {
     if (transcriptData?.sentences && transcriptData.sentences.length > 0) {
       return transcriptData.sentences;
@@ -264,18 +257,9 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     return [];
   }, [transcriptData, fullScriptData]);
 
-  const activeSentenceIndex = useMemo(() => {
-    return findActiveSentenceIndex(sentencesList, currentTimeMs);
-  }, [sentencesList, currentTimeMs]);
-
-  // Efficient O(log N) Binary Search for active timeline block
   const timelineBlocks = useMemo(() => {
     return timelineData?.blocks || [];
   }, [timelineData]);
-
-  const activeBlockIndex = useMemo(() => {
-    return findActiveIndex(timelineBlocks, currentTimeMs);
-  }, [timelineBlocks, currentTimeMs]);
 
   // Search match statistics
   const searchMatchesCount = useMemo(() => {
@@ -306,7 +290,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
   // Non-intrusive floating selection translate chip trigger
   const handleTextSelection = useCallback((text: string) => {
     const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || !text || text.trim().length <= 1) {
+    if (!sel || sel.rangeCount === 0 || !text || text.trim().length < 1) {
       setSelectionChip(null);
       return;
     }
@@ -545,7 +529,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
       )}
 
       {/* Main Transcript Body Container */}
-      <div className="flex-1 overflow-y-auto p-4 scroll-smooth">
+      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto p-4">
         {!hasContent ? (
           /* Clean Centered Empty State (Required string: "Your transcript will appear here after transcription.") */
           <div className="flex flex-col items-center justify-center h-full py-16 text-center space-y-3">
@@ -566,9 +550,10 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
           <FullScriptView
             sentences={sentencesList}
             words={wordsList}
-            activeSentenceIndex={activeSentenceIndex}
-            activeWordIndex={activeWordIndex}
             currentTimeMs={currentTimeMs}
+            audioRef={audioRef}
+            scrollContainerRef={scrollContainerRef}
+            isPlaying={_isPlaying}
             onSeek={onSeek}
             onWordClick={onWordClick}
             onTranslateWord={handleWordTranslate}
@@ -579,8 +564,10 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
         ) : (
           <TimelineView
             blocks={timelineBlocks}
-            activeBlockIndex={activeBlockIndex}
             currentTimeMs={currentTimeMs}
+            audioRef={audioRef}
+            scrollContainerRef={scrollContainerRef}
+            isPlaying={_isPlaying}
             onSeek={onSeek}
             onWordClick={onWordClick}
             onTranslateBlock={handleOpenTranslationPopover}
@@ -597,6 +584,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
         <button
           type="button"
           data-testid="selection-translate-trigger"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={handleChipClick}
           style={{
             position: 'fixed',
@@ -627,4 +615,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
       )}
     </div>
   );
-};
+});
+
+TranscriptRenderer.displayName = 'TranscriptRenderer';
