@@ -7,6 +7,7 @@ import {
   type TimeInterval,
 } from '../utils/binarySearch';
 import { useSmoothAutoScroll } from '../utils/smoothAutoScroll';
+import { useTranscriptTextSelection } from '../utils/useTranscriptTextSelection';
 import { subscribeAudioPlaybackTime } from '../../audio/useAudioPlayback';
 
 export interface FullScriptViewProps {
@@ -23,7 +24,7 @@ export interface FullScriptViewProps {
   onSentenceClick?: (sentence: Sentence | FullScriptSentencePayload) => void;
   onTranslateSentence?: (sentenceText: string) => void;
   onTranslateWord?: (word: Word | TimelineWordPayload) => void;
-  onTextSelection?: (selectedText: string) => void;
+  onTextSelection?: (selectedText: string, range: Range) => void;
   autoScroll?: boolean;
   searchQuery?: string;
 }
@@ -56,8 +57,8 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
   const prevActiveIdxRef = useRef<number>(-1);
   const prevPastEndIdxRef = useRef<number>(-1);
   const lastTimeRef = useRef<number>(-1);
-  const fallbackScrollRef = useRef<HTMLDivElement | null>(null);
-  const effectiveScrollRef = scrollContainerRef ?? fallbackScrollRef;
+  const viewRef = useTranscriptTextSelection(onTextSelection);
+  const effectiveScrollRef = scrollContainerRef ?? viewRef;
 
   const { ensureElementVisible, resetManualPause } = useSmoothAutoScroll({
     containerRef: effectiveScrollRef,
@@ -191,22 +192,11 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
     }
   }, [autoScroll, ensureElementVisible]);
 
-  // Handle free-form text selection for contextual translation
-  const handleMouseUp = () => {
-    const selection = window.getSelection();
-    if (!selection) return;
-    const selectedText = selection.toString().trim();
-    if (selectedText.length >= 1 && onTextSelection) {
-      onTextSelection(selectedText);
-    }
-  };
-
   const normalizedQuery = searchQuery.toLowerCase().trim();
 
   return (
     <div
-      ref={scrollContainerRef ? undefined : fallbackScrollRef}
-      onMouseUp={handleMouseUp}
+      ref={viewRef}
       className="max-w-[70ch] mx-auto space-y-6 font-sans text-[16px] leading-[1.8] text-[#1D1C1A] select-text py-2"
     >
       {paragraphs.map((para, paraIdx) => (

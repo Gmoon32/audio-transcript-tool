@@ -11,6 +11,7 @@ import {
   type TimeInterval,
 } from '../utils/binarySearch';
 import { useSmoothAutoScroll } from '../utils/smoothAutoScroll';
+import { useTranscriptTextSelection } from '../utils/useTranscriptTextSelection';
 import { subscribeAudioPlaybackTime } from '../../audio/useAudioPlayback';
 
 export interface TimelineViewProps {
@@ -25,7 +26,7 @@ export interface TimelineViewProps {
   onBlockClick?: (block: TimelineBlockPayload) => void;
   onTranslateBlock?: (blockText: string) => void;
   onTranslateWord?: (word: TimelineWordPayload) => void;
-  onTextSelection?: (selectedText: string) => void;
+  onTextSelection?: (selectedText: string, range: Range) => void;
   autoScroll?: boolean;
   searchQuery?: string;
 }
@@ -50,8 +51,8 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
   const prevWordActiveRef = useRef<number>(-1);
   const prevWordPastEndRef = useRef<number>(-1);
   const lastTimeRef = useRef<number>(-1);
-  const fallbackScrollRef = useRef<HTMLDivElement | null>(null);
-  const effectiveScrollRef = scrollContainerRef ?? fallbackScrollRef;
+  const viewRef = useTranscriptTextSelection(onTextSelection ?? onTranslateBlock);
+  const effectiveScrollRef = scrollContainerRef ?? viewRef;
 
   const { ensureElementVisible, resetManualPause } = useSmoothAutoScroll({
     containerRef: effectiveScrollRef,
@@ -203,20 +204,6 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
     }
   }, [autoScroll, ensureElementVisible]);
 
-  // Handle free-form text selection for translation
-  const handleMouseUp = () => {
-    const selection = window.getSelection();
-    if (!selection) return;
-    const selectedText = selection.toString().trim();
-    if (selectedText.length >= 1) {
-      if (onTextSelection) {
-        onTextSelection(selectedText);
-      } else if (onTranslateBlock) {
-        onTranslateBlock(selectedText);
-      }
-    }
-  };
-
   const formatRange = (startMs: number, endMs: number): string => {
     return `${formatTimeMs(startMs, true)}–${formatTimeMs(endMs, true)}`;
   };
@@ -225,8 +212,7 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
 
   return (
     <div
-      ref={scrollContainerRef ? undefined : fallbackScrollRef}
-      onMouseUp={handleMouseUp}
+      ref={viewRef}
       className="space-y-2 font-sans text-sm select-text py-1"
     >
       {blocks.map((block, idx) => {

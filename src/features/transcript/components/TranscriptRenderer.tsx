@@ -288,13 +288,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
   }, [handleOpenTranslationPopover]);
 
   // Non-intrusive floating selection translate chip trigger
-  const handleTextSelection = useCallback((text: string) => {
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || !text || text.trim().length < 1) {
-      setSelectionChip(null);
-      return;
-    }
-    const range = sel.getRangeAt(0);
+  const handleTextSelection = useCallback((text: string, range: Range) => {
     const rect = range.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) {
       setSelectionChip(null);
@@ -306,7 +300,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
     const top = rect.top > 48 ? rect.top - 36 : rect.bottom + 8;
 
     setSelectionChip({
-      text: text.trim(),
+      text,
       top,
       left,
     });
