@@ -7,6 +7,7 @@ import {
   Download,
   Compass,
   X,
+  ChevronUp,
   ChevronDown,
   Languages,
 } from '../../../ui/icons';
@@ -32,6 +33,12 @@ import {
   findTimeBoundary,
   SENTENCE_HIGHLIGHT_TAIL_MS,
 } from '../utils/binarySearch';
+import {
+  findScriptSearchMatches,
+  findTimelineSearchMatches,
+  stepSearchMatchIndex,
+  type SearchMatch,
+} from '../utils/searchMatches';
 import {
   exportTranscript,
   getFullScript,
@@ -148,6 +155,10 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
   // Search in transcript
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
+  const [activeMatchIndex, setActiveMatchIndex] = useState<number>(-1);
+  const [jumpTick, setJumpTick] = useState<number>(0);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Contextual Translation Popover state
   const [popoverText, setPopoverText] = useState<string | null>(null);
@@ -300,15 +311,116 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     : -1;
   const activeBlockIndex = viewMode === 'timeline' ? findActiveIndex(timelineBlocks, currentTimeMs) : -1;
 
-  // Search match statistics
-  const searchMatchesCount = useMemo(() => {
-    if (!searchQuery.trim()) return 0;
-    const q = searchQuery.toLowerCase().trim();
-    if (viewMode === 'script') {
-      return sentencesList.filter((s) => s.text.toLowerCase().includes(q)).length;
-    }
-    return timelineBlocks.filter((b) => b.text.toLowerCase().includes(q)).length;
+  // Ordered search matches for the active transcript view
+  const searchMatches = useMemo<SearchMatch[]>(() => {
+    if (!searchQuery.trim()) return [];
+    return viewMode === 'script'
+      ? findScriptSearchMatches(sentencesList, searchQuery)
+      : findTimelineSearchMatches(timelineBlocks, searchQuery);
   }, [searchQuery, viewMode, sentencesList, timelineBlocks]);
+
+  const effectiveActiveMatchIndex =
+    activeMatchIndex >= 0 && activeMatchIndex < searchMatches.length
+      ? activeMatchIndex
+      : -1;
+
+  const activeMatchId =
+    effectiveActiveMatchIndex >= 0 ? searchMatches[effectiveActiveMatchIndex].id : null;
+
+  const handleSearchQueryChange = useCallback((value: string) => {
+    setSearchQuery(value);
+    setActiveMatchIndex(-1);
+  }, []);
+
+  const handleCloseSearch = useCallback(() => {
+    setSearchQuery('');
+    setActiveMatchIndex(-1);
+    setIsSearchOpen(false);
+  }, []);
+
+  const handleNavigateMatch = useCallback(
+    (direction: 'next' | 'prev') => {
+      if (searchMatches.length === 0) return;
+      const nextIdx = stepSearchMatchIndex(
+        effectiveActiveMatchIndex,
+        searchMatches.length,
+        direction,
+      );
+      setActiveMatchIndex(nextIdx);
+      setJumpTick((t) => t + 1);
+    },
+    [effectiveActiveMatchIndex, searchMatches.length],
+  );
+
+  const handleViewModeChange = useCallback(
+    (nextMode: TranscriptViewMode) => {
+      if (nextMode === viewMode) return;
+      setViewMode(nextMode);
+      if (searchQuery.trim() && effectiveActiveMatchIndex >= 0) {
+        const nextMatches =
+          nextMode === 'script'
+            ? findScriptSearchMatches(sentencesList, searchQuery)
+            : findTimelineSearchMatches(timelineBlocks, searchQuery);
+        if (nextMatches.length > 0) {
+          setActiveMatchIndex(0);
+          setJumpTick((t) => t + 1);
+        } else {
+          setActiveMatchIndex(-1);
+        }
+      }
+    },
+    [viewMode, searchQuery, effectiveActiveMatchIndex, sentencesList, timelineBlocks],
+  );
+
+  const handleSearchInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleNavigateMatch(e.shiftKey ? 'prev' : 'next');
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      handleCloseSearch();
+    }
+  };
+
+  // Scroll the confirmed search match into view when navigating or switching view modes
+  useEffect(() => {
+    if (!activeMatchId || jumpTick <= 0) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    const escapedId =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(activeMatchId)
+        : activeMatchId;
+    const el = container.querySelector<HTMLElement>(`[data-search-match-id="${escapedId}"]`);
+    if (!el) return;
+
+    const reduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const behavior: ScrollBehavior = reduced ? 'auto' : 'smooth';
+
+    el.scrollIntoView({ behavior, block: 'center', inline: 'nearest' });
+
+    const rafId = window.requestAnimationFrame(() => {
+      const containerRect = container.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const isOutside =
+        elRect.top < containerRect.top ||
+        elRect.bottom > containerRect.bottom ||
+        elRect.left < containerRect.left ||
+        elRect.right > containerRect.right;
+      if (isOutside) {
+        el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
+      }
+    });
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [activeMatchId, jumpTick, viewMode]);
 
   // Immediate popover triggers (from direct Translate buttons / context menu)
   const handleOpenTranslationPopover = useCallback((text: string) => {
@@ -416,7 +528,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
             <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tray)] p-0.5 shadow-2xs">
               <button
                 type="button"
-                onClick={() => setViewMode('script')}
+                onClick={() => handleViewModeChange('script')}
                 className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs whitespace-nowrap motion-safe:transition-colors ${
                   viewMode === 'script'
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold'
@@ -430,7 +542,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
 
               <button
                 type="button"
-                onClick={() => setViewMode('timeline')}
+                onClick={() => handleViewModeChange('timeline')}
                 className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs whitespace-nowrap motion-safe:transition-colors ${
                   viewMode === 'timeline'
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-semibold'
@@ -448,36 +560,89 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
           <div className="flex max-w-full flex-wrap items-center gap-1.5">
             {/* Search Input / Toggle */}
             {isSearchOpen ? (
-              <div className="flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs shadow-2xs">
-                <Search className="h-3.5 w-3.5 text-[var(--text-muted)] mr-1.5 shrink-0" strokeWidth={1.75} />
+              <div
+                data-testid="transcript-search-bar"
+                className="flex max-w-full items-center gap-0.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] pl-2 pr-1 py-0.5 text-xs shadow-2xs focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/20"
+              >
+                <Search className="h-3.5 w-3.5 text-[var(--text-muted)] mr-1 shrink-0" strokeWidth={1.75} />
                 <input
+                  ref={searchInputRef}
+                  data-testid="transcript-search-input"
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => handleSearchQueryChange(e.target.value)}
+                  onKeyDown={handleSearchInputKeyDown}
                   placeholder="Find in transcript..."
-                  className="w-32 bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-hidden"
+                  aria-label="Find in transcript"
+                  className="w-28 sm:w-36 min-w-0 bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-hidden focus-visible:outline-none"
                   autoFocus
                 />
-                {searchQuery && (
-                  <span className="text-[10px] text-[var(--text-muted)] font-medium px-1">
-                    {searchMatchesCount}
-                  </span>
+                {searchQuery.trim().length > 0 && (
+                  <>
+                    <span
+                      data-testid="transcript-search-count"
+                      title={
+                        searchMatches.length > 0 && effectiveActiveMatchIndex < 0
+                          ? 'Press Enter to jump to first match'
+                          : undefined
+                      }
+                      className={`tabular-nums text-[11px] font-medium px-1.5 select-none whitespace-nowrap ${
+                        searchMatches.length === 0 ? 'text-[#9A442C]' : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {searchMatches.length === 0
+                        ? '0/0'
+                        : effectiveActiveMatchIndex < 0
+                          ? `${searchMatches.length}`
+                          : `${effectiveActiveMatchIndex + 1}/${searchMatches.length}`}
+                    </span>
+                    <span className="sr-only" aria-live="polite">
+                      {searchMatches.length === 0
+                        ? 'No matches found'
+                        : effectiveActiveMatchIndex < 0
+                          ? `${searchMatches.length} matches found. Press Enter to jump to first match.`
+                          : `Match ${effectiveActiveMatchIndex + 1} of ${searchMatches.length}`}
+                    </span>
+                  </>
                 )}
+                <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--border-subtle)]" aria-hidden="true" />
                 <button
                   type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setIsSearchOpen(false);
-                  }}
-                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] ml-0.5"
-                  aria-label="Close search"
+                  data-testid="transcript-search-prev"
+                  onClick={() => handleNavigateMatch('prev')}
+                  disabled={searchMatches.length === 0}
+                  aria-label="Previous match"
+                  title="Previous match (Shift+Enter)"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none motion-safe:transition-colors"
                 >
-                  <X className="h-3 w-3" strokeWidth={1.75} />
+                  <ChevronUp className="h-3.5 w-3.5" strokeWidth={1.9} />
+                </button>
+                <button
+                  type="button"
+                  data-testid="transcript-search-next"
+                  onClick={() => handleNavigateMatch('next')}
+                  disabled={searchMatches.length === 0}
+                  aria-label="Next match"
+                  title="Next match (Enter)"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none motion-safe:transition-colors"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.9} />
+                </button>
+                <button
+                  type="button"
+                  data-testid="transcript-search-close"
+                  onClick={handleCloseSearch}
+                  aria-label="Close search"
+                  title="Close search (Esc)"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] motion-safe:transition-colors"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.9} />
                 </button>
               </div>
             ) : (
               <button
                 type="button"
+                data-testid="transcript-search-open"
                 onClick={() => setIsSearchOpen(true)}
                 className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:translate-y-[1px] active:shadow-none motion-safe:transition-colors"
                 title="Search transcript text"
@@ -568,7 +733,10 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
       )}
 
       {/* Main Transcript Body Container */}
-      <div className={`relative min-h-0 flex-1 overflow-y-auto ${hasContent ? 'p-4 motion-safe:scroll-smooth' : 'transcript-empty'}`}>
+      <div
+        ref={scrollContainerRef}
+        className={`relative min-h-0 flex-1 overflow-y-auto ${hasContent ? 'p-4 motion-safe:scroll-smooth' : 'transcript-empty'}`}
+      >
         {!hasContent ? (
           <div className="transcript-placeholder">
             <List aria-hidden="true" size={20} strokeWidth={1.6} />
@@ -591,6 +759,8 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
             onTextSelection={handleTextSelection}
             autoScroll={autoScroll}
             searchQuery={searchQuery}
+            searchMatches={searchMatches}
+            activeSearchMatchId={activeMatchId}
           />
         ) : (
           <TimelineView
@@ -604,6 +774,8 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
             onTextSelection={handleTextSelection}
             autoScroll={autoScroll}
             searchQuery={searchQuery}
+            searchMatches={searchMatches}
+            activeSearchMatchId={activeMatchId}
           />
         )}
       </div>

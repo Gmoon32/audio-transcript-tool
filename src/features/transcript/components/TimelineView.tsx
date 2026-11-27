@@ -1,7 +1,18 @@
-import React, { useRef, useEffect } from 'react';
+import React, { useRef, useEffect, useMemo } from 'react';
 import { Play, VolumeX, Timer, AlertTriangle, Clock, Languages } from '../../../ui/icons';
 import type { TimelineBlockPayload, TimelineWordPayload } from '../types';
-import { WordSpan } from './WordSpan';
+import {
+  buildItemWordHighlightMap,
+  type SearchMatch,
+  type WordHighlightRange,
+} from '../utils/searchMatches';
+import {
+  buildFallbackHighlightRanges,
+  groupSearchMatchesByItem,
+  HighlightedText,
+  WordSpan,
+  type HighlightRangeInput,
+} from './WordSpan';
 import { analyzePause, formatTimeMs } from '../utils/binarySearch';
 
 export interface TimelineViewProps {
@@ -16,6 +27,8 @@ export interface TimelineViewProps {
   onTextSelection?: (selectedText: string) => void;
   autoScroll?: boolean;
   searchQuery?: string;
+  searchMatches?: SearchMatch[];
+  activeSearchMatchId?: string | null;
 }
 
 export const TimelineView: React.FC<TimelineViewProps> = ({
@@ -29,9 +42,33 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   onTranslateWord,
   onTextSelection,
   autoScroll = true,
-  searchQuery = '',
+  searchMatches = [],
+  activeSearchMatchId = null,
 }) => {
   const blockRefs = useRef<(HTMLDivElement | null)[]>([]);
+
+  // Pre-group search highlights by block index for O(1) lookup per block/word
+  const highlightsByBlock = useMemo(() => {
+    const grouped = groupSearchMatchesByItem(searchMatches);
+    const map = new Map<
+      number,
+      {
+        wordMap: Map<number, WordHighlightRange[]>;
+        textRanges: HighlightRangeInput[];
+        hasActiveMatch: boolean;
+      }
+    >();
+    grouped.forEach((itemMatches, itemIndex) => {
+      map.set(itemIndex, {
+        wordMap: buildItemWordHighlightMap(itemMatches, activeSearchMatchId),
+        textRanges: buildFallbackHighlightRanges(itemMatches, activeSearchMatchId),
+        hasActiveMatch: Boolean(
+          activeSearchMatchId && itemMatches.some((m) => m.id === activeSearchMatchId),
+        ),
+      });
+    });
+    return map;
+  }, [searchMatches, activeSearchMatchId]);
 
   // Smooth auto-scroll for active timeline block
   useEffect(() => {
@@ -72,9 +109,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
         const isActive = idx === activeBlockIndex;
         const durationMs = block.endMs - block.startMs;
         const durationSec = (durationMs / 1000).toFixed(1);
-        const matchesSearch =
-          searchQuery.trim().length > 0 &&
-          block.text.toLowerCase().includes(searchQuery.toLowerCase().trim());
+        const blockHighlights = highlightsByBlock.get(idx);
 
         if (block.isSilence) {
           const pauseInfo = analyzePause(durationMs);
@@ -135,8 +170,10 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             className={`transcript-timeline-block group rounded-lg border p-3 transition-colors cursor-pointer ${
               isActive
                 ? 'border-[var(--border-subtle)] border-l-4 border-l-[var(--accent-primary)] bg-[var(--accent-soft)]/50 shadow-xs'
-                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]'
-            } ${matchesSearch ? 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/70' : ''}`}
+                : blockHighlights?.hasActiveMatch
+                  ? 'border-[var(--accent-border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]'
+            }`}
           >
             {/* Header bar: time range, block index, play seek, translate */}
             <div className="flex items-center justify-between text-xs text-[var(--text-muted)] mb-2 border-b border-[var(--bg-subtle)] pb-1.5">
@@ -193,7 +230,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             {/* Word list or text fallback */}
             <div className="text-[14px] leading-relaxed text-[var(--text-primary)]">
               {block.words && block.words.length > 0 ? (
-                block.words.map((w) => {
+                block.words.map((w, wordIdx) => {
                   const isWordActive =
                     currentTimeMs >= w.startMs && currentTimeMs < w.endMs;
                   const isWordPast = currentTimeMs >= w.endMs;
@@ -207,6 +244,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                       onSeek={onSeek}
                       onWordClick={onWordClick}
                       onTranslateWord={onTranslateWord}
+                      searchHighlights={blockHighlights?.wordMap.get(wordIdx)}
                     />
                   );
                 })
@@ -224,7 +262,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                       : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                   }`}
                 >
-                  {block.text}
+                  <HighlightedText text={block.text} highlights={blockHighlights?.textRanges} />
                 </span>
               )}
             </div>

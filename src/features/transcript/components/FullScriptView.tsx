@@ -1,6 +1,17 @@
 import React, { useRef, useEffect, useMemo } from 'react';
 import type { FullScriptSentencePayload, Sentence, TimelineWordPayload, Word } from '../types';
-import { WordSpan } from './WordSpan';
+import {
+  buildItemWordHighlightMap,
+  type SearchMatch,
+  type WordHighlightRange,
+} from '../utils/searchMatches';
+import {
+  buildFallbackHighlightRanges,
+  groupSearchMatchesByItem,
+  HighlightedText,
+  WordSpan,
+  type HighlightRangeInput,
+} from './WordSpan';
 
 export interface FullScriptViewProps {
   sentences: (Sentence | FullScriptSentencePayload)[];
@@ -16,6 +27,8 @@ export interface FullScriptViewProps {
   onTextSelection?: (selectedText: string) => void;
   autoScroll?: boolean;
   searchQuery?: string;
+  searchMatches?: SearchMatch[];
+  activeSearchMatchId?: string | null;
 }
 
 interface SentenceGroup {
@@ -34,9 +47,29 @@ export const FullScriptView: React.FC<FullScriptViewProps> = ({
   onTranslateWord,
   onTextSelection,
   autoScroll = true,
-  searchQuery = '',
+  searchMatches = [],
+  activeSearchMatchId = null,
 }) => {
   const sentenceRefs = useRef<(HTMLSpanElement | null)[]>([]);
+
+  // Pre-group search highlights by sentence index for O(1) lookup per sentence/word
+  const highlightsBySentence = useMemo(() => {
+    const grouped = groupSearchMatchesByItem(searchMatches);
+    const map = new Map<
+      number,
+      {
+        wordMap: Map<number, WordHighlightRange[]>;
+        textRanges: HighlightRangeInput[];
+      }
+    >();
+    grouped.forEach((itemMatches, itemIndex) => {
+      map.set(itemIndex, {
+        wordMap: buildItemWordHighlightMap(itemMatches, activeSearchMatchId),
+        textRanges: buildFallbackHighlightRanges(itemMatches, activeSearchMatchId),
+      });
+    });
+    return map;
+  }, [searchMatches, activeSearchMatchId]);
 
   // Smooth auto-scroll that only scrolls if the active sentence is outside the container view
   useEffect(() => {
@@ -119,10 +152,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = ({
             const isActiveSentence = sentIdx === activeSentenceIndex;
             const hasWords = 'words' in sent && Array.isArray(sent.words);
             const sentenceWords: Word[] = hasWords ? (sent as Sentence).words : [];
-
-            const matchesSearch =
-              searchQuery.trim().length > 0 &&
-              sent.text.toLowerCase().includes(searchQuery.toLowerCase().trim());
+            const sentHighlights = highlightsBySentence.get(sentIdx);
 
             return (
               <span
@@ -133,12 +163,10 @@ export const FullScriptView: React.FC<FullScriptViewProps> = ({
                 onClick={() => {
                   if (onSentenceClick) onSentenceClick(sent);
                 }}
-                className={`transition-colors duration-100 ${
-                  matchesSearch ? 'bg-[var(--selection-bg)] text-[var(--selection-text)] rounded px-0.5' : ''
-                }`}
+                className="transition-colors duration-100"
               >
                 {hasWords && sentenceWords.length > 0 ? (
-                  sentenceWords.map((word) => {
+                  sentenceWords.map((word, wordIdx) => {
                     const currentWordGlobalIndex = wordCounter++;
                     const isWordActive =
                       currentWordGlobalIndex === activeWordIndex ||
@@ -154,6 +182,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = ({
                         onSeek={onSeek}
                         onWordClick={onWordClick}
                         onTranslateWord={onTranslateWord}
+                        searchHighlights={sentHighlights?.wordMap.get(wordIdx)}
                       />
                     );
                   })
@@ -172,7 +201,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = ({
                         : 'hover:bg-[var(--bg-hover)]'
                     }`}
                   >
-                    {sent.text}{' '}
+                    <HighlightedText text={sent.text} highlights={sentHighlights?.textRanges} />{' '}
                   </span>
                 )}
               </span>
