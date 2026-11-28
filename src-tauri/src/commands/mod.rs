@@ -289,6 +289,8 @@ pub struct FullScriptResponse {
 pub struct TimelineWordPayload {
     pub id: String,
     pub text: String,
+    #[serde(default)]
+    pub punctuated_text: Option<String>,
     pub start_ms: u64,
     pub end_ms: u64,
     pub confidence: f32,
@@ -323,6 +325,8 @@ pub struct CurrentWordPayload {
     pub index: usize,
     pub id: Uuid,
     pub text: String,
+    #[serde(default)]
+    pub punctuated_text: Option<String>,
     pub start_ms: u64,
     pub end_ms: u64,
     pub confidence: f32,
@@ -677,6 +681,21 @@ pub async fn attach_document_to_session_inner(
     Ok(meta)
 }
 
+/// Alignment/DTW schema version mixed into `transcript_cache` settings hashes so pre-DTW
+/// cached transcripts are automatically invalidated on re-transcription.
+pub const TRANSCRIPT_ALIGNMENT_CACHE_VERSION: &str = "align_v2_dtw";
+
+/// Computes a deterministic transcription settings hash including the alignment/DTW version.
+pub fn compute_transcription_settings_hash(
+    options: &Option<StartTranscriptionOptions>,
+) -> String {
+    speaking_core::storage::cache::compute_settings_hash(&(
+        options,
+        TRANSCRIPT_ALIGNMENT_CACHE_VERSION,
+    ))
+    .unwrap_or_default()
+}
+
 /// Core testable implementation of `start_transcription` with explicit Whisper model search directories.
 pub async fn start_transcription_with_model_dirs(
     audio_path: Option<String>,
@@ -716,8 +735,7 @@ pub async fn start_transcription_with_model_dirs(
         ));
     }
 
-    let settings_hash =
-        speaking_core::storage::cache::compute_settings_hash(&options).unwrap_or_default();
+    let settings_hash = compute_transcription_settings_hash(&options);
 
     // Deterministic caching check: sha256 + model + settings
     if let Ok(audio_hash) = speaking_core::storage::cache::compute_file_sha256(&target_path) {
@@ -1225,14 +1243,13 @@ pub async fn get_full_script(
     })
 }
 
-/// 7. `get_timeline`: Formats transcript into timestamped Timeline block view (Mode 2).
-#[tauri::command]
-pub async fn get_timeline(
+/// Core testable implementation of `get_timeline` (Mode 2 Timeline view).
+pub async fn get_timeline_inner(
     session_id: Option<Uuid>,
     transcript_id: Option<Uuid>,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<TimelineResponse, CommandError> {
-    let transcript = resolve_transcript_inner(session_id, transcript_id, &state).await?;
+    let transcript = resolve_transcript_inner(session_id, transcript_id, state).await?;
     let timeline = core_generate_timeline(&transcript);
 
     let blocks = timeline
@@ -1256,6 +1273,7 @@ pub async fn get_timeline(
                 .map(|w| TimelineWordPayload {
                     id: w.id.to_string(),
                     text: w.text.clone(),
+                    punctuated_text: w.punctuated_text.clone(),
                     start_ms: w.start_ms,
                     end_ms: w.end_ms,
                     confidence: w.confidence,
@@ -1281,15 +1299,14 @@ pub async fn get_timeline(
     })
 }
 
-/// 8. `get_word_at_time`: High-speed O(log N) binary search lookup for active word at playback time.
-#[tauri::command]
-pub async fn get_word_at_time(
+/// Core testable implementation of `get_word_at_time`.
+pub async fn get_word_at_time_inner(
     session_id: Option<Uuid>,
     transcript_id: Option<Uuid>,
     time_ms: u64,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<WordAtTimeResponse, CommandError> {
-    let transcript = resolve_transcript_inner(session_id, transcript_id, &state).await?;
+    let transcript = resolve_transcript_inner(session_id, transcript_id, state).await?;
     let lookup = core_lookup_at_time(&transcript, time_ms);
 
     let current_word = lookup.word.as_ref().map(|w| {
@@ -1298,6 +1315,7 @@ pub async fn get_word_at_time(
             index,
             id: w.id,
             text: w.text.clone(),
+            punctuated_text: w.punctuated_text.clone(),
             start_ms: w.start_ms,
             end_ms: w.end_ms,
             confidence: w.confidence,
@@ -1336,6 +1354,27 @@ pub async fn get_word_at_time(
         current_segment_index,
         next_word_start_ms,
     })
+}
+
+/// 7. `get_timeline`: Formats transcript into timestamped Timeline block view (Mode 2).
+#[tauri::command]
+pub async fn get_timeline(
+    session_id: Option<Uuid>,
+    transcript_id: Option<Uuid>,
+    state: State<'_, AppState>,
+) -> Result<TimelineResponse, CommandError> {
+    get_timeline_inner(session_id, transcript_id, &state).await
+}
+
+/// 8. `get_word_at_time`: High-speed O(log N) binary search lookup for active word at playback time.
+#[tauri::command]
+pub async fn get_word_at_time(
+    session_id: Option<Uuid>,
+    transcript_id: Option<Uuid>,
+    time_ms: u64,
+    state: State<'_, AppState>,
+) -> Result<WordAtTimeResponse, CommandError> {
+    get_word_at_time_inner(session_id, transcript_id, time_ms, &state).await
 }
 
 /// 9. `seek_to_word`: Returns exact start timestamp (ms) for a target word ID or index.
@@ -1723,22 +1762,30 @@ pub struct ModelStatusResponse {
     pub translation_model: Option<String>,
 }
 
-/// 17. `translate_text`: Translates English text to Vietnamese using offline OPUS-MT INT8.
-#[tauri::command]
-pub async fn translate_text(
+/// Core testable implementation of `translate_text` running CPU-bound inference off the async runtime.
+pub async fn translate_text_inner(
     text: String,
     options: Option<speaking_core::models::translation::TranslationOptions>,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<TranslationResponse, CommandError> {
     use speaking_core::translation::TranslationEngine;
 
     let opts = options.unwrap_or_default();
-    let model_name = opts.model.clone().unwrap_or_else(|| "opus-mt-en-vi-int8".to_string());
+    let model_name = opts
+        .model
+        .clone()
+        .unwrap_or_else(|| "opus-mt-en-vi-int8".to_string());
 
-    let res = state.translation_engine.translate(&text, &opts).map_err(CommandError::from)?;
+    let engine = state.translation_engine.clone();
+    let task_res = tokio::task::spawn_blocking(move || engine.translate(&text, &opts))
+        .await
+        .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
+
     if state.translation_engine.is_loaded() {
         state.resource_manager.on_translation_loaded(&model_name).await;
     }
+
+    let res = task_res.map_err(CommandError::from)?;
 
     Ok(TranslationResponse {
         original_text: res.original_text,
@@ -1751,6 +1798,86 @@ pub async fn translate_text(
     })
 }
 
+/// Core testable implementation of `translate_transcript` running CPU-bound inference off the async runtime.
+pub async fn translate_transcript_inner(
+    session_id: Uuid,
+    options: Option<speaking_core::models::translation::TranslationOptions>,
+    state: &AppState,
+) -> Result<TranscriptTranslationResponse, CommandError> {
+    use speaking_core::translation::TranslationEngine;
+
+    let start_time = std::time::Instant::now();
+    let opts = options.unwrap_or_default();
+    let model_name = opts
+        .model
+        .clone()
+        .unwrap_or_else(|| "opus-mt-en-vi-int8".to_string());
+
+    let transcript = resolve_transcript_inner(Some(session_id), None, state).await?;
+    let engine = state.translation_engine.clone();
+    let sentences = transcript.sentences;
+
+    let task_res = tokio::task::spawn_blocking(move || {
+        let mut translated_sentences = Vec::with_capacity(sentences.len());
+        let mut cached_count = 0usize;
+        let mut db_records = Vec::with_capacity(sentences.len());
+
+        for (idx, sentence) in sentences.into_iter().enumerate() {
+            let res = engine
+                .translate(&sentence.text, &opts)
+                .map_err(CommandError::from)?;
+            if res.cached {
+                cached_count += 1;
+            }
+
+            db_records.push((idx, sentence.text.clone(), res.translated_text.clone()));
+
+            translated_sentences.push(speaking_core::models::translation::TranslatedSentence {
+                sentence_index: idx,
+                start_time: sentence.start_ms as f64 / 1000.0,
+                end_time: sentence.end_ms as f64 / 1000.0,
+                original_text: sentence.text,
+                translated_text: res.translated_text,
+                idioms: res.idioms_detected,
+            });
+        }
+
+        Ok::<_, CommandError>((translated_sentences, cached_count, db_records))
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
+
+    if state.translation_engine.is_loaded() {
+        state.resource_manager.on_translation_loaded(&model_name).await;
+    }
+
+    let (translated_sentences, cached_count, db_records) = task_res?;
+    let total_sentences = translated_sentences.len();
+
+    let _ = state
+        .database
+        .save_transcript_translations(&session_id.to_string(), &db_records);
+
+    Ok(TranscriptTranslationResponse {
+        session_id,
+        total_sentences,
+        cached_sentences: cached_count,
+        sentences: translated_sentences,
+        duration_ms: start_time.elapsed().as_millis() as u64,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+/// 17. `translate_text`: Translates English text to Vietnamese using offline OPUS-MT INT8.
+#[tauri::command]
+pub async fn translate_text(
+    text: String,
+    options: Option<speaking_core::models::translation::TranslationOptions>,
+    state: State<'_, AppState>,
+) -> Result<TranslationResponse, CommandError> {
+    translate_text_inner(text, options, &state).await
+}
+
 /// 18. `translate_transcript`: Translates all sentences of a study session transcript.
 #[tauri::command]
 pub async fn translate_transcript(
@@ -1758,48 +1885,7 @@ pub async fn translate_transcript(
     options: Option<speaking_core::models::translation::TranslationOptions>,
     state: State<'_, AppState>,
 ) -> Result<TranscriptTranslationResponse, CommandError> {
-    use speaking_core::translation::TranslationEngine;
-
-    let start_time = std::time::Instant::now();
-    let opts = options.unwrap_or_default();
-    let model_name = opts.model.clone().unwrap_or_else(|| "opus-mt-en-vi-int8".to_string());
-
-    let transcript = resolve_transcript_inner(Some(session_id), None, &state).await?;
-    let mut translated_sentences = Vec::with_capacity(transcript.sentences.len());
-    let mut cached_count = 0;
-    let mut db_records = Vec::with_capacity(transcript.sentences.len());
-
-    for (idx, sentence) in transcript.sentences.iter().enumerate() {
-        let res = state.translation_engine.translate(&sentence.text, &opts).map_err(CommandError::from)?;
-        if state.translation_engine.is_loaded() {
-            state.resource_manager.on_translation_loaded(&model_name).await;
-        }
-        if res.cached {
-            cached_count += 1;
-        }
-
-        db_records.push((idx, sentence.text.clone(), res.translated_text.clone()));
-
-        translated_sentences.push(speaking_core::models::translation::TranslatedSentence {
-            sentence_index: idx,
-            start_time: sentence.start_ms as f64 / 1000.0,
-            end_time: sentence.end_ms as f64 / 1000.0,
-            original_text: sentence.text.clone(),
-            translated_text: res.translated_text,
-            idioms: res.idioms_detected,
-        });
-    }
-
-    let _ = state.database.save_transcript_translations(&session_id.to_string(), &db_records);
-
-    Ok(TranscriptTranslationResponse {
-        session_id,
-        total_sentences: transcript.sentences.len(),
-        cached_sentences: cached_count,
-        sentences: translated_sentences,
-        duration_ms: start_time.elapsed().as_millis() as u64,
-        created_at: chrono::Utc::now().to_rfc3339(),
-    })
+    translate_transcript_inner(session_id, options, &state).await
 }
 
 /// 19. `get_transcript_translation`: Retrieves cached sentence translations for a session.

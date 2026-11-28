@@ -37,6 +37,7 @@ export interface TextSegment {
 
 interface MatchableWord {
   text: string;
+  punctuatedText?: string | null;
   startMs: number;
 }
 
@@ -65,11 +66,12 @@ function collectWordModeMatches(
   idPrefix: 'script' | 'timeline',
   needle: string,
 ): SearchMatch[] {
+  const displayTexts = words.map((word) => word.punctuatedText || word.text);
   const wordOffsets: WordOffset[] = [];
   let offsetCursor = 0;
 
   for (let wordIndex = 0; wordIndex < words.length; wordIndex++) {
-    const length = words[wordIndex].text.length;
+    const length = displayTexts[wordIndex].length;
     const start = offsetCursor;
     const end = start + length;
     wordOffsets.push({
@@ -82,7 +84,7 @@ function collectWordModeMatches(
     offsetCursor = end + 1; // +1 for single-space join separator
   }
 
-  const haystack = words.map((w) => w.text).join(' ').toLowerCase();
+  const haystack = displayTexts.join(' ').toLowerCase();
   const matches: SearchMatch[] = [];
   let searchCursor = 0;
   let wordPtr = 0;

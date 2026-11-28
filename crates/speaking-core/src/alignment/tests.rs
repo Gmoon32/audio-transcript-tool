@@ -348,4 +348,203 @@ fn test_jitter_flooring_and_acoustic_inversions() {
     for w in &words {
         assert!(w.end_ms - w.start_ms >= MIN_WORD_DURATION_MS);
     }
+    validate_non_overlapping(&words).expect("Enforced words must be strictly non-overlapping");
+}
+
+#[test]
+fn test_punctuation_token_does_not_stretch_word_duration_into_silence() {
+    // Regression test for TEST 11 silence bleed: Whisper often assigns trailing silence
+    // (1s–11s) to the standalone terminal punctuation token `.` or `,`.
+    let tokens = vec![
+        RawToken {
+            id: 1,
+            text: " booklet".to_string(),
+            start_ms: 40_500,
+            end_ms: 41_030,
+            probability: 0.96,
+        },
+        RawToken {
+            id: 2,
+            text: ".".to_string(),
+            start_ms: 41_030,
+            end_ms: 46_000, // 5s trailing silence
+            probability: 0.40,
+        },
+    ];
+
+    let words = reconstruct_words_from_tokens(&tokens).unwrap();
+    assert_eq!(words.len(), 1);
+    assert_eq!(words[0].text, "booklet");
+    assert_eq!(words[0].punctuated_text, Some("booklet.".to_string()));
+    assert_eq!(words[0].start_ms, 40_500);
+    assert_eq!(words[0].end_ms, 41_030, "Punctuation token must not extend word end_ms into trailing silence");
+    assert!((words[0].confidence - 0.96).abs() < 0.01);
+}
+
+#[test]
+fn test_reconstruct_resets_word_end_ms_and_handles_utf8_punctuation() {
+    // Previously `word_end_ms` was never reset between words, leaking an earlier higher end_ms.
+    let tokens = vec![
+        RawToken {
+            id: 1,
+            text: " “Hello”".to_string(),
+            start_ms: 500,
+            end_ms: 900,
+            probability: 0.95,
+        },
+        RawToken {
+            id: 2,
+            text: " next".to_string(),
+            start_ms: 840,
+            end_ms: 880,
+            probability: 0.91,
+        },
+    ];
+
+    let words = reconstruct_words_from_tokens(&tokens).unwrap();
+    assert_eq!(words.len(), 2);
+    assert_eq!(words[0].text, "Hello");
+    assert_eq!(words[0].punctuated_text, Some("“Hello”".to_string()));
+    assert_eq!(words[1].text, "next");
+    // Must not inherit 900ms from previous word!
+    assert_eq!(words[1].start_ms, 840);
+    assert_eq!(words[1].end_ms, 880);
+    assert_eq!(clean_word_text("“hello—”"), "hello");
+    assert_eq!(clean_word_text("–test…"), "test");
+}
+
+#[test]
+fn test_collapsed_cluster_redistributes_without_overlap_or_cumulative_drift() {
+    // Real TEST 11 failure mode: 4 words jammed on identical 1233000ms timestamp before anchored word.
+    let mut words = vec![
+        Word::new("Now", 1_233_000, 1_233_000, 0.9),
+        Word::new("listen", 1_233_000, 1_233_000, 0.9),
+        Word::new("carefully", 1_233_000, 1_233_000, 0.9),
+        Word::new("and", 1_233_000, 1_233_000, 0.9),
+        Word::new("answer", 1_233_900, 1_234_300, 0.95),
+        Word::new("questions", 1_234_320, 1_234_900, 0.97),
+    ];
+
+    enforce_monotonic_alignment(&mut words).unwrap();
+    validate_non_overlapping(&words).expect("No overlaps or identical timestamps allowed");
+
+    // Every collapsed word gets a distinct non-overlapping interval >= MIN_WORD_DURATION_MS
+    for i in 0..4 {
+        assert!(words[i].end_ms - words[i].start_ms >= MIN_WORD_DURATION_MS);
+        if i > 0 {
+            assert!(words[i].start_ms >= words[i - 1].end_ms);
+            assert!(words[i].start_ms > words[i - 1].start_ms);
+        }
+    }
+    // Downstream anchored words must NOT drift!
+    assert_eq!(words[4].start_ms, 1_233_900);
+    assert_eq!(words[4].end_ms, 1_234_300);
+    assert_eq!(words[5].start_ms, 1_234_320);
+    assert_eq!(words[5].end_ms, 1_234_900);
+}
+
+#[test]
+fn test_micro_overlap_absorbs_slack_without_downstream_drift() {
+    // Real TEST 11 failure mode: 'will' (48650..48690) overlapping 'hear' (48670..49020)
+    let mut words = vec![
+        Word::new("will", 48_650, 48_690, 0.95),
+        Word::new("hear", 48_670, 49_020, 0.98),
+        Word::new("two", 49_020, 49_240, 0.97),
+    ];
+
+    enforce_monotonic_alignment(&mut words).unwrap();
+    validate_non_overlapping(&words).expect("Must resolve overlap cleanly");
+
+    assert_eq!(words[0].start_ms, 48_650);
+    assert_eq!(words[0].end_ms, 48_690);
+    assert_eq!(words[1].start_ms, 48_690);
+    assert_eq!(words[1].end_ms, 49_020, "Slack absorbed inside 'hear' without shifting end_ms");
+    assert_eq!(words[2].start_ms, 49_020, "Zero downstream drift");
+    assert_eq!(words[2].end_ms, 49_240);
+}
+
+#[test]
+fn test_fallback_alignment_no_overshoot_with_many_short_words() {
+    // Previously `proportional.max(40)` could overshoot `segment.end_ms` on short words.
+    let segment = RawSegment {
+        id: 0,
+        seek: 0,
+        start_ms: 1000,
+        end_ms: 1400, // 400ms for 7 words (min 280ms, surplus 120ms)
+        text: "I a to in on of incomprehensible.".to_string(),
+        tokens: Vec::new(),
+        avg_logprob: 0.0,
+        no_speech_prob: 0.05,
+    };
+
+    let words = fallback_align_segment(&segment, 0.85);
+    assert_eq!(words.len(), 7);
+    assert_eq!(words[0].start_ms, 1000);
+    assert_eq!(words.last().unwrap().end_ms, 1400, "Must fit exact segment bounds with zero overshoot");
+    assert_eq!(words.last().unwrap().punctuated_text, Some("incomprehensible.".to_string()));
+    validate_non_overlapping(&words).unwrap();
+    for w in &words {
+        assert!(w.end_ms - w.start_ms >= MIN_WORD_DURATION_MS);
+    }
+}
+
+#[test]
+fn test_align_words_detects_collapsed_segment_and_falls_back() {
+    let segment = RawSegment {
+        id: 0,
+        seek: 0,
+        start_ms: 5000,
+        end_ms: 6500,
+        text: "Come on in, please.".to_string(),
+        tokens: vec![
+            RawToken { id: 1, text: " Come".to_string(), start_ms: 5000, end_ms: 5000, probability: 0.9 },
+            RawToken { id: 2, text: " on".to_string(), start_ms: 5000, end_ms: 5000, probability: 0.9 },
+            RawToken { id: 3, text: " in".to_string(), start_ms: 5000, end_ms: 5000, probability: 0.9 },
+            RawToken { id: 4, text: ",".to_string(), start_ms: 5000, end_ms: 5000, probability: 0.9 },
+            RawToken { id: 5, text: " please".to_string(), start_ms: 5000, end_ms: 5000, probability: 0.9 },
+            RawToken { id: 6, text: ".".to_string(), start_ms: 5000, end_ms: 5000, probability: 0.9 },
+        ],
+        avg_logprob: -0.1,
+        no_speech_prob: 0.02,
+    };
+
+    let words = align_words_from_segments(&[segment]).unwrap();
+    assert_eq!(words.len(), 4);
+    assert_eq!(words[0].start_ms, 5000);
+    assert_eq!(words[3].end_ms, 6500);
+    assert_eq!(words[2].punctuated_text, Some("in,".to_string()));
+    assert_eq!(words[3].punctuated_text, Some("please.".to_string()));
+    validate_non_overlapping(&words).unwrap();
+}
+
+#[test]
+fn test_sentence_segmentation_handles_abbreviations_and_quotes() {
+    let words = vec![
+        Word {
+            id: uuid::Uuid::new_v4(),
+            text: "Dr".to_string(),
+            start_ms: 100,
+            end_ms: 300,
+            confidence: 0.95,
+            is_user_edited: false,
+            punctuated_text: Some("Dr.".to_string()),
+        },
+        Word::new("Smith", 310, 600, 0.95),
+        Word::new("said", 610, 800, 0.95),
+        Word {
+            id: uuid::Uuid::new_v4(),
+            text: "Great".to_string(),
+            start_ms: 820,
+            end_ms: 1100,
+            confidence: 0.95,
+            is_user_edited: false,
+            punctuated_text: Some("\"Great!\"".to_string()),
+        },
+        Word::new("Next", 1150, 1400, 0.95),
+    ];
+
+    let sentences = segment_sentences(&words, Some(750));
+    assert_eq!(sentences.len(), 2, "Must not split on Dr., must split on \"Great!\"");
+    assert_eq!(sentences[0].text, "Dr. Smith said \"Great!\"");
+    assert_eq!(sentences[1].text, "Next");
 }

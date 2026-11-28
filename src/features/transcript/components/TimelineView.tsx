@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useMemo } from 'react';
+import React, { memo, useRef, useEffect, useMemo, useCallback } from 'react';
 import { Play, VolumeX, Timer, AlertTriangle, Clock, Languages } from '../../../ui/icons';
 import type { TimelineBlockPayload, TimelineWordPayload } from '../types';
 import {
@@ -13,28 +13,41 @@ import {
   WordSpan,
   type HighlightRangeInput,
 } from './WordSpan';
-import { analyzePause, formatTimeMs } from '../utils/binarySearch';
+import {
+  analyzePause,
+  applyWordHighlightRange,
+  findActiveIndex,
+  findWordHighlightState,
+  formatTimeMs,
+  type TimeInterval,
+} from '../utils/binarySearch';
+import { useSmoothAutoScroll } from '../utils/smoothAutoScroll';
+import { useTranscriptTextSelection } from '../utils/useTranscriptTextSelection';
+import { subscribeAudioPlaybackTime } from '../../audio/useAudioPlayback';
 
 export interface TimelineViewProps {
   blocks: TimelineBlockPayload[];
-  activeBlockIndex: number;
-  currentTimeMs: number;
+  activeBlockIndex?: number;
+  currentTimeMs?: number;
+  audioRef?: React.RefObject<HTMLAudioElement | null>;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  isPlaying?: boolean;
   onSeek: (timeMs: number) => void;
   onWordClick?: (word: TimelineWordPayload) => void;
   onBlockClick?: (block: TimelineBlockPayload) => void;
   onTranslateBlock?: (blockText: string) => void;
   onTranslateWord?: (word: TimelineWordPayload) => void;
-  onTextSelection?: (selectedText: string) => void;
+  onTextSelection?: (selectedText: string, range: Range) => void;
   autoScroll?: boolean;
-  searchQuery?: string;
   searchMatches?: SearchMatch[];
   activeSearchMatchId?: string | null;
 }
 
-export const TimelineView: React.FC<TimelineViewProps> = ({
+export const TimelineView: React.FC<TimelineViewProps> = memo(({
   blocks,
-  activeBlockIndex,
-  currentTimeMs,
+  currentTimeMs = 0,
+  audioRef,
+  scrollContainerRef,
   onSeek,
   onWordClick,
   onBlockClick,
@@ -46,6 +59,13 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   activeSearchMatchId = null,
 }) => {
   const blockRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const wordDomRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const prevBlockIdxRef = useRef<number>(-1);
+  const prevWordActiveRef = useRef<number>(-1);
+  const prevWordPastEndRef = useRef<number>(-1);
+  const lastTimeRef = useRef<number>(-1);
+  const viewRef = useTranscriptTextSelection(onTextSelection ?? onTranslateBlock);
+  const effectiveScrollRef = scrollContainerRef ?? viewRef;
 
   // Pre-group search highlights by block index for O(1) lookup per block/word
   const highlightsByBlock = useMemo(() => {
@@ -70,31 +90,155 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     return map;
   }, [searchMatches, activeSearchMatchId]);
 
-  // Smooth auto-scroll for active timeline block
-  useEffect(() => {
-    if (!autoScroll || activeBlockIndex < 0) return;
-    const activeEl = blockRefs.current[activeBlockIndex];
-    if (activeEl) {
-      activeEl.scrollIntoView({
-        block: 'nearest',
-        inline: 'nearest',
-      });
-    }
-  }, [activeBlockIndex, autoScroll]);
+  const { ensureElementVisible, resetManualPause } = useSmoothAutoScroll({
+    containerRef: effectiveScrollRef,
+    enabled: autoScroll,
+  });
 
-  // Handle free-form text selection for translation
-  const handleMouseUp = () => {
-    const selection = window.getSelection();
-    if (!selection) return;
-    const selectedText = selection.toString().trim();
-    if (selectedText.length > 1) {
-      if (onTextSelection) {
-        onTextSelection(selectedText);
-      } else if (onTranslateBlock) {
-        onTranslateBlock(selectedText);
+  const registerWordRef = useCallback((idx: number, el: HTMLSpanElement | null) => {
+    wordDomRefs.current[idx] = el;
+  }, []);
+
+  // Flatten timeline words/fallback blocks to align 1:1 with wordDomRefs
+  const { flatWordItems, blockWordStartIndices } = useMemo<{
+    flatWordItems: TimeInterval[];
+    blockWordStartIndices: number[];
+  }>(() => {
+    const items: TimeInterval[] = [];
+    const starts: number[] = [];
+
+    for (const block of blocks) {
+      starts.push(items.length);
+      if (block.isSilence) {
+        continue;
+      }
+      if (block.words && block.words.length > 0) {
+        for (const w of block.words) {
+          items.push({ startMs: w.startMs, endMs: w.endMs });
+        }
+      } else {
+        items.push({ startMs: block.startMs, endMs: block.endMs });
       }
     }
-  };
+
+    return { flatWordItems: items, blockWordStartIndices: starts };
+  }, [blocks]);
+
+  const applyTimeUpdate = useCallback(
+    (timeMs: number) => {
+      const prevTime = lastTimeRef.current;
+      const isJump = prevTime >= 0 && Math.abs(timeMs - prevTime) >= 1000;
+      lastTimeRef.current = timeMs;
+
+      // 1. Update active block DOM attribute (O(1) fast-path or O(log N) binary search)
+      const prevBlockIdx = prevBlockIdxRef.current;
+      let nextBlockIdx = -1;
+      if (
+        prevBlockIdx >= 0 &&
+        prevBlockIdx < blocks.length &&
+        timeMs >= blocks[prevBlockIdx].startMs &&
+        timeMs < blocks[prevBlockIdx].endMs
+      ) {
+        nextBlockIdx = prevBlockIdx;
+      } else if (
+        prevBlockIdx + 1 < blocks.length &&
+        timeMs >= blocks[prevBlockIdx + 1].startMs &&
+        timeMs < blocks[prevBlockIdx + 1].endMs
+      ) {
+        nextBlockIdx = prevBlockIdx + 1;
+      } else {
+        nextBlockIdx = findActiveIndex(blocks, timeMs);
+      }
+
+      if (nextBlockIdx !== prevBlockIdx) {
+        if (prevBlockIdx >= 0) {
+          const prevEl = blockRefs.current[prevBlockIdx];
+          if (prevEl) prevEl.dataset.blockActive = 'false';
+        }
+        if (nextBlockIdx >= 0) {
+          const nextEl = blockRefs.current[nextBlockIdx];
+          if (nextEl) nextEl.dataset.blockActive = 'true';
+        }
+        prevBlockIdxRef.current = nextBlockIdx;
+      }
+
+      // 2. Update active/past word highlights without React re-renders
+      const { activeIndex, pastEndIndex } = findWordHighlightState(flatWordItems, timeMs, {
+        hintIndex: prevWordActiveRef.current,
+      });
+
+      const prevWordActive = prevWordActiveRef.current;
+      const prevWordPastEnd = prevWordPastEndRef.current;
+
+      applyWordHighlightRange(
+        wordDomRefs.current,
+        prevWordActive,
+        prevWordPastEnd,
+        activeIndex,
+        pastEndIndex,
+      );
+
+      prevWordActiveRef.current = activeIndex;
+      prevWordPastEndRef.current = pastEndIndex;
+
+      // 3. Smooth dead-zoned scroll tracking
+      const targetChanged = activeIndex >= 0
+        ? activeIndex !== prevWordActive
+        : nextBlockIdx >= 0 && nextBlockIdx !== prevBlockIdx;
+
+      if (targetChanged || (isJump && (activeIndex >= 0 || nextBlockIdx >= 0))) {
+        if (isJump) {
+          resetManualPause();
+        }
+        const scrollTarget =
+          activeIndex >= 0
+            ? wordDomRefs.current[activeIndex]
+            : nextBlockIdx >= 0
+              ? blockRefs.current[nextBlockIdx]
+              : null;
+        ensureElementVisible(scrollTarget, { force: isJump });
+      }
+    },
+    [blocks, ensureElementVisible, flatWordItems, resetManualPause],
+  );
+
+  // Reset cached DOM highlight indices when timeline blocks change
+  useEffect(() => {
+    blockRefs.current.length = blocks.length;
+    wordDomRefs.current.length = flatWordItems.length;
+    prevBlockIdxRef.current = -1;
+    prevWordActiveRef.current = -1;
+    prevWordPastEndRef.current = -1;
+    lastTimeRef.current = -1;
+  }, [blocks, flatWordItems]);
+
+  // Subscribe to 60fps interpolated playback clock when audioRef is available
+  useEffect(() => {
+    if (!audioRef) return;
+    return subscribeAudioPlaybackTime(audioRef, (timeMs) => {
+      applyTimeUpdate(timeMs);
+    });
+  }, [audioRef, applyTimeUpdate]);
+
+  // Fallback for standalone callers passing currentTimeMs directly without audioRef
+  useEffect(() => {
+    if (audioRef) return;
+    applyTimeUpdate(currentTimeMs);
+  }, [audioRef, currentTimeMs, applyTimeUpdate]);
+
+  // Immediately bring current active word/block into view when auto-scroll is toggled back ON
+  useEffect(() => {
+    if (!autoScroll) return;
+    const scrollTarget =
+      prevWordActiveRef.current >= 0
+        ? wordDomRefs.current[prevWordActiveRef.current]
+        : prevBlockIdxRef.current >= 0
+          ? blockRefs.current[prevBlockIdxRef.current]
+          : null;
+    if (scrollTarget) {
+      ensureElementVisible(scrollTarget, { force: true });
+    }
+  }, [autoScroll, ensureElementVisible]);
 
   const formatRange = (startMs: number, endMs: number): string => {
     return `${formatTimeMs(startMs, true)}–${formatTimeMs(endMs, true)}`;
@@ -102,14 +246,14 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
 
   return (
     <div
-      onMouseUp={handleMouseUp}
+      ref={viewRef}
       className="space-y-2 font-sans text-sm select-text py-1"
     >
       {blocks.map((block, idx) => {
-        const isActive = idx === activeBlockIndex;
         const durationMs = block.endMs - block.startMs;
         const durationSec = (durationMs / 1000).toFixed(1);
         const blockHighlights = highlightsByBlock.get(idx);
+        const wordBaseIdx = blockWordStartIndices[idx] ?? 0;
 
         if (block.isSilence) {
           const pauseInfo = analyzePause(durationMs);
@@ -120,12 +264,9 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
               ref={(el) => {
                 blockRefs.current[idx] = el;
               }}
+              data-block-active="false"
               onClick={() => onSeek(block.startMs)}
-              className={`flex items-center justify-between rounded-lg border border-dashed px-3 py-1.5 transition-colors cursor-pointer ${
-                isActive
-                  ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)]/60'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)]'
-              }`}
+              className="timeline-silence flex items-center justify-between rounded-lg border border-dashed px-3 py-1.5 cursor-pointer"
             >
               <div className="flex items-center gap-2">
                 <div className="flex h-5 w-5 items-center justify-center rounded bg-[var(--bg-tray)] text-[var(--text-secondary)]">
@@ -163,16 +304,15 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             ref={(el) => {
               blockRefs.current[idx] = el;
             }}
+            data-block-active="false"
             onClick={() => {
+              const sel = window.getSelection()?.toString().trim();
+              if (sel && sel.length > 0) return;
               onSeek(block.startMs);
               if (onBlockClick) onBlockClick(block);
             }}
-            className={`transcript-timeline-block group rounded-lg border p-3 transition-colors cursor-pointer ${
-              isActive
-                ? 'border-[var(--border-subtle)] border-l-4 border-l-[var(--accent-primary)] bg-[var(--accent-soft)]/50 shadow-xs'
-                : blockHighlights?.hasActiveMatch
-                  ? 'border-[var(--accent-border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)]'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]'
+            className={`transcript-timeline-block timeline-block group rounded-lg border p-3 cursor-pointer ${
+              blockHighlights?.hasActiveMatch ? 'border-[var(--accent-border)]' : ''
             }`}
           >
             {/* Header bar: time range, block index, play seek, translate */}
@@ -184,11 +324,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                     e.stopPropagation();
                     onSeek(block.startMs);
                   }}
-                  className={`flex h-5 w-5 items-center justify-center rounded motion-safe:transition-colors ${
-                    isActive
-                      ? 'bg-[var(--accent-primary)] text-white shadow-xs'
-                      : 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:translate-y-[1px] active:shadow-none'
-                  }`}
+                  className="timeline-play-btn flex h-5 w-5 items-center justify-center rounded border active:translate-y-[1px] active:shadow-none motion-safe:transition-colors"
                   title={`Play from ${formatTimeMs(block.startMs, true)}`}
                   aria-label={`Play from ${formatTimeMs(block.startMs, true)}`}
                 >
@@ -230,37 +366,29 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             {/* Word list or text fallback */}
             <div className="text-[14px] leading-relaxed text-[var(--text-primary)]">
               {block.words && block.words.length > 0 ? (
-                block.words.map((w, wordIdx) => {
-                  const isWordActive =
-                    currentTimeMs >= w.startMs && currentTimeMs < w.endMs;
-                  const isWordPast = currentTimeMs >= w.endMs;
-
-                  return (
-                    <WordSpan
-                      key={w.id}
-                      word={w}
-                      isActive={isWordActive}
-                      isPast={isWordPast}
-                      onSeek={onSeek}
-                      onWordClick={onWordClick}
-                      onTranslateWord={onTranslateWord}
-                      searchHighlights={blockHighlights?.wordMap.get(wordIdx)}
-                    />
-                  );
-                })
+                block.words.map((w, wIdx) => (
+                  <WordSpan
+                    key={w.id}
+                    word={w}
+                    wordIndex={wordBaseIdx + wIdx}
+                    registerWordRef={registerWordRef}
+                    onSeek={onSeek}
+                    onWordClick={onWordClick}
+                    onTranslateWord={onTranslateWord}
+                    searchHighlights={blockHighlights?.wordMap.get(wIdx)}
+                  />
+                ))
               ) : (
                 <span
+                  ref={(el) => registerWordRef(wordBaseIdx, el)}
                   role="button"
                   tabIndex={0}
+                  data-word-state="upcoming"
                   onClick={(e) => {
                     e.stopPropagation();
                     onSeek(block.startMs);
                   }}
-                  className={`cursor-pointer px-1 py-0.5 rounded-[3px] transition-colors ${
-                    isActive
-                      ? 'bg-[var(--selection-bg)] text-[var(--selection-text)] font-medium'
-                      : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
-                  }`}
+                  className="karaoke-word cursor-pointer px-1 py-0.5 rounded-[3px]"
                 >
                   <HighlightedText text={block.text} highlights={blockHighlights?.textRanges} />
                 </span>
@@ -271,4 +399,6 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
       })}
     </div>
   );
-};
+});
+
+TimelineView.displayName = 'TimelineView';

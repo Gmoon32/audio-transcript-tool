@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use whisper_rs::{install_logging_hooks, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    install_logging_hooks, DtwMode, DtwModelPreset, DtwParameters, WhisperContext,
+    WhisperContextParameters,
+};
 
 use crate::errors::TranscriptionError;
 use crate::models::transcription::{ModelConfig, ModelKind};
@@ -181,7 +184,95 @@ impl ModelManager {
         self.load_model_from_file(path, Some(kind))
     }
 
-    /// Loads a Whisper model directly from an explicit file path.
+    /// Resolves the optimal Whisper DTW alignment-head preset for a given model file path
+    /// and optional `ModelKind`. Uses the concrete filename first (to distinguish `.en` vs
+    /// multilingual weights) and falls back to `ModelKind` or `TopMost { n_top: 2 }`.
+    pub fn resolve_dtw_mode(path: &Path, kind: Option<&ModelKind>) -> DtwMode<'static> {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if filename.contains("tiny.en") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::TinyEn,
+            };
+        }
+        if filename.contains("tiny") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::Tiny,
+            };
+        }
+        if filename.contains("base.en") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::BaseEn,
+            };
+        }
+        if filename.contains("base") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::Base,
+            };
+        }
+        if filename.contains("small.en") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::SmallEn,
+            };
+        }
+        if filename.contains("small") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::Small,
+            };
+        }
+        if filename.contains("medium.en") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::MediumEn,
+            };
+        }
+        if filename.contains("medium") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::Medium,
+            };
+        }
+        if filename.contains("turbo") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::LargeV3Turbo,
+            };
+        }
+        if filename.contains("large-v3") || filename.contains("large_v3") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::LargeV3,
+            };
+        }
+        if filename.contains("large-v2") || filename.contains("large_v2") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::LargeV2,
+            };
+        }
+        if filename.contains("large") {
+            return DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::LargeV1,
+            };
+        }
+
+        match kind {
+            Some(ModelKind::TinyEn) => DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::TinyEn,
+            },
+            Some(ModelKind::BaseEn) => DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::BaseEn,
+            },
+            Some(ModelKind::SmallEn) => DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::SmallEn,
+            },
+            Some(ModelKind::MediumEn) => DtwMode::ModelPreset {
+                model_preset: DtwModelPreset::MediumEn,
+            },
+            Some(ModelKind::Custom(_)) | None => DtwMode::TopMost { n_top: 2 },
+        }
+    }
+
+    /// Loads a Whisper model directly from an explicit file path with DTW token timestamps enabled.
     pub fn load_model_from_file<P: AsRef<Path>>(
         &self,
         path: P,
@@ -198,17 +289,38 @@ impl ModelManager {
         // Suppress C++ runtime stdout spam
         install_logging_hooks();
 
-        // Configure parameters strictly for offline CPU execution
-        let mut params = WhisperContextParameters::default();
-        params.use_gpu = false;
+        let primary_dtw = Self::resolve_dtw_mode(path_ref, kind.as_ref());
 
-        let context = WhisperContext::new_with_params(path_ref, params).map_err(|e| {
-            TranscriptionError::ModelLoadError(format!(
-                "Failed to initialize Whisper model from {}: {}",
-                path_ref.display(),
-                e
-            ))
-        })?;
+        // Helper to attempt context creation with a given DTW mode on CPU.
+        let try_init = |mode: DtwMode<'static>| {
+            let mut params = WhisperContextParameters::default();
+            params.use_gpu = false;
+            params.flash_attn = false;
+            params.dtw_parameters = DtwParameters {
+                mode,
+                dtw_mem_size: 1024 * 1024 * 128,
+            };
+            WhisperContext::new_with_params(path_ref, params)
+        };
+
+        // Try exact model DTW preset -> TopMost(2) fallback -> DtwMode::None fallback
+        // so custom/non-standard models never fail to load while standard models get full DTW.
+        let context = try_init(primary_dtw.clone())
+            .or_else(|_| {
+                if !matches!(primary_dtw, DtwMode::TopMost { .. }) {
+                    try_init(DtwMode::TopMost { n_top: 2 })
+                } else {
+                    try_init(DtwMode::None)
+                }
+            })
+            .or_else(|_| try_init(DtwMode::None))
+            .map_err(|e| {
+                TranscriptionError::ModelLoadError(format!(
+                    "Failed to initialize Whisper model from {}: {}",
+                    path_ref.display(),
+                    e
+                ))
+            })?;
 
         let model_kind = kind.unwrap_or_else(|| {
             let filename = path_ref

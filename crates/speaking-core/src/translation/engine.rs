@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use ort::{
-    session::Session,
+    environment::Environment,
+    session::{builder::GraphOptimizationLevel, Session},
     value::{Shape, TensorRef},
 };
 use sha2::{Digest, Sha256};
@@ -13,6 +14,23 @@ use crate::errors::TranslationError;
 use crate::models::translation::{CachedTranslation, TranslationOptions, TranslationResult};
 use crate::storage::Database;
 use crate::translation::normalizer::TranslationNormalizer;
+
+/// Process-wide singleton ONNX Runtime environment.
+/// `ort` v2 allows only one `Environment` per process; keeping it in a `OnceLock`
+/// guarantees safe model `unload()` + reload and multi-engine instantiation.
+static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+
+pub(crate) fn get_ort_environment() -> Result<Environment, TranslationError> {
+    let res = ORT_ENV.get_or_init(|| {
+        ort::init()
+            .build()
+            .map_err(|e| format!("Failed to init ORT environment: {}", e))
+    });
+    match res {
+        Ok(env) => Ok(env.clone()),
+        Err(msg) => Err(TranslationError::Ort(msg.clone())),
+    }
+}
 
 /// Abstract translation engine trait.
 /// Implementations must be thread-safe (`Send + Sync`).
@@ -51,6 +69,13 @@ struct OpusSessions {
     tokenizer: Tokenizer,
 }
 
+/// Decoded sequence diagnostics returned by a single neural inference pass.
+struct DecodedPass {
+    text: String,
+    stopped_by_eos: bool,
+    hit_cycle_guard: bool,
+}
+
 /// Production English → Vietnamese machine translation engine powered by
 /// quantized OPUS-MT INT8 weights via ONNX Runtime (`ort`).
 pub struct OpusMtEngine {
@@ -59,14 +84,22 @@ pub struct OpusMtEngine {
     normalizer: TranslationNormalizer,
     database: Option<Arc<Database>>,
     intra_threads: usize,
+    num_beams: usize,
 }
 
 impl OpusMtEngine {
     const DEFAULT_MODEL_NAME: &'static str = "opus-mt-en-vi-int8";
+    const CACHE_SCHEMA_VERSION: &'static str = "v3";
+    const DEFAULT_NUM_BEAMS: usize = 3;
+    const LENGTH_PENALTY: f32 = 0.8;
     const DECODER_START_TOKEN: i64 = 53684; // <pad>
+    const PAD_TOKEN: usize = 53684;         // <pad> (bad_words_ids in config.json)
+    const UNK_TOKEN: usize = 1;             // <unk>
     const EOS_TOKEN: i64 = 0;               // </s>
     const NUM_LAYERS: usize = 6;
     const VOCAB_SIZE: usize = 53685;
+    const REPETITION_PENALTY: f32 = 1.18;
+    const REPETITION_WINDOW: usize = 12;
 
     /// Creates an uninitialized (lazy-loading) OPUS-MT translation engine.
     pub fn new<P: AsRef<Path>>(models_dir: P) -> Self {
@@ -75,13 +108,20 @@ impl OpusMtEngine {
             sessions: Arc::new(Mutex::new(None)),
             normalizer: TranslationNormalizer::new(),
             database: None,
-            intra_threads: 1,
+            intra_threads: 2,
+            num_beams: Self::DEFAULT_NUM_BEAMS,
         }
     }
 
-    /// Sets the intra-operator thread limit (recommended: 1 or 2 for low-end CPUs).
+    /// Sets the intra-operator thread limit (recommended: 2 for best CPU quality/latency balance).
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.intra_threads = threads.clamp(1, 4);
+        self
+    }
+
+    /// Sets the beam width used for neural decoding (default: 4 per model config).
+    pub fn with_beams(mut self, beams: usize) -> Self {
+        self.num_beams = beams.clamp(1, 6);
         self
     }
 
@@ -161,30 +201,23 @@ impl OpusMtEngine {
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| TranslationError::Tokenizer(format!("Failed to load tokenizer: {}", e)))?;
 
-        let env = ort::init()
-            .build()
-            .map_err(|e| TranslationError::Ort(format!("Failed to init ORT environment: {}", e)))?;
+        let env = get_ort_environment()?;
+        let threads = intra_threads.clamp(1, 4);
 
-        let encoder = Session::builder(&env)
-            .map_err(|e| TranslationError::Ort(format!("Session builder error: {}", e)))?
-            .with_intra_threads(intra_threads)
-            .map_err(|e| TranslationError::Ort(format!("Thread configuration error: {}", e)))?
-            .commit_from_file(&encoder_path)
-            .map_err(|e| TranslationError::Ort(format!("Failed to load encoder ONNX: {}", e)))?;
+        let build_session = |path: &Path, label: &str| -> Result<Session, TranslationError> {
+            Session::builder(&env)
+                .map_err(|e| TranslationError::Ort(format!("Session builder error: {}", e)))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| TranslationError::Ort(format!("Optimization level error: {}", e)))?
+                .with_intra_threads(threads)
+                .map_err(|e| TranslationError::Ort(format!("Thread configuration error: {}", e)))?
+                .commit_from_file(path)
+                .map_err(|e| TranslationError::Ort(format!("Failed to load {} ONNX: {}", label, e)))
+        };
 
-        let decoder_step0 = Session::builder(&env)
-            .map_err(|e| TranslationError::Ort(format!("Session builder error: {}", e)))?
-            .with_intra_threads(intra_threads)
-            .map_err(|e| TranslationError::Ort(format!("Thread configuration error: {}", e)))?
-            .commit_from_file(&decoder_step0_path)
-            .map_err(|e| TranslationError::Ort(format!("Failed to load decoder step 0 ONNX: {}", e)))?;
-
-        let decoder_past = Session::builder(&env)
-            .map_err(|e| TranslationError::Ort(format!("Session builder error: {}", e)))?
-            .with_intra_threads(intra_threads)
-            .map_err(|e| TranslationError::Ort(format!("Thread configuration error: {}", e)))?
-            .commit_from_file(&decoder_past_path)
-            .map_err(|e| TranslationError::Ort(format!("Failed to load decoder with past ONNX: {}", e)))?;
+        let encoder = build_session(&encoder_path, "encoder")?;
+        let decoder_step0 = build_session(&decoder_step0_path, "decoder step 0")?;
+        let decoder_past = build_session(&decoder_past_path, "decoder with past")?;
 
         *guard = Some(OpusSessions {
             encoder,
@@ -204,89 +237,57 @@ impl OpusMtEngine {
         hasher.update(text.trim().as_bytes());
         format!("{:x}", hasher.finalize())
     }
-}
 
-impl TranslationEngine for OpusMtEngine {
-    fn translate(
+    /// Runs batched beam search (or greedy when `num_beams <= 1`) on raw `input_text`.
+    #[cfg(test)]
+    pub(crate) fn decode_raw_with_beams(
         &self,
-        text: &str,
-        options: &TranslationOptions,
-    ) -> Result<TranslationResult, TranslationError> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Ok(TranslationResult {
-                original_text: text.to_string(),
-                normalized_text: String::new(),
-                translated_text: String::new(),
-                model_name: Self::DEFAULT_MODEL_NAME.to_string(),
-                latency_ms: 0,
-                cached: false,
-                idioms_detected: Vec::new(),
-            });
-        }
-
-        let start_time = Instant::now();
-        let model_name = options
-            .model
-            .as_deref()
-            .unwrap_or(Self::DEFAULT_MODEL_NAME);
-
-        // 1. Spoken reduction & idiom handling
-        let should_normalize = options.normalize_spoken_reductions.unwrap_or(true);
-        let should_adapt_idioms = options.adapt_ielts_idioms.unwrap_or(true);
-
-        let idioms_detected = self.normalizer.detect_idioms(trimmed);
-
-        let normalized_text = if should_adapt_idioms {
-            self.normalizer.adapt_for_translation(trimmed)
-        } else if should_normalize {
-            self.normalizer.normalize_spoken(trimmed)
-        } else {
-            trimmed.to_string()
-        };
-
-        let use_cache = options.use_cache.unwrap_or(true);
-        let cache_hash = Self::compute_cache_hash(&normalized_text, model_name);
-
-        // 2. Check SQLite persistent cache
-        if use_cache {
-            if let Some(ref db) = self.database {
-                if let Ok(Some(cached)) = db.get_cached_translation(&cache_hash) {
-                    return Ok(TranslationResult {
-                        original_text: text.to_string(),
-                        normalized_text,
-                        translated_text: cached.translated_text,
-                        model_name: model_name.to_string(),
-                        latency_ms: start_time.elapsed().as_millis() as u64,
-                        cached: true,
-                        idioms_detected,
-                    });
-                }
-            }
-        }
-
-        // 3. Ensure ONNX sessions loaded
-        let threads = options.intra_threads.unwrap_or(self.intra_threads);
-        self.ensure_loaded(threads)?;
-
+        input_text: &str,
+        num_beams: usize,
+        max_tokens_opt: Option<usize>,
+    ) -> Result<(String, usize), TranslationError> {
+        self.ensure_loaded(self.intra_threads)?;
         let mut guard = self.sessions.lock().map_err(|e| {
             TranslationError::Internal(format!("Failed to acquire sessions lock: {}", e))
         })?;
         let sessions = guard.as_mut().ok_or_else(|| {
-            TranslationError::Internal("Sessions not initialized after ensure_loaded".to_string())
+            TranslationError::Internal("Sessions not initialized".to_string())
         })?;
+        if num_beams <= 1 {
+            let pass = Self::decode_raw(sessions, input_text, max_tokens_opt)?;
+            let wc = pass.text.split_whitespace().count();
+            return Ok((pass.text, wc));
+        }
+        let pass = Self::decode_beam(sessions, input_text, num_beams, max_tokens_opt)?;
+        let wc = pass.text.split_whitespace().count();
+        Ok((pass.text, wc))
+    }
 
-        // 4. Tokenize input text
+    /// Batched beam-search decoder (`batch_size = active_beams` per ONNX Runtime step).
+    fn decode_beam(
+        sessions: &mut OpusSessions,
+        input_text: &str,
+        num_beams: usize,
+        max_tokens_opt: Option<usize>,
+    ) -> Result<DecodedPass, TranslationError> {
+        let num_beams = num_beams.clamp(1, 6);
         let encoding = sessions
             .tokenizer
-            .encode(normalized_text.as_str(), true)
+            .encode(input_text, true)
             .map_err(|e| TranslationError::Tokenizer(format!("Tokenizer encode error: {}", e)))?;
 
         let input_ids_vec: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
         let seq_len = input_ids_vec.len();
+        if seq_len == 0 {
+            return Ok(DecodedPass {
+                text: String::new(),
+                stopped_by_eos: true,
+                hit_cycle_guard: false,
+            });
+        }
         let attention_mask_vec: Vec<i64> = vec![1i64; seq_len];
 
-        // 5. Encoder forward pass
+        // 1. Encoder forward pass (batch = 1)
         let encoder_inputs = ort::inputs![
             "input_ids" => TensorRef::from_array_view(([1, seq_len], input_ids_vec.as_slice()))
                 .map_err(|e| TranslationError::Ort(format!("Encoder input tensor error: {}", e)))?,
@@ -303,8 +304,346 @@ impl TranslationEngine for OpusMtEngine {
             .map_err(|e| TranslationError::Ort(format!("Failed to extract hidden states: {}", e)))?;
         let enc_hidden_shape = hidden_shape.clone();
         let enc_hidden_vec = hidden_data.to_vec();
+        drop(encoder_outputs);
 
-        // 6. Decoder Step 0 (Prefill)
+        // 2. Decoder Step 0 (Prefill, batch = 1)
+        let dec_step0_input_ids = [Self::DECODER_START_TOKEN];
+        let step0_inputs = ort::inputs![
+            "encoder_attention_mask" => TensorRef::from_array_view(([1, seq_len], attention_mask_vec.as_slice()))
+                .map_err(|e| TranslationError::Ort(format!("Step 0 mask error: {}", e)))?,
+            "input_ids" => TensorRef::from_array_view(([1, 1], dec_step0_input_ids.as_slice()))
+                .map_err(|e| TranslationError::Ort(format!("Step 0 input error: {}", e)))?,
+            "encoder_hidden_states" => TensorRef::from_array_view((&enc_hidden_shape[..], enc_hidden_vec.as_slice()))
+                .map_err(|e| TranslationError::Ort(format!("Step 0 hidden tensor error: {}", e)))?,
+        ];
+        let step0_outputs = sessions
+            .decoder_step0
+            .run(step0_inputs)
+            .map_err(|e| TranslationError::Ort(format!("Decoder step 0 inference error: {}", e)))?;
+
+        let (_logits_shape, logits_slice) = step0_outputs["logits"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| TranslationError::Ort(format!("Failed to extract step 0 logits: {}", e)))?;
+        let last_logits = &logits_slice[logits_slice.len() - Self::VOCAB_SIZE..];
+        let step0_top = top_k_log_probs(last_logits, &[], &sessions.tokenizer, false, num_beams);
+
+        if step0_top.is_empty() {
+            return Ok(DecodedPass {
+                text: String::new(),
+                stopped_by_eos: true,
+                hit_cycle_guard: false,
+            });
+        }
+
+        // Extract encoder KV (shape [1, 8, seq_len, 64]) and initial decoder KV (shape [1, 8, 1, 64])
+        let mut base_ek: Vec<Vec<f32>> = Vec::with_capacity(Self::NUM_LAYERS);
+        let mut base_ev: Vec<Vec<f32>> = Vec::with_capacity(Self::NUM_LAYERS);
+        let mut base_dk: Vec<Vec<f32>> = Vec::with_capacity(Self::NUM_LAYERS);
+        let mut base_dv: Vec<Vec<f32>> = Vec::with_capacity(Self::NUM_LAYERS);
+        let mut enc_kv_dims = [0usize; 4];
+        let mut dec_kv_dims = [0usize; 4];
+
+        for i in 0..Self::NUM_LAYERS {
+            let (ek_shape, ek_data) = step0_outputs[format!("present.{}.encoder.key", i).as_str()]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| TranslationError::Ort(format!("Extract ek error: {}", e)))?;
+            let (_ev_shape, ev_data) = step0_outputs[format!("present.{}.encoder.value", i).as_str()]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| TranslationError::Ort(format!("Extract ev error: {}", e)))?;
+            let (dk_shape, dk_data) = step0_outputs[format!("present.{}.decoder.key", i).as_str()]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| TranslationError::Ort(format!("Extract dk error: {}", e)))?;
+            let (_dv_shape, dv_data) = step0_outputs[format!("present.{}.decoder.value", i).as_str()]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| TranslationError::Ort(format!("Extract dv error: {}", e)))?;
+
+            if i == 0 {
+                for d in 0..4 {
+                    enc_kv_dims[d] = ek_shape[d] as usize;
+                    dec_kv_dims[d] = dk_shape[d] as usize;
+                }
+            }
+            base_ek.push(ek_data.to_vec());
+            base_ev.push(ev_data.to_vec());
+            base_dk.push(dk_data.to_vec());
+            base_dv.push(dv_data.to_vec());
+        }
+        drop(step0_outputs);
+
+        let b0 = step0_top.len();
+        let mut active_tokens: Vec<Vec<u32>> = step0_top.iter().map(|&(id, _)| vec![id]).collect();
+        let mut active_scores: Vec<f32> = step0_top.iter().map(|&(_, lp)| lp).collect();
+        let mut finished: Vec<(Vec<u32>, f32)> = Vec::new();
+
+        // Tile encoder KV and initial decoder KV across active beams [B, heads, len, head_dim]
+        let mut batched_attn = Vec::with_capacity(b0 * seq_len);
+        for _ in 0..b0 {
+            batched_attn.extend_from_slice(&attention_mask_vec);
+        }
+        let mut batched_ek: Vec<Vec<f32>> = Vec::with_capacity(Self::NUM_LAYERS);
+        let mut batched_ev: Vec<Vec<f32>> = Vec::with_capacity(Self::NUM_LAYERS);
+        let mut batched_dk: Vec<Vec<f32>> = Vec::with_capacity(Self::NUM_LAYERS);
+        let mut batched_dv: Vec<Vec<f32>> = Vec::with_capacity(Self::NUM_LAYERS);
+
+        for i in 0..Self::NUM_LAYERS {
+            let mut ek_buf = Vec::with_capacity(b0 * base_ek[i].len());
+            let mut ev_buf = Vec::with_capacity(b0 * base_ev[i].len());
+            let mut dk_buf = Vec::with_capacity(b0 * base_dk[i].len());
+            let mut dv_buf = Vec::with_capacity(b0 * base_dv[i].len());
+            for _ in 0..b0 {
+                ek_buf.extend_from_slice(&base_ek[i]);
+                ev_buf.extend_from_slice(&base_ev[i]);
+                dk_buf.extend_from_slice(&base_dk[i]);
+                dv_buf.extend_from_slice(&base_dv[i]);
+            }
+            batched_ek.push(ek_buf);
+            batched_ev.push(ev_buf);
+            batched_dk.push(dk_buf);
+            batched_dv.push(dv_buf);
+        }
+
+        let requested_max = max_tokens_opt.unwrap_or(128).clamp(4, 256);
+        let proportional_cap = (seq_len.saturating_mul(3) + 8).max(14);
+        let max_steps = requested_max.min(proportional_cap);
+        let enc_beam_stride = enc_kv_dims[1] * enc_kv_dims[2] * enc_kv_dims[3];
+        let mut past_dec_len = dec_kv_dims[2];
+        let mut hit_cycle_guard = false;
+        let mut first_eos_step: Option<usize> = None;
+
+        for step in 1..max_steps {
+            let b = active_tokens.len();
+            if b == 0 {
+                break;
+            }
+
+            let dec_input_ids: Vec<i64> = active_tokens
+                .iter()
+                .map(|toks| *toks.last().unwrap() as i64)
+                .collect();
+
+            let mut past_inputs = ort::inputs![
+                "encoder_attention_mask" => TensorRef::from_array_view(([b, seq_len], &batched_attn[..b * seq_len]))
+                    .map_err(|e| TranslationError::Ort(format!("Beam past mask error: {}", e)))?,
+                "input_ids" => TensorRef::from_array_view(([b, 1], dec_input_ids.as_slice()))
+                    .map_err(|e| TranslationError::Ort(format!("Beam past input error: {}", e)))?,
+            ];
+
+            let dk_shape = [b, dec_kv_dims[1], past_dec_len, dec_kv_dims[3]];
+            let ek_shape = [b, enc_kv_dims[1], enc_kv_dims[2], enc_kv_dims[3]];
+            for i in 0..Self::NUM_LAYERS {
+                past_inputs.push((
+                    format!("past_key_values.{}.decoder.key", i).into(),
+                    TensorRef::from_array_view((dk_shape, batched_dk[i].as_slice()))
+                        .map_err(|e| TranslationError::Ort(format!("Beam dk tensor error: {}", e)))?
+                        .into(),
+                ));
+                past_inputs.push((
+                    format!("past_key_values.{}.decoder.value", i).into(),
+                    TensorRef::from_array_view((dk_shape, batched_dv[i].as_slice()))
+                        .map_err(|e| TranslationError::Ort(format!("Beam dv tensor error: {}", e)))?
+                        .into(),
+                ));
+                past_inputs.push((
+                    format!("past_key_values.{}.encoder.key", i).into(),
+                    TensorRef::from_array_view((ek_shape, &batched_ek[i][..b * enc_beam_stride]))
+                        .map_err(|e| TranslationError::Ort(format!("Beam ek tensor error: {}", e)))?
+                        .into(),
+                ));
+                past_inputs.push((
+                    format!("past_key_values.{}.encoder.value", i).into(),
+                    TensorRef::from_array_view((ek_shape, &batched_ev[i][..b * enc_beam_stride]))
+                        .map_err(|e| TranslationError::Ort(format!("Beam ev tensor error: {}", e)))?
+                        .into(),
+                ));
+            }
+
+            let step_outputs = sessions
+                .decoder_past
+                .run(past_inputs)
+                .map_err(|e| TranslationError::Ort(format!("Beam decoder step error: {}", e)))?;
+
+            let (_ls, logits_slice) = step_outputs["logits"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| TranslationError::Ort(format!("Beam extract logits error: {}", e)))?;
+
+            // Gather top candidates per active beam
+            let mut all_candidates: Vec<(f32, usize, u32)> = Vec::with_capacity(b * num_beams * 2);
+            for beam_idx in 0..b {
+                let row_start = beam_idx * Self::VOCAB_SIZE;
+                let row_logits = &logits_slice[row_start..row_start + Self::VOCAB_SIZE];
+                let local_top = top_k_log_probs(
+                    row_logits,
+                    &active_tokens[beam_idx],
+                    &sessions.tokenizer,
+                    true,
+                    num_beams * 2,
+                );
+                for (tok_id, lp) in local_top {
+                    all_candidates.push((active_scores[beam_idx] + lp, beam_idx, tok_id));
+                }
+            }
+
+            all_candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            let mut next_tokens: Vec<Vec<u32>> = Vec::with_capacity(num_beams);
+            let mut next_scores: Vec<f32> = Vec::with_capacity(num_beams);
+            let mut parent_indices: Vec<usize> = Vec::with_capacity(num_beams);
+
+            for (rank, &(score, beam_idx, tok_id)) in all_candidates.iter().enumerate() {
+                if tok_id == Self::EOS_TOKEN as u32 {
+                    // Only treat EOS as a completed hypothesis if it ranked within top 2*num_beams
+                    // (and actually among competitive beams: rank < num_beams * 2)
+                    if rank < num_beams * 2 {
+                        first_eos_step.get_or_insert(step);
+                        finished.push((active_tokens[beam_idx].clone(), score));
+                    }
+                    continue;
+                }
+                if next_tokens.len() < num_beams {
+                    let mut seq = active_tokens[beam_idx].clone();
+                    seq.push(tok_id);
+                    if let Some(trim_len) = detect_repeating_cycle(&seq) {
+                        seq.truncate(trim_len);
+                        finished.push((seq, score - 5.0));
+                        hit_cycle_guard = true;
+                        continue;
+                    }
+                    next_tokens.push(seq);
+                    next_scores.push(score);
+                    parent_indices.push(beam_idx);
+                }
+                if next_tokens.len() >= num_beams && finished.len() >= num_beams {
+                    break;
+                }
+            }
+
+            let best_finished_raw = finished
+                .iter()
+                .map(|f| f.1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let best_active_raw = next_scores.first().copied().unwrap_or(f32::NEG_INFINITY);
+            let eos_plateau_reached = first_eos_step.is_some_and(|s0| {
+                step.saturating_sub(s0) >= 3
+                    || (step.saturating_sub(s0) >= 2 && best_active_raw <= best_finished_raw)
+            });
+
+            if finished.len() >= num_beams || eos_plateau_reached || next_tokens.is_empty() {
+                break;
+            }
+
+            // Reorder present decoder KV cache according to selected parent_indices
+            let new_dec_len = past_dec_len + 1;
+            let dec_beam_stride = dec_kv_dims[1] * new_dec_len * dec_kv_dims[3];
+            let b_next = parent_indices.len();
+
+            for i in 0..Self::NUM_LAYERS {
+                let (_dk_s, dk_data) = step_outputs[format!("present.{}.decoder.key", i).as_str()]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| TranslationError::Ort(format!("Beam extract next dk error: {}", e)))?;
+                let (_dv_s, dv_data) = step_outputs[format!("present.{}.decoder.value", i).as_str()]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| TranslationError::Ort(format!("Beam extract next dv error: {}", e)))?;
+
+                let mut next_dk = Vec::with_capacity(b_next * dec_beam_stride);
+                let mut next_dv = Vec::with_capacity(b_next * dec_beam_stride);
+                for &p_idx in &parent_indices {
+                    let start = p_idx * dec_beam_stride;
+                    next_dk.extend_from_slice(&dk_data[start..start + dec_beam_stride]);
+                    next_dv.extend_from_slice(&dv_data[start..start + dec_beam_stride]);
+                }
+                batched_dk[i] = next_dk;
+                batched_dv[i] = next_dv;
+            }
+
+            past_dec_len = new_dec_len;
+            active_tokens = next_tokens;
+            active_scores = next_scores;
+        }
+
+        // Choose best beam using GNMT length normalization ((5 + len)/6)^alpha so
+        // short greetings aren't chopped and long rambling paths cannot outscore crisp outputs.
+        let best_tokens = if !finished.is_empty() {
+            finished.sort_by(|a, b| {
+                let sa = a.1 / ((5.0 + a.0.len().max(1) as f32) / 6.0).powf(Self::LENGTH_PENALTY);
+                let sb = b.1 / ((5.0 + b.0.len().max(1) as f32) / 6.0).powf(Self::LENGTH_PENALTY);
+                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            finished[0].0.clone()
+        } else if !active_tokens.is_empty() {
+            active_tokens[0].clone()
+        } else {
+            Vec::new()
+        };
+
+        let decoded = sessions
+            .tokenizer
+            .decode(&best_tokens, true)
+            .map_err(|e| TranslationError::Tokenizer(format!("Tokenizer decode error: {}", e)))?;
+
+        Ok(DecodedPass {
+            text: tidy_decoded_quotes(decoded.trim()),
+            stopped_by_eos: !finished.is_empty(),
+            hit_cycle_guard,
+        })
+    }
+
+    /// Dispatches decoding through batched beam search (when `num_beams > 1`) or greedy.
+    fn decode_best(
+        sessions: &mut OpusSessions,
+        input_text: &str,
+        num_beams: usize,
+        max_tokens_opt: Option<usize>,
+    ) -> Result<DecodedPass, TranslationError> {
+        if num_beams <= 1 {
+            Self::decode_raw(sessions, input_text, max_tokens_opt)
+        } else {
+            Self::decode_beam(sessions, input_text, num_beams, max_tokens_opt)
+        }
+    }
+
+    /// Runs encoder + autoregressive KV-cached decoding with repetition, cycle,
+    /// bad-word, and proportional max-length safeguards.
+    fn decode_raw(
+        sessions: &mut OpusSessions,
+        input_text: &str,
+        max_tokens_opt: Option<usize>,
+    ) -> Result<DecodedPass, TranslationError> {
+        let encoding = sessions
+            .tokenizer
+            .encode(input_text, true)
+            .map_err(|e| TranslationError::Tokenizer(format!("Tokenizer encode error: {}", e)))?;
+
+        let input_ids_vec: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
+        let seq_len = input_ids_vec.len();
+        if seq_len == 0 {
+            return Ok(DecodedPass {
+                text: String::new(),
+                stopped_by_eos: true,
+                hit_cycle_guard: false,
+            });
+        }
+        let attention_mask_vec: Vec<i64> = vec![1i64; seq_len];
+
+        // Encoder forward pass
+        let encoder_inputs = ort::inputs![
+            "input_ids" => TensorRef::from_array_view(([1, seq_len], input_ids_vec.as_slice()))
+                .map_err(|e| TranslationError::Ort(format!("Encoder input tensor error: {}", e)))?,
+            "attention_mask" => TensorRef::from_array_view(([1, seq_len], attention_mask_vec.as_slice()))
+                .map_err(|e| TranslationError::Ort(format!("Encoder mask tensor error: {}", e)))?,
+        ];
+        let encoder_outputs = sessions
+            .encoder
+            .run(encoder_inputs)
+            .map_err(|e| TranslationError::Ort(format!("Encoder inference error: {}", e)))?;
+
+        let (hidden_shape, hidden_data) = encoder_outputs["last_hidden_state"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| TranslationError::Ort(format!("Failed to extract hidden states: {}", e)))?;
+        let enc_hidden_shape = hidden_shape.clone();
+        let enc_hidden_vec = hidden_data.to_vec();
+        drop(encoder_outputs);
+
+        // Decoder Step 0 (Prefill)
         let dec_step0_input_ids = [Self::DECODER_START_TOKEN];
         let step0_inputs = ort::inputs![
             "encoder_attention_mask" => TensorRef::from_array_view(([1, seq_len], attention_mask_vec.as_slice()))
@@ -324,31 +663,19 @@ impl TranslationEngine for OpusMtEngine {
             .map_err(|e| TranslationError::Ort(format!("Failed to extract step 0 logits: {}", e)))?;
         let last_token_logits = &logits_slice[logits_slice.len() - Self::VOCAB_SIZE..];
 
-        let mut best_id = 0;
-        let mut best_val = f32::NEG_INFINITY;
-        for (id, &val) in last_token_logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = id;
-            }
-        }
-
-        let mut generated_tokens = Vec::new();
+        let best_id = select_next_token(last_token_logits, &[], &sessions.tokenizer);
         let next_token_id = best_id as i64;
         if next_token_id == Self::EOS_TOKEN {
-            return Ok(TranslationResult {
-                original_text: text.to_string(),
-                normalized_text,
-                translated_text: String::new(),
-                model_name: model_name.to_string(),
-                latency_ms: start_time.elapsed().as_millis() as u64,
-                cached: false,
-                idioms_detected,
+            return Ok(DecodedPass {
+                text: String::new(),
+                stopped_by_eos: true,
+                hit_cycle_guard: false,
             });
         }
-        generated_tokens.push(best_id as u32);
 
-        // Store past encoder keys/values
+        let mut generated_tokens = vec![best_id as u32];
+
+        // Store past encoder and decoder keys/values
         let mut past_keys_encoder: Vec<(Shape, Vec<f32>)> = Vec::with_capacity(Self::NUM_LAYERS);
         let mut past_values_encoder: Vec<(Shape, Vec<f32>)> = Vec::with_capacity(Self::NUM_LAYERS);
         let mut past_keys_decoder: Vec<(Shape, Vec<f32>)> = Vec::with_capacity(Self::NUM_LAYERS);
@@ -373,12 +700,19 @@ impl TranslationEngine for OpusMtEngine {
             past_keys_decoder.push((dk_shape.clone(), dk_data.to_vec()));
             past_values_decoder.push((dv_shape.clone(), dv_data.to_vec()));
         }
+        drop(step0_outputs);
 
         let mut current_token_id = next_token_id;
-        let max_tokens = options.max_tokens.unwrap_or(128);
+        // Cap max steps proportionally to input token length so short inputs never burn 128 steps.
+        let requested_max = max_tokens_opt.unwrap_or(128).clamp(4, 256);
+        let proportional_cap = (seq_len.saturating_mul(4) + 8).max(16);
+        let max_steps = requested_max.min(proportional_cap);
 
-        // 7. Autoregressive Loop with decoder_with_past (steps 1..max_tokens)
-        for _step in 1..max_tokens {
+        let mut stopped_by_eos = false;
+        let mut hit_cycle_guard = false;
+
+        // Autoregressive Loop with decoder_with_past (steps 1..max_steps)
+        for _step in 1..max_steps {
             let dec_input_ids = [current_token_id];
             let mut past_inputs = ort::inputs![
                 "encoder_attention_mask" => TensorRef::from_array_view(([1, seq_len], attention_mask_vec.as_slice()))
@@ -424,21 +758,20 @@ impl TranslationEngine for OpusMtEngine {
                 .map_err(|e| TranslationError::Ort(format!("Extract step logits error: {}", e)))?;
             let last_token_logits = &logits_slice[logits_slice.len() - Self::VOCAB_SIZE..];
 
-            let mut best_id = 0;
-            let mut best_val = f32::NEG_INFINITY;
-            for (id, &val) in last_token_logits.iter().enumerate() {
-                if val > best_val {
-                    best_val = val;
-                    best_id = id;
-                }
-            }
-
+            let best_id = select_next_token(last_token_logits, &generated_tokens, &sessions.tokenizer);
             let next_token_id = best_id as i64;
             if next_token_id == Self::EOS_TOKEN {
+                stopped_by_eos = true;
                 break;
             }
 
             generated_tokens.push(best_id as u32);
+            if let Some(trim_len) = detect_repeating_cycle(&generated_tokens) {
+                generated_tokens.truncate(trim_len);
+                hit_cycle_guard = true;
+                break;
+            }
+
             current_token_id = next_token_id;
 
             // Update decoder KV cache
@@ -460,10 +793,1184 @@ impl TranslationEngine for OpusMtEngine {
             .decode(&generated_tokens, true)
             .map_err(|e| TranslationError::Tokenizer(format!("Tokenizer decode error: {}", e)))?;
 
-        let translated_text = decoded.trim().to_string();
+        Ok(DecodedPass {
+            text: tidy_decoded_quotes(decoded.trim()),
+            stopped_by_eos,
+            hit_cycle_guard,
+        })
+    }
+
+    /// Translates conditioned input text, handling quotes, acronyms, multi-sentence
+    /// splitting, unpunctuated ASR run-on clauses, single words, and fallback recovery.
+    fn translate_conditioned(
+        sessions: &mut OpusSessions,
+        normalized_text: &str,
+        num_beams: usize,
+        max_tokens_opt: Option<usize>,
+    ) -> Result<String, TranslationError> {
+        let (outer_quotes, core) = unwrap_outer_quotes(normalized_text);
+        if core.is_empty() {
+            return Ok(normalized_text.to_string());
+        }
+
+        // Preserve non-lexical numbers/symbols and all-caps acronyms (e.g., "IELTS", "UK", "CPU")
+        // rather than letting OPUS-MT hallucinate acronyms into random words.
+        if is_literal_or_acronym(core) {
+            return Ok(rewrap_outer_quotes(core, outer_quotes));
+        }
+
+        let segments = split_translation_segments(core);
+        if segments.len() > 1 {
+            let mut translated_parts = Vec::with_capacity(segments.len());
+            for seg in segments {
+                let part = Self::translate_single_segment(sessions, &seg, num_beams, max_tokens_opt)?;
+                if !part.trim().is_empty() {
+                    translated_parts.push(part);
+                }
+            }
+            let joined = translated_parts.join(" ");
+            let final_core = if joined.trim().is_empty() {
+                core.to_string()
+            } else {
+                joined
+            };
+            return Ok(rewrap_outer_quotes(&final_core, outer_quotes));
+        }
+
+        let single_seg = segments.into_iter().next().unwrap_or_else(|| core.to_string());
+        let translated_core =
+            Self::translate_single_segment(sessions, &single_seg, num_beams, max_tokens_opt)?;
+
+        let final_core = if translated_core.trim().is_empty() {
+            core.to_string()
+        } else {
+            translated_core
+        };
+
+        Ok(rewrap_outer_quotes(&final_core, outer_quotes))
+    }
+
+    fn translate_single_segment(
+        sessions: &mut OpusSessions,
+        core: &str,
+        num_beams: usize,
+        max_tokens_opt: Option<usize>,
+    ) -> Result<String, TranslationError> {
+        let word_count = core.split_whitespace().count();
+        let has_terminal_punct = ends_with_sentence_punct(core);
+
+        if word_count == 1 {
+            translate_single_word(sessions, core, num_beams, max_tokens_opt)
+        } else if word_count <= 4 && !has_terminal_punct {
+            translate_short_fragment(sessions, core, word_count, num_beams, max_tokens_opt)
+        } else {
+            let conditioned = prepare_sentence_for_tokenizer(core);
+            // Adaptive beam search: keep fast greedy (~1s) on multi-word sentences (>= 5 words)
+            // where beam=4 adds 6x latency for near-identical results, reserving multi-beam for
+            // short <= 4 word greetings/phrases or degenerate greedy outputs.
+            let primary_beams = if word_count <= 4 { num_beams } else { 1 };
+            let pass = Self::decode_best(sessions, &conditioned, primary_beams, max_tokens_opt)?;
+            if is_degenerate_output(&pass, word_count <= 5) {
+                if word_count <= 5 {
+                    translate_with_carrier(sessions, core, num_beams, max_tokens_opt)
+                } else if primary_beams == 1 && num_beams > 1 {
+                    let retry = Self::decode_best(
+                        sessions,
+                        &conditioned,
+                        num_beams.min(2),
+                        max_tokens_opt,
+                    )?;
+                    Ok(if is_degenerate_output(&retry, false) {
+                        pass.text
+                    } else {
+                        retry.text
+                    })
+                } else {
+                    Ok(pass.text)
+                }
+            } else {
+                Ok(pass.text)
+            }
+        }
+    }
+}
+
+/// Applies bad-word suppression, consecutive repeat blocking, 3-gram blocking,
+/// and windowed repetition penalty, then computes exact top-K log-probabilities
+/// in O(V) without allocating or sorting the full 53k vocabulary.
+fn top_k_log_probs(
+    logits: &[f32],
+    generated: &[u32],
+    tokenizer: &Tokenizer,
+    allow_eos: bool,
+    k: usize,
+) -> Vec<(u32, f32)> {
+    let last_tok = generated.last().copied();
+    let mut banned_3gram: Vec<u32> = Vec::new();
+    if generated.len() >= 2 {
+        let tail = &generated[generated.len() - 2..];
+        for win in generated.windows(3) {
+            if win[0] == tail[0] && win[1] == tail[1] {
+                banned_3gram.push(win[2]);
+            }
+        }
+    }
+
+    let recent_start = generated.len().saturating_sub(OpusMtEngine::REPETITION_WINDOW);
+    let recent = &generated[recent_start..];
+
+    let mut raw_max = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > raw_max {
+            raw_max = v;
+        }
+    }
+    if !raw_max.is_finite() {
+        return Vec::new();
+    }
+
+    // Collect candidates within 24 nats of raw_max (exp(-24) ≈ 3.8e-11),
+    // which yields ~5..80 tokens while avoiding 53,685 exp() calls and full-vocab sort.
+    let collect_candidates = |threshold: f32| -> (f32, Vec<(u32, f32)>) {
+        let mut adj_max = f32::NEG_INFINITY;
+        let mut cands: Vec<(u32, f32)> = Vec::with_capacity(64);
+        for (id, &val) in logits.iter().enumerate() {
+            if val < threshold {
+                continue;
+            }
+            if id == OpusMtEngine::PAD_TOKEN || id == OpusMtEngine::UNK_TOKEN {
+                continue;
+            }
+            if !allow_eos && id == OpusMtEngine::EOS_TOKEN as usize {
+                continue;
+            }
+            let uid = id as u32;
+            if last_tok == Some(uid) && !is_digit_token(tokenizer, uid) {
+                continue;
+            }
+            if banned_3gram.contains(&uid) {
+                continue;
+            }
+
+            let mut score = val;
+            if id != OpusMtEngine::EOS_TOKEN as usize
+                && !is_punctuation_token(tokenizer, uid)
+                && recent.contains(&uid)
+            {
+                score = if score > 0.0 {
+                    score / OpusMtEngine::REPETITION_PENALTY
+                } else {
+                    score * OpusMtEngine::REPETITION_PENALTY
+                };
+            }
+            if score > adj_max {
+                adj_max = score;
+            }
+            cands.push((uid, score));
+        }
+        (adj_max, cands)
+    };
+
+    let (mut adj_max, mut cands) = collect_candidates(raw_max - 24.0);
+    if cands.len() < k {
+        (adj_max, cands) = collect_candidates(f32::NEG_INFINITY);
+    }
+    if !adj_max.is_finite() || cands.is_empty() {
+        return Vec::new();
+    }
+
+    let sum_exp: f32 = cands.iter().map(|&(_, s)| (s - adj_max).exp()).sum();
+    let log_z = adj_max + sum_exp.ln();
+
+    for item in &mut cands {
+        item.1 -= log_z;
+    }
+    cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    cands.truncate(k);
+    cands
+}
+
+/// Selects the next token ID from logits while enforcing `bad_words_ids` (`<pad>`, `<unk>`),
+/// suppressing immediate token repetitions (except pure ASCII digits), blocking repeated 3-grams,
+/// and applying a mild windowed repetition penalty.
+fn select_next_token(logits: &[f32], generated: &[u32], tokenizer: &Tokenizer) -> usize {
+    let last_tok = generated.last().copied();
+    let mut banned_3gram: Vec<u32> = Vec::new();
+    if generated.len() >= 2 {
+        let tail = &generated[generated.len() - 2..];
+        for win in generated.windows(3) {
+            if win[0] == tail[0] && win[1] == tail[1] {
+                banned_3gram.push(win[2]);
+            }
+        }
+    }
+
+    let recent_start = generated.len().saturating_sub(OpusMtEngine::REPETITION_WINDOW);
+    let recent = &generated[recent_start..];
+
+    let mut best_id = 0usize;
+    let mut best_score = f32::NEG_INFINITY;
+
+    for (id, &val) in logits.iter().enumerate() {
+        if id == OpusMtEngine::PAD_TOKEN || id == OpusMtEngine::UNK_TOKEN {
+            continue;
+        }
+        let uid = id as u32;
+
+        if last_tok == Some(uid) && !is_digit_token(tokenizer, uid) {
+            continue;
+        }
+        if banned_3gram.contains(&uid) {
+            continue;
+        }
+
+        let mut score = val;
+        if id != OpusMtEngine::EOS_TOKEN as usize
+            && !is_punctuation_token(tokenizer, uid)
+            && recent.contains(&uid)
+        {
+            score = if score > 0.0 {
+                score / OpusMtEngine::REPETITION_PENALTY
+            } else {
+                score * OpusMtEngine::REPETITION_PENALTY
+            };
+        }
+
+        if score > best_score {
+            best_score = score;
+            best_id = id;
+        }
+    }
+
+    best_id
+}
+
+fn is_digit_token(tokenizer: &Tokenizer, id: u32) -> bool {
+    tokenizer
+        .id_to_token(id)
+        .map(|tok| {
+            let clean = tok.trim_start_matches('\u{2581}');
+            !clean.is_empty() && clean.chars().all(|c| c.is_ascii_digit())
+        })
+        .unwrap_or(false)
+}
+
+fn is_punctuation_token(tokenizer: &Tokenizer, id: u32) -> bool {
+    tokenizer
+        .id_to_token(id)
+        .map(|tok| {
+            let clean = tok.trim_start_matches('\u{2581}');
+            !clean.is_empty() && clean.chars().all(|c| c.is_ascii_punctuation())
+        })
+        .unwrap_or(false)
+}
+
+/// Detects repeating 2-token or 3-token cycles at the tail of `tokens` and returns
+/// the truncated length keeping only the first occurrence if a cycle is detected.
+pub(crate) fn detect_repeating_cycle(tokens: &[u32]) -> Option<usize> {
+    let len = tokens.len();
+    for period in [2usize, 3, 4] {
+        if len >= period * 3
+            && tokens[len - period..len] == tokens[len - 2 * period..len - period]
+            && tokens[len - 2 * period..len - period] == tokens[len - 3 * period..len - 2 * period]
+        {
+            return Some(len - 2 * period);
+        }
+    }
+    None
+}
+
+fn is_degenerate_output(pass: &DecodedPass, require_eos: bool) -> bool {
+    let text = pass.text.trim();
+    if text.is_empty() || pass.hit_cycle_guard || (require_eos && !pass.stopped_by_eos) {
+        return true;
+    }
+    let has_alpha = text.chars().any(|c| c.is_alphabetic());
+    if !has_alpha {
+        return true;
+    }
+    // Symbol spam check (e.g., "# ♪", "& % @")
+    let symbol_count = text
+        .chars()
+        .filter(|c| matches!(c, '#' | '@' | '%' | '&' | '♪' | '♫' | '_'))
+        .count();
+    symbol_count >= 2 && symbol_count * 3 >= text.chars().count()
+}
+
+pub(crate) fn unwrap_outer_quotes(text: &str) -> (Option<(char, char)>, &str) {
+    let trimmed = text.trim();
+    let pairs = [('"', '"'), ('\'', '\''), ('\u{201C}', '\u{201D}'), ('\u{2018}', '\u{2019}')];
+    for &(open, close) in &pairs {
+        if let Some(rest) = trimmed.strip_prefix(open) {
+            if let Some(inner) = rest.strip_suffix(close) {
+                let inner_trimmed = inner.trim();
+                // Guard against mismatched nested quotes like `"a" and "b"`
+                if !inner_trimmed.contains(open) && !inner_trimmed.contains(close) {
+                    return (Some((open, close)), inner_trimmed);
+                }
+            }
+        }
+    }
+    (None, trimmed)
+}
+
+fn rewrap_outer_quotes(text: &str, outer: Option<(char, char)>) -> String {
+    match outer {
+        Some((open, close)) => format!("{}{}{}", open, text, close),
+        None => text.to_string(),
+    }
+}
+
+/// Inserts spaces around inline double quotes so `WhitespaceSplit` + `Metaspace`
+/// tokenizes quoted words using standard `▁word` entries rather than shattering them.
+pub(crate) fn space_inline_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        let is_double_quote = matches!(ch, '"' | '\u{201C}' | '\u{201D}');
+        if is_double_quote {
+            if idx > 0 && !chars[idx - 1].is_whitespace() {
+                out.push(' ');
+            }
+            out.push('"');
+            if idx + 1 < chars.len() && !chars[idx + 1].is_whitespace() {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cleans extra spaces inside quotation marks introduced during tokenizer conditioning.
+pub(crate) fn tidy_decoded_quotes(text: &str) -> String {
+    let mut result = text.to_string();
+    for &(open, close) in &[('"', '"'), ('\u{201C}', '\u{201D}')] {
+        // Normalize `" word "` -> `"word"` when paired around a span
+        let mut out = String::with_capacity(result.len());
+        let chars: Vec<char> = result.chars().collect();
+        let mut inside = false;
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch == open && !inside {
+                inside = true;
+                out.push(ch);
+                while i + 1 < chars.len() && chars[i + 1] == ' ' {
+                    i += 1;
+                }
+            } else if ch == close && inside {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                inside = false;
+                out.push(ch);
+            } else {
+                out.push(ch);
+            }
+            i += 1;
+        }
+        result = out;
+    }
+    result.trim().to_string()
+}
+
+pub(crate) fn is_literal_or_acronym(core: &str) -> bool {
+    if !core.chars().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    if core.split_whitespace().count() != 1 {
+        return false;
+    }
+    let clean = core.trim_matches(|c: char| !c.is_alphanumeric());
+    if clean.len() < 2 {
+        return false;
+    }
+    let all_upper_alnum = clean
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && clean.chars().any(|c| c.is_ascii_uppercase());
+    if !all_upper_alnum {
+        return false;
+    }
+    const SHOUT_WORDS: &[&str] = &[
+        "OK", "NO", "YES", "HI", "BYE", "STOP", "HELP", "HELLO", "THANKS", "SORRY", "PLEASE",
+        "GO", "RUN", "EAT", "WALK", "TALK", "READ", "BOOK", "WORK", "PLAY", "GOOD",
+    ];
+    !SHOUT_WORDS.contains(&clean)
+}
+
+fn ends_with_sentence_punct(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?')
+}
+
+fn capitalize_first_ascii(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) if first.is_ascii_lowercase() => {
+            format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+        }
+        Some(first) => format!("{}{}", first, chars.as_str()),
+    }
+}
+
+fn lowercase_first_ascii(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) if first.is_ascii_uppercase() => {
+            format!("{}{}", first.to_ascii_lowercase(), chars.as_str())
+        }
+        Some(first) => format!("{}{}", first, chars.as_str()),
+    }
+}
+
+fn expand_short_contractions(text: &str) -> String {
+    const CONTRACTIONS: &[(&str, &str)] = &[
+        ("i'm", "I am"),
+        ("you're", "you are"),
+        ("we're", "we are"),
+        ("they're", "they are"),
+        ("don't", "do not"),
+        ("doesn't", "does not"),
+        ("didn't", "did not"),
+        ("can't", "cannot"),
+        ("won't", "will not"),
+        ("isn't", "is not"),
+        ("aren't", "are not"),
+    ];
+
+    let mut out = Vec::new();
+    for raw in text.split_whitespace() {
+        let trimmed_end = raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'));
+        let suffix = &raw[trimmed_end.len()..];
+        let lower = trimmed_end.to_ascii_lowercase();
+        if let Some((_, expanded)) = CONTRACTIONS.iter().find(|&&(k, _)| k == lower) {
+            let cased = if trimmed_end
+                .chars()
+                .next()
+                .map_or(false, |c| c.is_ascii_uppercase())
+            {
+                capitalize_first_ascii(expanded)
+            } else {
+                (*expanded).to_string()
+            };
+            out.push(format!("{}{}", cased, suffix));
+        } else {
+            out.push(raw.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+fn prepare_sentence_for_tokenizer(text: &str) -> String {
+    let spaced = space_inline_quotes(text);
+    capitalize_first_ascii(&spaced)
+}
+
+fn is_standalone_interjection(word_lower: &str) -> bool {
+    matches!(
+        word_lower,
+        "hello"
+            | "hi"
+            | "hey"
+            | "bye"
+            | "goodbye"
+            | "yes"
+            | "no"
+            | "thanks"
+            | "sorry"
+            | "please"
+            | "okay"
+            | "ok"
+            | "great"
+            | "sure"
+            | "fine"
+    )
+}
+
+fn looks_like_clause_or_greeting(phrase_lower: &str) -> bool {
+    const CLAUSE_STARTERS: &[&str] = &[
+        "i ", "you ", "he ", "she ", "it ", "we ", "they ", "there ", "this ", "that ",
+        "these ", "those ", "what ", "who ", "where ", "when ", "why ", "how ", "please ",
+        "let ", "come on", "hi ", "hello ", "hey ", "good morning", "good afternoon",
+        "good evening", "good night", "thank you", "hello world",
+    ];
+    CLAUSE_STARTERS.iter().any(|&p| phrase_lower.starts_with(p))
+}
+
+fn translate_single_word(
+    sessions: &mut OpusSessions,
+    core: &str,
+    num_beams: usize,
+    max_tokens_opt: Option<usize>,
+) -> Result<String, TranslationError> {
+    let had_period = core.ends_with('.');
+    let had_excl = core.ends_with('!');
+    let had_q = core.ends_with('?');
+    let clean = core.trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'));
+    if clean.is_empty() {
+        return Ok(core.to_string());
+    }
+
+    let lower = clean.to_ascii_lowercase();
+    if is_standalone_interjection(&lower) {
+        let punct = if had_q { "?" } else { "!" };
+        let prompt = format!("{}{}", capitalize_first_ascii(&lower), punct);
+        let pass = OpusMtEngine::decode_best(sessions, &prompt, num_beams, max_tokens_opt)?;
+        if !is_degenerate_output(&pass, true) {
+            let mut res = pass.text;
+            if !had_excl && !had_q {
+                res = res.trim_end_matches(|c: char| matches!(c, '!' | '.')).to_string();
+                if had_period && !res.is_empty() {
+                    res.push('.');
+                }
+            }
+            return Ok(match_initial_case(clean, &res));
+        }
+    }
+
+    let mut translated = translate_with_carrier(sessions, &lower, num_beams, max_tokens_opt)?;
+    if had_period && !translated.ends_with('.') {
+        translated.push('.');
+    } else if had_excl && !translated.ends_with('!') {
+        translated.push('!');
+    } else if had_q && !translated.ends_with('?') {
+        translated.push('?');
+    }
+    Ok(match_initial_case(clean, &translated))
+}
+
+fn translate_short_fragment(
+    sessions: &mut OpusSessions,
+    core: &str,
+    word_count: usize,
+    num_beams: usize,
+    max_tokens_opt: Option<usize>,
+) -> Result<String, TranslationError> {
+    let expanded = expand_short_contractions(core);
+    let lower = expanded.to_ascii_lowercase();
+
+    if word_count >= 4 || looks_like_clause_or_greeting(&lower) {
+        let prompt = format!("{}.", prepare_sentence_for_tokenizer(&expanded));
+        let pass = OpusMtEngine::decode_best(sessions, &prompt, num_beams, max_tokens_opt)?;
+        if !is_degenerate_output(&pass, true) {
+            let stripped = pass.text.trim_end_matches('.').trim().to_string();
+            if !stripped.is_empty() {
+                return Ok(stripped);
+            }
+        }
+    }
+
+    translate_with_carrier(
+        sessions,
+        &lowercase_first_ascii(&expanded),
+        num_beams,
+        max_tokens_opt,
+    )
+}
+
+/// Wraps isolated words and short non-clause phrases in neutral sentence carriers
+/// (`"For example, {x}."` -> `"It means {x}."` -> `"It is about {x}."` -> direct fallback),
+/// using fast greedy decoding primary with beam fallback and rejecting placeholder/acronyms.
+fn translate_with_carrier(
+    sessions: &mut OpusSessions,
+    fragment: &str,
+    num_beams: usize,
+    max_tokens_opt: Option<usize>,
+) -> Result<String, TranslationError> {
+    let clean_fragment = space_inline_quotes(
+        fragment.trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':')),
+    );
+    let beam_fallback = num_beams.clamp(1, 2);
+
+    const EX_PREFIXES: &[&str] = &[
+        "ví dụ như là",
+        "ví dụ như",
+        "ví dụ",
+        "chẳng hạn như là",
+        "chẳng hạn như",
+        "chẳng hạn",
+        "như là",
+    ];
+
+    let ex_prompt = format!("For example, {}.", clean_fragment);
+    let ex_pass = OpusMtEngine::decode_best(sessions, &ex_prompt, 1, max_tokens_opt)?;
+    if !is_degenerate_output(&ex_pass, true) {
+        if let Some(extracted) = strip_carrier_prefix(&ex_pass.text, EX_PREFIXES) {
+            let cleaned = strip_carrier_artifacts(&clean_fragment, &extracted);
+            if !is_suspicious_carrier_extraction(&clean_fragment, &cleaned) {
+                return Ok(cleaned);
+            }
+        }
+    }
+
+    const MEANS_PREFIXES: &[&str] = &[
+        "điều đó có nghĩa là",
+        "nó có nghĩa là",
+        "nó nghĩa là",
+        "có nghĩa là",
+        "nghĩa là",
+    ];
+
+    let means_prompt = format!("It means {}.", clean_fragment);
+    let means_pass = OpusMtEngine::decode_best(sessions, &means_prompt, 1, max_tokens_opt)?;
+    if !is_degenerate_output(&means_pass, true) {
+        if let Some(extracted) = strip_carrier_prefix(&means_pass.text, MEANS_PREFIXES) {
+            let cleaned = strip_carrier_artifacts(&clean_fragment, &extracted);
+            if !is_suspicious_carrier_extraction(&clean_fragment, &cleaned) {
+                return Ok(cleaned);
+            }
+        }
+    }
+
+    const ABOUT_PREFIXES: &[&str] = &[
+        "đó là về việc",
+        "mà là về việc",
+        "nó là về việc",
+        "đó là về",
+        "mà là về",
+        "nó là về",
+        "điều đó là về",
+    ];
+
+    let about_prompt = format!("It is about {}.", clean_fragment);
+    let about_pass = OpusMtEngine::decode_best(sessions, &about_prompt, 1, max_tokens_opt)?;
+    if !is_degenerate_output(&about_pass, true) {
+        if let Some(extracted) = strip_carrier_prefix(&about_pass.text, ABOUT_PREFIXES) {
+            let cleaned = strip_carrier_artifacts(&clean_fragment, &extracted);
+            if !is_suspicious_carrier_extraction(&clean_fragment, &cleaned) {
+                return Ok(cleaned);
+            }
+        }
+    }
+
+    // Direct beam fallback if all fast carrier passes were rejected or incomplete
+    let direct_pass =
+        OpusMtEngine::decode_best(sessions, &clean_fragment, beam_fallback, max_tokens_opt)?;
+    if !is_degenerate_output(&direct_pass, true) {
+        let cleaned = strip_carrier_artifacts(&clean_fragment, direct_pass.text.trim_end_matches('.').trim());
+        if !cleaned.is_empty() && !is_suspicious_carrier_extraction(&clean_fragment, &cleaned) {
+            return Ok(cleaned);
+        }
+    }
+
+    let fallback_prompt = format!("{}.", capitalize_first_ascii(&clean_fragment));
+    let fallback_pass =
+        OpusMtEngine::decode_best(sessions, &fallback_prompt, 1, max_tokens_opt)?;
+    Ok(strip_carrier_artifacts(
+        &clean_fragment,
+        fallback_pass.text.trim_end_matches('.').trim(),
+    ))
+}
+
+fn strip_carrier_artifacts(source_fragment: &str, candidate: &str) -> String {
+    let mut s = candidate.trim();
+    if !source_fragment.trim_start().starts_with(|c| matches!(c, '-' | '–' | '•')) {
+        s = s.trim_start_matches(|c: char| matches!(c, '-' | '–' | '•' | ' '));
+    }
+    let src_lower = source_fragment.trim().to_ascii_lowercase();
+    let is_imperative_src = src_lower.starts_with("please ")
+        || src_lower.starts_with("let's ")
+        || src_lower.starts_with("let ")
+        || src_lower.starts_with("don't ")
+        || src_lower.starts_with("do not ");
+    if !is_imperative_src {
+        let lower = s.to_lowercase();
+        if let Some(rest) = lower.strip_prefix("hãy ") {
+            let byte_offset = s.len() - rest.len();
+            let trimmed_rest = s[byte_offset..].trim();
+            if trimmed_rest.chars().any(|c| c.is_alphabetic()) {
+                return trimmed_rest.to_string();
+            }
+        }
+    }
+    s.to_string()
+}
+
+pub(crate) fn strip_carrier_prefix(decoded: &str, prefixes: &[&str]) -> Option<String> {
+    let trimmed = decoded.trim().trim_end_matches('.').trim();
+    let lower = trimmed.to_lowercase();
+    for &prefix in prefixes {
+        if lower.starts_with(prefix) {
+            let prefix_chars = prefix.chars().count();
+            let byte_end = trimmed
+                .char_indices()
+                .nth(prefix_chars)
+                .map(|(idx, _)| idx)
+                .unwrap_or(trimmed.len());
+            let after_prefix = &trimmed[byte_end..];
+            // Require a word/punctuation boundary immediately after the prefix so
+            // "ví dụ như" doesn't split "ví dụ như là" into "là".
+            let valid_boundary = after_prefix.is_empty()
+                || after_prefix.starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | ':'));
+            if !valid_boundary {
+                continue;
+            }
+            let rest = after_prefix
+                .trim_start_matches(|c: char| matches!(c, ',' | ':' | ' '))
+                .trim();
+            if !rest.is_empty() && rest.chars().any(|c| c.is_alphabetic()) {
+                return Some(tidy_decoded_quotes(rest));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn is_suspicious_carrier_extraction(source_fragment: &str, extracted: &str) -> bool {
+    let lower = extracted.trim().to_lowercase();
+    let src_lower = source_fragment.trim().to_lowercase();
+
+    // Generic deictic placeholders emitted when a carrier ignores the target slot
+    if matches!(
+        lower.as_str(),
+        "vậy" | "thế" | "như vậy" | "như thế" | "gì" | "đó" | "này" | "có thể" | "cái" | "về"
+            | "đây"
+    ) && !matches!(
+        src_lower.as_str(),
+        "so" | "that" | "this" | "what" | "maybe" | "here" | "about"
+    ) {
+        return true;
+    }
+
+    // Stray spurious quotes introduced by carrier when input had no quotes
+    if !source_fragment.contains('"') && extracted.contains('"') {
+        return true;
+    }
+
+    // Spurious all-caps acronyms (e.g., "NB", "ITS") not present in the input
+    let src_has_upper_acronym = source_fragment
+        .split_whitespace()
+        .any(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_uppercase()));
+    if !src_has_upper_acronym
+        && extracted.split_whitespace().any(|w| {
+            let clean = w.trim_matches(|c: char| !c.is_alphanumeric());
+            clean.len() >= 2
+                && clean.chars().all(|c| c.is_ascii_uppercase())
+                && !matches!(clean, "OK" | "TV" | "AI")
+        })
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Splits multi-sentence text on real sentence-ending punctuation (protecting abbreviations,
+/// decimals, and quoted spans) and segments long unpunctuated ASR run-on dialogues at clear
+/// question-tag or conversational turn boundaries so OPUS-MT never drops clauses.
+pub(crate) fn split_translation_segments(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // Stage 1: Split on real sentence-ending punctuation (. ! ?)
+    let mut punctuated_segments = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut in_quotes = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        }
+        current.push(ch);
+
+        if !in_quotes && matches!(ch, '.' | '!' | '?') {
+            // Keep consecutive punctuation together (e.g. "..." or "?!")
+            while i + 1 < chars.len() && matches!(chars[i + 1], '.' | '!' | '?') {
+                i += 1;
+                current.push(chars[i]);
+            }
+
+            let next_non_ws = chars[i + 1..].iter().find(|c| !c.is_whitespace()).copied();
+            let has_following_ws = i + 1 < chars.len() && chars[i + 1].is_whitespace();
+            let is_decimal = ch == '.'
+                && i > 0
+                && chars[i - 1].is_ascii_digit()
+                && i + 1 < chars.len()
+                && chars[i + 1].is_ascii_digit();
+
+            if has_following_ws
+                && !is_decimal
+                && next_non_ws.is_some()
+                && !(ch == '.' && ends_with_abbreviation(&current))
+            {
+                let seg = current.trim().to_string();
+                if !seg.is_empty() {
+                    punctuated_segments.push(seg);
+                }
+                current.clear();
+            }
+        }
+        i += 1;
+    }
+
+    let tail = current.trim().to_string();
+    if !tail.is_empty() {
+        punctuated_segments.push(tail);
+    }
+
+    // Stage 2: Split long unpunctuated ASR run-on segments at question tags & turn boundaries
+    let mut final_segments = Vec::new();
+    for seg in punctuated_segments {
+        if ends_with_sentence_punct(&seg) || seg.split_whitespace().count() < 7 {
+            final_segments.push(seg);
+        } else {
+            final_segments.extend(split_unpunctuated_runon(&seg));
+        }
+    }
+
+    if final_segments.is_empty() {
+        vec![trimmed.to_string()]
+    } else {
+        final_segments
+    }
+}
+
+fn ends_with_abbreviation(span: &str) -> bool {
+    let last_word = span.split_whitespace().last().unwrap_or("");
+    let lower = last_word.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "mr." | "mrs." | "ms." | "dr." | "prof." | "sr." | "jr." | "st." | "vs." | "etc."
+            | "e.g." | "i.e." | "a.m." | "p.m." | "u.s." | "u.k." | "no." | "fig."
+    ) {
+        return true;
+    }
+    // Single-letter initials (e.g. "J.")
+    let stem = last_word.trim_end_matches('.');
+    stem.len() == 1 && stem.chars().all(|c| c.is_ascii_uppercase())
+}
+
+fn split_unpunctuated_runon(segment: &str) -> Vec<String> {
+    const TAG_QUESTIONS: &[(&str, &str)] = &[
+        ("didn't", "we"),
+        ("didn't", "you"),
+        ("didn't", "they"),
+        ("didn't", "he"),
+        ("didn't", "she"),
+        ("isn't", "it"),
+        ("isn't", "he"),
+        ("isn't", "she"),
+        ("aren't", "you"),
+        ("aren't", "they"),
+        ("aren't", "we"),
+        ("don't", "you"),
+        ("don't", "we"),
+        ("don't", "they"),
+        ("doesn't", "it"),
+        ("won't", "you"),
+        ("can't", "we"),
+        ("can't", "you"),
+        ("wasn't", "it"),
+        ("weren't", "they"),
+        ("haven't", "you"),
+        ("hasn't", "it"),
+        ("wouldn't", "you"),
+        ("shouldn't", "we"),
+    ];
+
+    const CONTRACTED_PRONOUN_STARTERS: &[&str] = &[
+        "I'm", "I've", "I'll", "I'd", "We're", "We've", "We'll", "You're", "You've", "You'll",
+        "He's", "She's", "They're", "It's", "That's", "There's",
+    ];
+
+    const TURN_INTERJECTIONS: &[&str] = &[
+        "Hi", "Hello", "Hey", "Okay", "Ok", "Great", "Well", "Sure", "Fine", "Right", "Thanks",
+        "Sorry",
+    ];
+
+    const REACTION_INTERJECTIONS: &[&str] = &[
+        "Okay", "Ok", "Great", "Well", "Sure", "Fine", "Right", "Thanks", "Sorry",
+    ];
+
+    const PRONOUN_STARTERS: &[&str] = &["I", "We", "You", "They", "He", "She", "It"];
+
+    const CLAUSE_LINKER_PREV: &[&str] = &[
+        "that", "which", "who", "whom", "whose", "because", "when", "where", "while", "if",
+        "although", "though", "since", "before", "after", "until", "unless", "as", "so", "but",
+        "and", "or", "like", "than", "say", "said", "think", "thought", "know", "knew", "mean",
+        "hope", "wish", "sure", "glad", "sorry", "called", "named", "about", "from", "at", "in",
+        "on", "to", "for", "of", "with", "the", "a", "an", "my", "your", "his", "her", "our",
+        "their", "this", "that", "these", "those", "very", "too", "really", "pretty", "quite",
+        "feel", "look", "be", "is", "was", "are", "were", "sounds", "mr", "mrs", "ms", "dr",
+        "prof", "section", "part", "page", "test", "question", "questions",
+    ];
+
+    let words: Vec<&str> = segment.split_whitespace().collect();
+    if words.len() < 7 {
+        return vec![segment.to_string()];
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+
+    for (idx, &word) in words.iter().enumerate() {
+        let clean_word = word.trim_matches(|c: char| matches!(c, ',' | ';' | ':'));
+        let starts_upper = clean_word
+            .chars()
+            .next()
+            .map_or(false, |c| c.is_ascii_uppercase());
+
+        let mut split_before_here = false;
+        let mut finish_as_question = false;
+
+        if idx >= 2 && starts_upper && cur.len() == 1 {
+            let cur_clean = cur[0].trim_matches(|c: char| matches!(c, ',' | ';' | ':'));
+            if REACTION_INTERJECTIONS.contains(&cur_clean)
+                && (PRONOUN_STARTERS.contains(&clean_word)
+                    || CONTRACTED_PRONOUN_STARTERS.contains(&clean_word))
+            {
+                split_before_here = true;
+            }
+        } else if idx >= 2 && starts_upper && cur.len() >= 2 {
+            let prev_clean = cur[cur.len() - 1]
+                .trim_matches(|c: char| matches!(c, ',' | ';' | ':'))
+                .to_ascii_lowercase();
+            let prev2_clean = cur[cur.len() - 2]
+                .trim_matches(|c: char| matches!(c, ',' | ';' | ':'))
+                .to_ascii_lowercase();
+
+            // 1. After tag question ("... didn't we Come ...")
+            if TAG_QUESTIONS
+                .iter()
+                .any(|&(a, b)| prev2_clean == a && prev_clean == b)
+            {
+                split_before_here = true;
+                finish_as_question = true;
+            }
+            // 2. Immediately after an interjection ("... Great I ...")
+            else if TURN_INTERJECTIONS.iter().any(|&t| {
+                cur[cur.len() - 1].trim_matches(|c: char| matches!(c, ',' | ';' | ':')) == t
+            }) {
+                split_before_here = true;
+            }
+            // 3. Unambiguous pronoun-contraction turn boundary ("... Jim I'm ...")
+            else if CONTRACTED_PRONOUN_STARTERS.contains(&clean_word)
+                && !CLAUSE_LINKER_PREV.contains(&prev_clean.as_str())
+            {
+                split_before_here = true;
+            }
+            // 4. Standalone greeting/interjection mid-stream ("... room Hi ...", "... in Great I ...")
+            else if TURN_INTERJECTIONS.contains(&clean_word)
+                && (!CLAUSE_LINKER_PREV.contains(&prev_clean.as_str())
+                    || words
+                        .get(idx + 1)
+                        .map_or(false, |nxt| PRONOUN_STARTERS.contains(&nxt.trim_matches(',')) || CONTRACTED_PRONOUN_STARTERS.contains(&nxt.trim_matches(','))))
+            {
+                split_before_here = true;
+            }
+            // 5. Capitalized pronoun/imperative after a non-linker word ("... Peter We ...")
+            else if (PRONOUN_STARTERS.contains(&clean_word) || clean_word == "Come")
+                && !CLAUSE_LINKER_PREV.contains(&prev_clean.as_str())
+            {
+                split_before_here = true;
+            }
+        }
+
+        if split_before_here && !cur.is_empty() {
+            let mut text_chunk = cur.join(" ");
+            if !ends_with_sentence_punct(&text_chunk) {
+                text_chunk.push(if finish_as_question { '?' } else { '.' });
+            }
+            chunks.push(text_chunk);
+            cur.clear();
+        }
+
+        cur.push(word);
+    }
+
+    if !cur.is_empty() {
+        let mut last_chunk = cur.join(" ");
+        // If final chunk ends with a tag question (e.g. "didn't we"), terminate with '?'
+        if last_chunk.split_whitespace().count() >= 2 {
+            let lw: Vec<String> = last_chunk
+                .split_whitespace()
+                .map(|w| w.trim_matches(',').to_ascii_lowercase())
+                .collect();
+            let n = lw.len();
+            if TAG_QUESTIONS
+                .iter()
+                .any(|&(a, b)| lw[n - 2] == a && lw[n - 1] == b)
+                && !ends_with_sentence_punct(&last_chunk)
+            {
+                last_chunk.push('?');
+            }
+        }
+        chunks.push(last_chunk);
+    }
+
+    chunks
+}
+
+/// Returns true if a cached translation row should be invalidated and recomputed
+/// (e.g., stale pre-v2 entries from the broken decoder loop or empty/corrupted strings).
+pub(crate) fn is_stale_or_corrupted_cache(
+    normalized_text: &str,
+    cached: &CachedTranslation,
+) -> bool {
+    let trans = cached.translated_text.trim();
+    if trans.is_empty() && normalized_text.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
+
+    // Reject obvious symbol spam or repetition loops at any cache version
+    if has_cached_repetition_or_spam(trans) {
+        return true;
+    }
+
+    if cached.metadata.as_deref() == Some(OpusMtEngine::CACHE_SCHEMA_VERSION) {
+        return false;
+    }
+
+    // Any older explicit schema tag (e.g., "v2", "v1") is invalidated so stale
+    // pre-beam-search entries (such as v2 "hibernation" -> "\"NB\"") auto-refresh.
+    if cached.metadata.is_some() {
+        return true;
+    }
+
+    // Legacy unversioned entries (`metadata == None`): invalidate single-word and
+    // short unpunctuated fragments where the v1 engine suffered from collapse/loops,
+    // while preserving valid multi-word sentence cache entries for backwards compatibility.
+    let (_outer, core) = unwrap_outer_quotes(normalized_text);
+    let word_count = core.split_whitespace().count();
+    word_count <= 3 && !ends_with_sentence_punct(core)
+}
+
+fn has_cached_repetition_or_spam(text: &str) -> bool {
+    let symbol_count = text
+        .chars()
+        .filter(|c| matches!(c, '#' | '@' | '%' | '♪' | '♫' | '_'))
+        .count();
+    if symbol_count >= 2 && symbol_count * 3 >= text.chars().count() {
+        return true;
+    }
+
+    let tokens: Vec<String> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    if tokens.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]) {
+        return true;
+    }
+    for idx in 0..tokens.len().saturating_sub(3) {
+        if tokens[idx] == tokens[idx + 2] && tokens[idx + 1] == tokens[idx + 3] {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_initial_case(source: &str, target: &str) -> String {
+    let src_upper = source
+        .chars()
+        .next()
+        .map_or(false, |c| c.is_uppercase());
+    let mut chars = target.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) if src_upper => {
+            format!("{}{}", first.to_uppercase(), chars.as_str())
+        }
+        Some(first) => {
+            format!("{}{}", first.to_lowercase(), chars.as_str())
+        }
+    }
+}
+
+impl TranslationEngine for OpusMtEngine {
+    fn translate(
+        &self,
+        text: &str,
+        options: &TranslationOptions,
+    ) -> Result<TranslationResult, TranslationError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(TranslationResult {
+                original_text: text.to_string(),
+                normalized_text: String::new(),
+                translated_text: String::new(),
+                model_name: Self::DEFAULT_MODEL_NAME.to_string(),
+                latency_ms: 0,
+                cached: false,
+                idioms_detected: Vec::new(),
+            });
+        }
+
+        let start_time = Instant::now();
+        let model_name = options
+            .model
+            .as_deref()
+            .unwrap_or(Self::DEFAULT_MODEL_NAME);
+
+        // 1. Spoken reduction & idiom handling
+        let should_normalize = options.normalize_spoken_reductions.unwrap_or(true);
+        let should_adapt_idioms = options.adapt_ielts_idioms.unwrap_or(true);
+
+        let idioms_detected = self.normalizer.detect_idioms(trimmed);
+
+        let normalized_text = if should_adapt_idioms {
+            self.normalizer.adapt_for_translation(trimmed)
+        } else if should_normalize {
+            self.normalizer.normalize_spoken(trimmed)
+        } else {
+            trimmed.to_string()
+        };
+
+        let use_cache = options.use_cache.unwrap_or(true);
+        let cache_hash = Self::compute_cache_hash(&normalized_text, model_name);
+
+        // 2. Check SQLite persistent cache (invalidating legacy corrupted/short entries)
+        if use_cache {
+            if let Some(ref db) = self.database {
+                if let Ok(Some(cached)) = db.get_cached_translation(&cache_hash) {
+                    if !is_stale_or_corrupted_cache(&normalized_text, &cached) {
+                        return Ok(TranslationResult {
+                            original_text: text.to_string(),
+                            normalized_text,
+                            translated_text: cached.translated_text,
+                            model_name: model_name.to_string(),
+                            latency_ms: start_time.elapsed().as_millis() as u64,
+                            cached: true,
+                            idioms_detected,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Ensure ONNX sessions loaded
+        let threads = options.intra_threads.unwrap_or(self.intra_threads);
+        self.ensure_loaded(threads)?;
+
+        let mut guard = self.sessions.lock().map_err(|e| {
+            TranslationError::Internal(format!("Failed to acquire sessions lock: {}", e))
+        })?;
+        let sessions = guard.as_mut().ok_or_else(|| {
+            TranslationError::Internal("Sessions not initialized after ensure_loaded".to_string())
+        })?;
+
+        // 4. Conditioned neural translation (batched beam search + smart chunking)
+        let translated_text = Self::translate_conditioned(
+            sessions,
+            &normalized_text,
+            self.num_beams,
+            options.max_tokens,
+        )?;
         let latency_ms = start_time.elapsed().as_millis() as u64;
 
-        // 8. Write to SQLite cache
+        // 5. Write to SQLite cache (tagged with v3 schema marker)
         if use_cache {
             if let Some(ref db) = self.database {
                 let cached_entry = CachedTranslation {
@@ -471,7 +1978,7 @@ impl TranslationEngine for OpusMtEngine {
                     source_text: normalized_text.clone(),
                     translated_text: translated_text.clone(),
                     model_name: model_name.to_string(),
-                    metadata: None,
+                    metadata: Some(Self::CACHE_SCHEMA_VERSION.to_string()),
                     created_at: chrono::Utc::now().to_rfc3339(),
                 };
                 let _ = db.save_translation(&cached_entry);

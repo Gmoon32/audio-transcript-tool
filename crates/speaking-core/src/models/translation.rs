@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub struct TranslationOptions {
     /// Target model identifier (default: "opus-mt-en-vi-int8").
     pub model: Option<String>,
-    /// Number of intra-operator CPU threads (default: 1, max recommended: 2 for low-end hardware).
+    /// Number of intra-operator CPU threads (default: 2, clamped 1..=4).
     pub intra_threads: Option<usize>,
     /// Maximum generated tokens per sentence (default: 128).
     pub max_tokens: Option<usize>,
@@ -21,7 +21,7 @@ impl Default for TranslationOptions {
     fn default() -> Self {
         Self {
             model: Some("opus-mt-en-vi-int8".to_string()),
-            intra_threads: Some(1),
+            intra_threads: Some(2),
             max_tokens: Some(128),
             normalize_spoken_reductions: Some(true),
             adapt_ielts_idioms: Some(true),

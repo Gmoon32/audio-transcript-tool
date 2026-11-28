@@ -173,6 +173,7 @@ export function normalizeTimeline(raw: any): TimelineResponse {
                   startMs: Number(w.startMs ?? w.start_ms ?? 0),
                   endMs: Number(w.endMs ?? w.end_ms ?? 0),
                   confidence: Number(w.confidence ?? 1.0),
+                  punctuatedText: w.punctuatedText ?? w.punctuated_text ?? null,
                 }))
               : [],
           };
@@ -200,6 +201,7 @@ export function normalizeWordAtTime(raw: any): WordAtTimeResponse {
           endMs: Number(rawWord.endMs ?? rawWord.end_ms ?? 0),
           confidence: Number(rawWord.confidence ?? 1.0),
           status: String(rawWord.status ?? 'AcousticAligned'),
+          punctuatedText: rawWord.punctuatedText ?? rawWord.punctuated_text ?? null,
         }
       : null,
     currentSentence: rawSentence

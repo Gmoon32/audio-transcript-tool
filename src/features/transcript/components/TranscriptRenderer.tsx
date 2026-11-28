@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
+import React, { memo, useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import {
   FileText,
@@ -28,12 +28,6 @@ import { FullScriptView } from './FullScriptView';
 import { TimelineView } from './TimelineView';
 import { TranslationPopover } from '../../translation/components/TranslationPopover';
 import {
-  findActiveIndex,
-  findActiveSentenceIndex,
-  findTimeBoundary,
-  SENTENCE_HIGHLIGHT_TAIL_MS,
-} from '../utils/binarySearch';
-import {
   findScriptSearchMatches,
   findTimelineSearchMatches,
   stepSearchMatchIndex,
@@ -50,9 +44,12 @@ export interface TranscriptRendererProps {
   transcript?: Transcript | null;
   fullScript?: FullScriptResponse | null;
   timeline?: TimelineResponse | null;
-  playbackClock: PlaybackClock;
+  playbackClock?: PlaybackClock;
+  currentTimeMs?: number;
+  audioRef?: React.RefObject<HTMLAudioElement | null>;
   hasAudio?: boolean;
   isTranscribing?: boolean;
+  isPlaying?: boolean;
   onSeek: (timeMs: number) => void;
   onWordClick?: (word: Word | TimelineWordPayload) => void;
   sessionId?: string;
@@ -123,13 +120,16 @@ function generateExportContent(
   return { content: transcript.fullText, mimeType: 'text/plain' };
 }
 
-export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
+export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
   transcript: initialTranscript,
   fullScript: initialFullScript,
   timeline: initialTimeline,
-  playbackClock,
+  playbackClock: _playbackClock,
+  currentTimeMs = 0,
+  audioRef,
   hasAudio = false,
   isTranscribing = false,
+  isPlaying = false,
   onSeek,
   onWordClick,
   sessionId,
@@ -157,7 +157,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
   const [activeMatchIndex, setActiveMatchIndex] = useState<number>(-1);
   const [jumpTick, setJumpTick] = useState<number>(0);
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Contextual Translation Popover state
@@ -171,10 +170,11 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     left: number;
   } | null>(null);
 
-  // Export dropdown state
+  // Export dropdown & scroll container refs
   const [isExportOpen, setIsExportOpen] = useState<boolean>(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const exportRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   // React to prop changes
   useEffect(() => {
@@ -250,7 +250,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     };
   }, []);
 
-  // Efficient O(log N) Binary Search for active word
   const wordsList = useMemo(() => {
     if (transcriptData?.words && transcriptData.words.length > 0) {
       return transcriptData.words;
@@ -261,7 +260,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     return [];
   }, [transcriptData]);
 
-  // Efficient O(log N) Binary Search for active sentence
   const sentencesList = useMemo<(Sentence | FullScriptSentencePayload)[]>(() => {
     if (transcriptData?.sentences && transcriptData.sentences.length > 0) {
       return transcriptData.sentences;
@@ -272,44 +270,9 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     return [];
   }, [transcriptData, fullScriptData]);
 
-  // Efficient O(log N) Binary Search for active timeline block
   const timelineBlocks = useMemo(() => {
     return timelineData?.blocks || [];
   }, [timelineData]);
-
-  // Highlighting can only change at a word, sentence, or block boundary.
-  const highlightBoundaries = useMemo(() => {
-    const times = new Set<number>();
-    const addRange = ({ startMs, endMs }: { startMs: number; endMs: number }) => {
-      times.add(startMs);
-      times.add(endMs);
-    };
-    if (viewMode === 'timeline') {
-      for (const block of timelineBlocks) {
-        addRange(block);
-        block.words?.forEach(addRange);
-      }
-    } else {
-      wordsList.forEach(addRange);
-      for (const sentence of sentencesList) {
-        addRange(sentence);
-        times.add(sentence.endMs + SENTENCE_HIGHLIGHT_TAIL_MS);
-        if ('words' in sentence) sentence.words?.forEach(addRange);
-      }
-    }
-    return [...times].sort((a, b) => a - b);
-  }, [viewMode, timelineBlocks, wordsList, sentencesList]);
-
-  const getHighlightTime = useCallback(
-    () => findTimeBoundary(highlightBoundaries, playbackClock.getTimeMs()),
-    [highlightBoundaries, playbackClock],
-  );
-  const currentTimeMs = useSyncExternalStore(playbackClock.subscribe, getHighlightTime);
-  const activeWordIndex = viewMode === 'script' ? findActiveIndex(wordsList, currentTimeMs) : -1;
-  const activeSentenceIndex = viewMode === 'script'
-    ? findActiveSentenceIndex(sentencesList, currentTimeMs)
-    : -1;
-  const activeBlockIndex = viewMode === 'timeline' ? findActiveIndex(timelineBlocks, currentTimeMs) : -1;
 
   // Ordered search matches for the active transcript view
   const searchMatches = useMemo<SearchMatch[]>(() => {
@@ -439,13 +402,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
   }, [handleOpenTranslationPopover]);
 
   // Non-intrusive floating selection translate chip trigger
-  const handleTextSelection = useCallback((text: string) => {
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || !text || text.trim().length <= 1) {
-      setSelectionChip(null);
-      return;
-    }
-    const range = sel.getRangeAt(0);
+  const handleTextSelection = useCallback((text: string, range: Range) => {
     const rect = range.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) {
       setSelectionChip(null);
@@ -457,7 +414,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
     const top = rect.top > 48 ? rect.top - 36 : rect.bottom + 8;
 
     setSelectionChip({
-      text: text.trim(),
+      text,
       top,
       left,
     });
@@ -735,7 +692,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
       {/* Main Transcript Body Container */}
       <div
         ref={scrollContainerRef}
-        className={`relative min-h-0 flex-1 overflow-y-auto ${hasContent ? 'p-4 motion-safe:scroll-smooth' : 'transcript-empty'}`}
+        className={`relative min-h-0 flex-1 overflow-y-auto ${hasContent ? 'p-4' : 'transcript-empty'}`}
       >
         {!hasContent ? (
           <div className="transcript-placeholder">
@@ -750,30 +707,31 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
           <FullScriptView
             sentences={sentencesList}
             words={wordsList}
-            activeSentenceIndex={activeSentenceIndex}
-            activeWordIndex={activeWordIndex}
             currentTimeMs={currentTimeMs}
+            audioRef={audioRef}
+            scrollContainerRef={scrollContainerRef}
+            isPlaying={isPlaying}
             onSeek={onSeek}
             onWordClick={onWordClick}
             onTranslateWord={handleWordTranslate}
             onTextSelection={handleTextSelection}
             autoScroll={autoScroll}
-            searchQuery={searchQuery}
             searchMatches={searchMatches}
             activeSearchMatchId={activeMatchId}
           />
         ) : (
           <TimelineView
             blocks={timelineBlocks}
-            activeBlockIndex={activeBlockIndex}
             currentTimeMs={currentTimeMs}
+            audioRef={audioRef}
+            scrollContainerRef={scrollContainerRef}
+            isPlaying={isPlaying}
             onSeek={onSeek}
             onWordClick={onWordClick}
             onTranslateBlock={handleOpenTranslationPopover}
             onTranslateWord={handleWordTranslate}
             onTextSelection={handleTextSelection}
             autoScroll={autoScroll}
-            searchQuery={searchQuery}
             searchMatches={searchMatches}
             activeSearchMatchId={activeMatchId}
           />
@@ -785,6 +743,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
         <button
           type="button"
           data-testid="selection-translate-trigger"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={handleChipClick}
           style={{
             position: 'fixed',
@@ -815,4 +774,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = ({
       )}
     </div>
   );
-};
+});
+
+TranscriptRenderer.displayName = 'TranscriptRenderer';

@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, useMemo, type CSSProperties } from 'react';
+import { memo, useState, useCallback, useEffect, useRef, useMemo, type CSSProperties } from 'react';
 import './App.css';
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
 import {
@@ -46,6 +46,10 @@ import { WorkspaceDivider, clampSplitPercent, DEFAULT_SPLIT_PERCENT } from './Wo
 const DRAFT_WORKSPACE_KEY = '__draft__';
 const SPLIT_STORAGE_KEY = 'ielts_listening_split_percent_v2';
 const SWAP_STORAGE_KEY = 'ielts_listening_swapped_v2';
+
+const MemoQuestionPanel = memo(QuestionPanel);
+const MemoSessionSwitcher = memo(SessionSwitcher);
+const MemoModelMonitorPopover = memo(ModelMonitorPopover);
 
 interface SessionWorkspaceCache {
   audioMetadata: AudioMetadata | null;
@@ -973,7 +977,7 @@ export function App() {
             IELTS Listening Studio
           </h1>
           <span className="mx-1 hidden h-5 w-px bg-[var(--border-subtle)] sm:block" aria-hidden="true" />
-          <SessionSwitcher
+          <MemoSessionSwitcher
             sessions={sessions}
             activeSession={currentSession}
             onSelectSession={handleSelectSession}
@@ -984,7 +988,7 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <ModelMonitorPopover />
+          <MemoModelMonitorPopover />
 
           <button
             type="button"
@@ -1037,7 +1041,7 @@ export function App() {
             mobileTab === 'document' ? 'flex flex-1' : 'hidden md:flex'
           }`}
         >
-          <QuestionPanel
+          <MemoQuestionPanel
             sessionId={currentSessionId}
             onDocumentImported={handleDocumentImported}
             className="h-full"
@@ -1097,6 +1101,8 @@ export function App() {
               fullScript={activeWorkspace.fullScript}
               timeline={activeWorkspace.timeline}
               playbackClock={playback.clock}
+              audioRef={playback.audioRef}
+              isPlaying={playback.isPlaying}
               hasAudio={hasAudio}
               isTranscribing={isTranscribing}
               onSeek={playback.seek}
