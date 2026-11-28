@@ -13,6 +13,8 @@ import type { DocumentMetadata } from '../types';
 interface QuestionToolbarProps {
   documents: DocumentMetadata[];
   activeDoc: DocumentMetadata;
+  answerView: boolean;
+  onAnswerViewChange: (answerView: boolean) => void;
   onSelectDoc: (docId: string) => void;
   currentPage: number;
   numPages: number;
@@ -29,6 +31,8 @@ const KEYCAP_ICON_BTN =
 export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
   documents,
   activeDoc,
+  answerView,
+  onAnswerViewChange,
   onSelectDoc,
   currentPage,
   numPages,
@@ -39,7 +43,7 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
   onRemoveDoc,
 }) => {
   const formatLower = activeDoc.format.toLowerCase();
-  const showPdfPagination = formatLower === 'pdf' && numPages > 1;
+  const showPdfPagination = !answerView && formatLower === 'pdf' && numPages > 1;
   const hasMultipleDocs = documents.length > 1;
 
   return (
@@ -107,6 +111,30 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
 
         {/* Right: Format-Relevant Controls ONLY */}
         <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1">
+          <div
+            role="group"
+            aria-label="Document view"
+            className="flex items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tray)] p-0.5"
+          >
+            {['Read', 'Answer View'].map((label, index) => {
+              const selected = answerView === (index === 1);
+              return (
+                <button
+                  key={label}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => onAnswerViewChange(index === 1)}
+                  className={`rounded-md border px-2.5 py-1 text-[12px] font-semibold transition-colors ${
+                    selected
+                      ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-hover)]'
+                      : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
           {showPdfPagination && (
             <div className="mr-1 flex items-center gap-1 border-r border-[var(--border-subtle)] pr-2">
               <button
@@ -136,7 +164,7 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
           )}
 
           {/* Zoom Controls (PDF, DOCX, TXT) */}
-          <div className="flex items-center gap-1">
+          {!answerView && <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => onZoomChange(Math.max(0.5, Number((zoom - 0.15).toFixed(2))))}
@@ -164,7 +192,7 @@ export const QuestionToolbar: React.FC<QuestionToolbarProps> = ({
             >
               <ZoomIn className="h-4 w-4" strokeWidth={1.75} />
             </button>
-          </div>
+          </div>}
 
           <div className="ml-1 flex items-center gap-1 border-l border-[var(--border-subtle)] pl-2">
             <button

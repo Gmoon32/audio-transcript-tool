@@ -43,6 +43,14 @@
 - **Semantic Cue Card Prompts**: Structured Part 1, Part 2 (Cue Card), and Part 3 topic notes with full revision history.
 - **Multi-Layer File Security**: Rigorous extension whitelisting and deep magic-byte inspection blocking disguised executable binaries (`.exe`, `.iso`, `.zip`, `.dll`, Linux ELF).
 
+### IELTS Listening Practice
+
+1. Import a DOCX, TXT, or text-based PDF into **Question paper**. Switch between **Read** and **Answer View** in the document toolbar.
+2. Use **Set Answer Key** to upload a TXT, Markdown, or DOCX key, or paste one numbered answer per line, such as `1. library` and `2. B`. The preview shows which question numbers match the current document.
+3. Answer the questions and select **Check Answers** for your score and feedback. **Retake** clears the attempt and keeps the key. The app stores each document's attempt and key locally.
+
+The parser uses the document's instructions, question numbers, blanks, choices, and layout to detect question types. Embedded maps and diagrams are supported in DOCX. [IELTS Listening test format](https://ielts.org/take-a-test/test-types/ielts-academic-test/ielts-academic-format-listening) · [British Council practice tasks](https://takeielts.britishcouncil.org/prepare/ielts-free-practice-mock-tests/academic/listening)
+
 ---
 
 ## 🏗️ Architecture & Technology Stack
@@ -160,6 +168,8 @@ Ensure you have the following tools installed on your operating system:
    npm run dev
    ```
    This opens the Tauri desktop window. Vite serves hot reload to the app on port 1422 without opening a browser. The first start may compile Rust dependencies. Run `npm run dev:web` separately for the browser preview on port 1420.
+
+   On Windows, add an absolute directory path on a drive with free space to `.desktop-build-root.local` in the project root. This local file is gitignored. Desktop development uses the directory's `target` and `temp` folders and respects a `CARGO_TARGET_DIR` already set in your shell.
 
    For offline inference, place `ggml-tiny.en.bin` or `ggml-base.en.bin` under `models/`. Place the OPUS-MT EN–VI tokenizer and three quantized ONNX files together under `models/opus-mt-en-vi/`. On Windows, `%APPDATA%\com.ieltslisteningstudio.client\models` is also searched.
 
