@@ -18,6 +18,10 @@ use symphonia::core::meta::MetadataOptions;
 /// Prevents memory exhaustion attacks from corrupt or infinite audio streams.
 pub const MAX_AUDIO_FRAMES: usize = 48_000 * 3600 * 12;
 
+/// Maximum initial frame capacity to pre-allocate from container metadata (~512 MiB of f32),
+/// guarding against corrupt headers claiming huge frame counts on low-RAM devices.
+const MAX_INITIAL_PREALLOC_FRAMES: usize = 128 * 1024 * 1024;
+
 /// Decodes an audio buffer into mono f32 samples using Symphonia.
 fn downmix_buffer_to_mono(buf_ref: GenericAudioBufferRef<'_>, dest: &mut Vec<f32>) -> Result<(), AudioError> {
     macro_rules! process_buffer {
@@ -28,7 +32,7 @@ fn downmix_buffer_to_mono(buf_ref: GenericAudioBufferRef<'_>, dest: &mut Vec<f32
                 return Ok(());
             }
 
-            if dest.len() + frames > MAX_AUDIO_FRAMES {
+            if dest.len().checked_add(frames).map_or(true, |total| total > MAX_AUDIO_FRAMES) {
                 return Err(AudioError::DecodeError(format!(
                     "Audio exceeds maximum allowable limit of {} frames",
                     MAX_AUDIO_FRAMES
@@ -37,33 +41,40 @@ fn downmix_buffer_to_mono(buf_ref: GenericAudioBufferRef<'_>, dest: &mut Vec<f32
 
             if channels == 1 {
                 if let Some(plane) = $buf.plane(0) {
-                    dest.reserve(frames);
-                    for &s in plane.iter().take(frames) {
+                    let count = frames.min(plane.len());
+                    dest.reserve(count);
+                    dest.extend(plane[..count].iter().map(|&s| {
                         let sample: f32 = s.into_sample();
-                        dest.push(sample.clamp(-1.0, 1.0));
-                    }
+                        sample.clamp(-1.0, 1.0)
+                    }));
                 }
             } else if channels == 2 {
                 if let (Some(left), Some(right)) = ($buf.plane(0), $buf.plane(1)) {
-                    dest.reserve(frames);
-                    for (&l, &r) in left.iter().zip(right.iter()).take(frames) {
-                        let sl: f32 = l.into_sample();
-                        let sr: f32 = r.into_sample();
-                        dest.push(((sl + sr) * 0.5).clamp(-1.0, 1.0));
-                    }
+                    let count = frames.min(left.len()).min(right.len());
+                    dest.reserve(count);
+                    dest.extend(left[..count].iter().zip(&right[..count]).map(|(&l, &r)| {
+                        let lf: f32 = l.into_sample();
+                        let rf: f32 = r.into_sample();
+                        ((lf + rf) * 0.5).clamp(-1.0, 1.0)
+                    }));
                 }
             } else {
-                let div = channels as f32;
-                let planes: Vec<&[_]> = (0..channels).filter_map(|ch| $buf.plane(ch)).collect();
-                if planes.len() == channels {
-                    dest.reserve(frames);
-                    for f in 0..frames {
-                        let mut sum = 0.0f32;
-                        for plane in &planes {
-                            let s: f32 = plane[f].into_sample();
-                            sum += s;
+                let all_valid = (0..channels).all(|ch| $buf.plane(ch).is_some_and(|p| p.len() >= frames));
+                if all_valid {
+                    let start = dest.len();
+                    dest.resize(start + frames, 0.0);
+                    let out = &mut dest[start..start + frames];
+                    for ch in 0..channels {
+                        if let Some(plane) = $buf.plane(ch) {
+                            for (dst, &s) in out.iter_mut().zip(&plane[..frames]) {
+                                let sample: f32 = s.into_sample();
+                                *dst += sample;
+                            }
                         }
-                        dest.push((sum / div).clamp(-1.0, 1.0));
+                    }
+                    let inv_channels = 1.0f32 / channels as f32;
+                    for dst in out.iter_mut() {
+                        *dst = (*dst * inv_channels).clamp(-1.0, 1.0);
                     }
                 }
             }
@@ -132,11 +143,11 @@ pub fn decode_audio<P: AsRef<Path>>(path: P) -> Result<(Vec<f32>, u32), AudioErr
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| AudioError::DecodeError(format!("Failed to create codec decoder: {e}")))?;
 
-    // Pre-allocate bounded by MAX_AUDIO_FRAMES and a plausible expansion cap from file size
-    // to prevent spoofed headers from triggering giant allocations while avoiding Vec reallocs.
+    // Limit allocations from container metadata by both file size and an absolute cap.
     let max_plausible_frames = file_size_bytes
         .saturating_mul(64)
-        .min(MAX_AUDIO_FRAMES as u64);
+        .min(MAX_AUDIO_FRAMES as u64)
+        .min(MAX_INITIAL_PREALLOC_FRAMES as u64);
     let initial_cap = num_frames_hint
         .map(|n| n.min(max_plausible_frames) as usize)
         .unwrap_or(0);

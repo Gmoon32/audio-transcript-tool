@@ -305,3 +305,116 @@ fn test_resample_to_16k_owned_zero_clone_passthrough() {
     assert_eq!(output.as_ptr(), ptr_before, "16kHz owned path should move without cloning");
     assert_eq!(output.len(), 1600);
 }
+
+#[test]
+fn test_decode_audio_downmix_exact_channel_paths() {
+    fn write_wav_from_frames(sample_rate: u32, channels: u16, frames: &[Vec<i16>]) -> NamedTempFile {
+        let bits_per_sample = 16u16;
+        let block_align = channels * (bits_per_sample / 8);
+        let byte_rate = sample_rate * block_align as u32;
+        let data_len = (frames.len() * block_align as usize) as u32;
+        let total_len = 36 + data_len;
+
+        let mut temp = NamedTempFile::new().unwrap();
+        let mut header = Vec::with_capacity(44);
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&total_len.to_le_bytes());
+        header.extend_from_slice(b"WAVE");
+        header.extend_from_slice(b"fmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&channels.to_le_bytes());
+        header.extend_from_slice(&sample_rate.to_le_bytes());
+        header.extend_from_slice(&byte_rate.to_le_bytes());
+        header.extend_from_slice(&block_align.to_le_bytes());
+        header.extend_from_slice(&bits_per_sample.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&data_len.to_le_bytes());
+        temp.write_all(&header).unwrap();
+
+        let mut data = Vec::with_capacity(data_len as usize);
+        for frame in frames {
+            assert_eq!(frame.len(), channels as usize);
+            for &sample in frame {
+                data.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        temp.write_all(&data).unwrap();
+        temp.flush().unwrap();
+        temp
+    }
+
+    // 1. Mono fast path
+    let mono_wav = write_wav_from_frames(16_000, 1, &[vec![16_384], vec![-16_384]]);
+    let (mono, sr) = decode_audio(mono_wav.path()).unwrap();
+    assert_eq!(sr, 16_000);
+    assert_eq!(mono.len(), 2);
+    assert!((mono[0] - 0.5).abs() < 1e-3, "mono[0]={}", mono[0]);
+    assert!((mono[1] + 0.5).abs() < 1e-3, "mono[1]={}", mono[1]);
+
+    // 2. Stereo fast path (zero-alloc downmix)
+    let stereo_wav = write_wav_from_frames(16_000, 2, &[vec![16_384, -8_192], vec![8_192, 8_192]]);
+    let (stereo, _) = decode_audio(stereo_wav.path()).unwrap();
+    assert_eq!(stereo.len(), 2);
+    assert!((stereo[0] - 0.125).abs() < 1e-3, "stereo[0]={}", stereo[0]);
+    assert!((stereo[1] - 0.25).abs() < 1e-3, "stereo[1]={}", stereo[1]);
+
+    // 3. Multichannel (4ch) path
+    let quad_wav = write_wav_from_frames(16_000, 4, &[vec![16_384, 16_384, 0, -8_192]]);
+    let (quad, _) = decode_audio(quad_wav.path()).unwrap();
+    assert_eq!(quad.len(), 1);
+    assert!((quad[0] - 0.1875).abs() < 1e-3, "quad[0]={}", quad[0]);
+}
+
+#[test]
+fn test_resample_16k_passband_antialias_and_short_clip() {
+    // 1. Short clip (< resampler chunk size 4096) at 44.1 kHz
+    let short_in: Vec<f32> = (0..1000)
+        .map(|i| (2.0 * PI * 440.0 * (i as f32 / 44_100.0)).sin() * 0.5)
+        .collect();
+    let short_out = resample_to_16k(&short_in, 44_100).unwrap();
+    let expected_short = ((1000.0 * 16_000.0) / 44_100.0f64).round() as isize;
+    assert!((short_out.len() as isize - expected_short).abs() <= 5);
+
+    // 2. Passband (1 kHz) preserved and stopband (10 kHz > 8 kHz Nyquist) attenuated
+    let rate_in = 22_050usize;
+    let n = 44_100usize; // 2 seconds
+    let input: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f32 / rate_in as f32;
+            (2.0 * PI * 1000.0 * t).sin() * 0.5 + (2.0 * PI * 10_000.0 * t).sin() * 0.5
+        })
+        .collect();
+    let out = resample_to_16k(&input, rate_in as u32).unwrap();
+
+    let goertzel_amp = |slice: &[f32], freq_hz: f64| -> f64 {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (i, &x) in slice.iter().enumerate() {
+            let angle = 2.0 * std::f64::consts::PI * freq_hz * (i as f64 / 16_000.0);
+            re += x as f64 * angle.cos();
+            im += x as f64 * angle.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / slice.len() as f64
+    };
+
+    let steady = &out[2000..18000];
+    let amp_1k = goertzel_amp(steady, 1000.0);
+    let amp_alias = goertzel_amp(steady, 6000.0);
+    assert!((amp_1k - 0.5).abs() < 0.02, "1kHz passband amplitude drifted: {amp_1k}");
+    assert!(amp_alias < 0.005, "10kHz aliased to 6kHz excessively: {amp_alias}");
+
+    // 3. Parallel path (> 128k output samples) preserves smooth waveform continuity across chunk splits
+    let long_n = 551_250usize; // 25s @ 22.05kHz -> 400k output samples
+    let long_in: Vec<f32> = (0..long_n)
+        .map(|i| (2.0 * PI * 440.0 * (i as f32 / 22_050.0)).sin() * 0.6)
+        .collect();
+    let long_out = resample_to_16k(&long_in, 22_050).unwrap();
+    assert_eq!(long_out.len(), 400_000);
+    // Max sample-to-sample step for 440 Hz @ 16 kHz is 0.6 * 2*pi*440/16000 = ~0.104 (no boundary clicks)
+    let max_diff = long_out[100..long_out.len() - 100]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 0.13, "Unexpected waveform discontinuity across parallel chunks: {max_diff}");
+}

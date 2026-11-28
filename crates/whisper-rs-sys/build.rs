@@ -315,15 +315,21 @@ fn main() {
         config.define("GGML_METAL", "OFF");
     }
 
-    if cfg!(debug_assertions) || cfg!(feature = "force-debug") {
-        // debug builds are too slow to even remotely be usable,
-        // so we build with optimizations even in debug mode
+    if cfg!(feature = "force-debug") {
         config.define("CMAKE_BUILD_TYPE", "RelWithDebInfo");
         config.cxxflag("-DWHISPER_DEBUG");
     } else {
-        // we're in release mode, explicitly set to release mode
-        // see also https://codeberg.org/tazz4843/whisper-rs/issues/226
+        // Build whisper.cpp + ggml with full Release optimizations even in Cargo dev builds,
+        // avoiding per-token WHISPER_DEBUG logging overhead and unoptimized C++ kernels.
+        // Note: on MSVC, cmake-rs overwrites CMAKE_*_FLAGS_<CMAKE_BUILD_TYPE> with CMAKE_*_FLAGS
+        // (dropping /O2), so we explicitly restore /O2 /Ob2 /DNDEBUG for Release.
         config.define("CMAKE_BUILD_TYPE", "Release");
+        if target.contains("msvc") {
+            config.cflag("/O2");
+            config.cxxflag("/O2");
+            config.define("CMAKE_C_FLAGS_RELEASE", "/MD /O2 /Ob2 /DNDEBUG /utf-8");
+            config.define("CMAKE_CXX_FLAGS_RELEASE", "/MD /O2 /Ob2 /DNDEBUG /utf-8");
+        }
     }
 
     // Allow passing any WHISPER, GGML, CMAKE, or Android NDK compile flags
