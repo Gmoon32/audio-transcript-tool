@@ -11,6 +11,8 @@ use std::path::PathBuf;
 
 fn main() {
     let target = env::var("TARGET").unwrap();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     // Link C++ standard library
     if let Some(cpp_stdlib) = get_cpp_link_stdlib(&target) {
         println!("cargo:rustc-link-lib=dylib={}", cpp_stdlib);
@@ -42,7 +44,7 @@ fn main() {
                 PathBuf::from(openblas_path).join("lib").display()
             );
         }
-        if cfg!(windows) {
+        if target_os == "windows" {
             println!("cargo:rustc-link-lib=libopenblas");
         } else {
             println!("cargo:rustc-link-lib=openblas");
@@ -54,17 +56,15 @@ fn main() {
         println!("cargo:rustc-link-lib=cudart");
         println!("cargo:rustc-link-lib=cublasLt");
         println!("cargo:rustc-link-lib=cuda");
-        cfg_if::cfg_if! {
-            if #[cfg(target_os = "windows")] {
-                let cuda_path = PathBuf::from(env::var("CUDA_PATH").unwrap()).join("lib/x64");
-                println!("cargo:rustc-link-search={}", cuda_path.display());
-            } else {
-                println!("cargo:rustc-link-lib=culibos");
-                println!("cargo:rustc-link-search=/usr/local/cuda/lib64");
-                println!("cargo:rustc-link-search=/usr/local/cuda/lib64/stubs");
-                println!("cargo:rustc-link-search=/opt/cuda/lib64");
-                println!("cargo:rustc-link-search=/opt/cuda/lib64/stubs");
-            }
+        if target_os == "windows" {
+            let cuda_path = PathBuf::from(env::var("CUDA_PATH").unwrap()).join("lib/x64");
+            println!("cargo:rustc-link-search={}", cuda_path.display());
+        } else {
+            println!("cargo:rustc-link-lib=culibos");
+            println!("cargo:rustc-link-search=/usr/local/cuda/lib64");
+            println!("cargo:rustc-link-search=/usr/local/cuda/lib64/stubs");
+            println!("cargo:rustc-link-search=/opt/cuda/lib64");
+            println!("cargo:rustc-link-search=/opt/cuda/lib64/stubs");
         }
     }
     #[cfg(feature = "hipblas")]
@@ -73,20 +73,18 @@ fn main() {
         println!("cargo:rustc-link-lib=rocblas");
         println!("cargo:rustc-link-lib=amdhip64");
 
-        cfg_if::cfg_if! {
-            if #[cfg(target_os = "windows")] {
-                panic!("Due to a problem with the last revision of the ROCm 5.7 library, it is not possible to compile the library for the windows environment.\nSee https://github.com/ggerganov/whisper.cpp/issues/2202 for more details.")
-            } else {
-                println!("cargo:rerun-if-env-changed=HIP_PATH");
+        if target_os == "windows" {
+            panic!("Due to a problem with the last revision of the ROCm 5.7 library, it is not possible to compile the library for the windows environment.\nSee https://github.com/ggerganov/whisper.cpp/issues/2202 for more details.")
+        } else {
+            println!("cargo:rerun-if-env-changed=HIP_PATH");
 
-                let hip_path = match env::var("HIP_PATH") {
-                    Ok(path) =>PathBuf::from(path),
-                    Err(_) => PathBuf::from("/opt/rocm"),
-                };
-                let hip_lib_path = hip_path.join("lib");
+            let hip_path = match env::var("HIP_PATH") {
+                Ok(path) => PathBuf::from(path),
+                Err(_) => PathBuf::from("/opt/rocm"),
+            };
+            let hip_lib_path = hip_path.join("lib");
 
-                println!("cargo:rustc-link-search={}",hip_lib_path.display());
-            }
+            println!("cargo:rustc-link-search={}", hip_lib_path.display());
         }
     }
 
@@ -101,6 +99,7 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=wrapper.h");
+    println!("cargo:rerun-if-changed=src/bindings.rs");
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let whisper_root = out.join("whisper.cpp");
@@ -134,6 +133,7 @@ fn main() {
         .map_err(|v| v.to_string())
         .unwrap();
 
+        #[allow(unused_mut)]
         let mut bindings = bindgen::Builder::default()
             .rust_edition(bindgen::RustEdition::Edition2021)
             .rust_target(package_msrv)
@@ -190,11 +190,64 @@ fn main() {
         .very_verbose(true)
         .pic(true);
 
-    if cfg!(target_os = "windows") {
-        config.cxxflag("/utf-8");
-        config.static_crt(false);
-        config.define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL");
+    if target_os == "windows" {
+        if target.contains("msvc") {
+            config.cxxflag("/utf-8");
+            config.static_crt(false);
+            config.define(
+                "CMAKE_MSVC_RUNTIME_LIBRARY",
+                "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL",
+            );
+        }
         println!("cargo:rustc-link-lib=advapi32");
+    }
+
+    if target_os == "android" {
+        println!("cargo:rerun-if-env-changed=NDK_HOME");
+        println!("cargo:rerun-if-env-changed=ANDROID_NDK_HOME");
+        println!("cargo:rerun-if-env-changed=ANDROID_NDK_ROOT");
+        println!("cargo:rerun-if-env-changed=ANDROID_ABI");
+        println!("cargo:rerun-if-env-changed=ANDROID_PLATFORM");
+        println!("cargo:rerun-if-env-changed=CMAKE_TOOLCHAIN_FILE");
+        println!("cargo:rerun-if-env-changed=CMAKE_GENERATOR");
+
+        if env::var("CMAKE_TOOLCHAIN_FILE").is_err() {
+            let ndk_home = env::var("NDK_HOME")
+                .or_else(|_| env::var("ANDROID_NDK_HOME"))
+                .or_else(|_| env::var("ANDROID_NDK_ROOT"));
+            if let Ok(ndk_dir) = ndk_home {
+                let toolchain = PathBuf::from(&ndk_dir)
+                    .join("build")
+                    .join("cmake")
+                    .join("android.toolchain.cmake");
+                if toolchain.is_file() {
+                    config.define("CMAKE_TOOLCHAIN_FILE", toolchain);
+                }
+            }
+        }
+
+        if env::var("ANDROID_ABI").is_err() {
+            let default_abi = match target_arch.as_str() {
+                "aarch64" => Some("arm64-v8a"),
+                "x86_64" => Some("x86_64"),
+                "arm" => Some("armeabi-v7a"),
+                "x86" => Some("x86"),
+                _ => None,
+            };
+            if let Some(abi) = default_abi {
+                config.define("ANDROID_ABI", abi);
+            }
+        }
+
+        if env::var("ANDROID_PLATFORM").is_err() {
+            config.define("ANDROID_PLATFORM", "android-24");
+        }
+
+        // On Windows hosts, CMake defaults to Visual Studio unless Ninja is selected.
+        if cfg!(windows) && env::var("CMAKE_GENERATOR").is_err() {
+            config.generator("Ninja");
+            config.define("CMAKE_GENERATOR", "Ninja");
+        }
     }
 
     if cfg!(feature = "coreml") {
@@ -220,7 +273,7 @@ fn main() {
 
     if cfg!(feature = "vulkan") {
         config.define("GGML_VULKAN", "ON");
-        if cfg!(windows) {
+        if target_os == "windows" {
             println!("cargo:rerun-if-env-changed=VULKAN_SDK");
             println!("cargo:rustc-link-lib=vulkan-1");
             let vulkan_path = match env::var("VULKAN_SDK") {
@@ -231,7 +284,7 @@ fn main() {
             };
             let vulkan_lib_path = vulkan_path.join("Lib");
             println!("cargo:rustc-link-search={}", vulkan_lib_path.display());
-        } else if cfg!(target_os = "macos") {
+        } else if target_os == "macos" {
             println!("cargo:rerun-if-env-changed=VULKAN_SDK");
             println!("cargo:rustc-link-lib=vulkan");
             let vulkan_path = match env::var("VULKAN_SDK") {
@@ -277,13 +330,14 @@ fn main() {
         config.define("CMAKE_BUILD_TYPE", "Release");
     }
 
-    // Allow passing any WHISPER or CMAKE compile flags
+    // Allow passing any WHISPER, GGML, CMAKE, or Android NDK compile flags
     for (key, value) in env::vars() {
         let is_whisper_flag =
             key.starts_with("WHISPER_") && key != "WHISPER_DONT_GENERATE_BINDINGS";
         let is_ggml_flag = key.starts_with("GGML_");
         let is_cmake_flag = key.starts_with("CMAKE_");
-        if is_whisper_flag || is_ggml_flag || is_cmake_flag {
+        let is_android_flag = target_os == "android" && key.starts_with("ANDROID_");
+        if is_whisper_flag || is_ggml_flag || is_cmake_flag || is_android_flag {
             config.define(&key, &value);
         }
     }
@@ -316,7 +370,7 @@ fn main() {
         println!("cargo:rustc-link-lib=static=ggml-base");
         println!("cargo:rustc-link-lib=static=ggml-cpu");
     }
-    if cfg!(target_os = "macos") || cfg!(feature = "openblas") {
+    if target_os == "macos" || cfg!(feature = "openblas") {
         println!("cargo:rustc-link-lib=static=ggml-blas");
     }
     if cfg!(feature = "vulkan") {

@@ -188,6 +188,8 @@ function normalizeDocumentAnnotation(
 
 /**
  * Reads binary content of a stored document.
+ * Handles both Tauri v2 raw binary Response (ArrayBuffer / Uint8Array)
+ * and fallback JSON number[] responses.
  * Returns Uint8Array ready for pdfjs-dist or docx-preview.
  */
 export async function readDocumentContent(documentId: string): Promise<Uint8Array> {
@@ -198,12 +200,15 @@ export async function readDocumentContent(documentId: string): Promise<Uint8Arra
     throw new Error('Invalid document identifier.');
   }
 
-  const rawBytes = await invoke<number[] | Uint8Array>('read_document_content', {
+  const rawBytes = await invoke<ArrayBuffer | Uint8Array | number[]>('read_document_content', {
     documentId,
   });
 
   if (rawBytes instanceof Uint8Array) {
     return rawBytes;
+  }
+  if (rawBytes instanceof ArrayBuffer) {
+    return new Uint8Array(rawBytes);
   }
   return new Uint8Array(rawBytes);
 }
@@ -248,7 +253,8 @@ export async function saveDocumentText(
 }
 
 /**
- * Saves modified binary bytes for a stored document.
+ * Saves modified binary bytes for a stored document via Tauri v2 raw binary IPC.
+ * Passes `x-document-id` (and optional URI-encoded `x-summary`) in request headers.
  */
 export async function saveDocumentBytes(
   documentId: string,
@@ -262,11 +268,16 @@ export async function saveDocumentBytes(
     throw new Error('Invalid document identifier.');
   }
 
-  const byteArr = bytes instanceof Uint8Array ? Array.from(bytes) : bytes;
-  const raw = await invoke<RawDocumentPayload>('save_document_bytes', {
-    documentId,
-    bytes: byteArr,
-    summary,
+  const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const headers: Record<string, string> = {
+    'x-document-id': documentId,
+  };
+  if (summary !== undefined && summary.length > 0) {
+    headers['x-summary'] = encodeURIComponent(summary);
+  }
+
+  const raw = await invoke<RawDocumentPayload>('save_document_bytes', payload, {
+    headers,
   });
   return normalizeDocumentMetadata(raw);
 }

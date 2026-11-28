@@ -401,3 +401,262 @@ fn test_session_delete_cascades_transcripts() {
     assert!(db.get_session(session_id).is_err());
     assert!(db.get_transcript(transcript_id).is_err());
 }
+
+#[test]
+fn test_delete_session_cleans_all_related_tables_and_clears_document_link() {
+    use crate::models::documents::CueCardPrompt;
+
+    let db = Database::open_in_memory().expect("db open");
+    let session_id = Uuid::new_v4();
+    let doc_id = Uuid::new_v4();
+    let prompt_id = Uuid::new_v4();
+    let job_id = Uuid::new_v4();
+    let now = Utc::now();
+
+    let session = LearningSession {
+        id: session_id,
+        title: "Full cleanup session".to_string(),
+        audio_file_path: None,
+        audio_hash: None,
+        document_ids: vec![doc_id],
+        transcript_id: None,
+        status: SessionStatus::Transcribed,
+        created_at: now,
+        updated_at: now,
+        metadata: serde_json::json!({}),
+    };
+    db.save_session(&session).expect("save session");
+
+    let doc = DocumentMetadata {
+        id: doc_id,
+        session_id: Some(session_id),
+        original_filename: "test.pdf".to_string(),
+        stored_filename: format!("{}_test.pdf", doc_id),
+        mime_type: "application/pdf".to_string(),
+        format: DocumentFormat::Pdf,
+        file_size_bytes: 128,
+        file_hash: "doc_hash".to_string(),
+        page_count: Some(1),
+        created_at: now,
+    };
+    db.save_document_metadata(&doc).expect("save doc");
+    db.associate_document_with_session(doc_id, session_id).expect("assoc doc");
+
+    db.save_transcript_translations(
+        &session_id.to_string(),
+        &[(0, "Hello.".to_string(), "Xin chào.".to_string())],
+    )
+    .expect("save translations");
+
+    let prompt = CueCardPrompt {
+        id: prompt_id,
+        document_id: Some(doc_id),
+        session_id: Some(session_id),
+        part: 2,
+        topic: "Describe a city".to_string(),
+        cue_questions: vec!["Where is it?".to_string()],
+        preparation_notes: None,
+        candidate_notes: None,
+        created_at: now,
+        updated_at: now,
+    };
+    db.save_cue_card_prompt(&prompt).expect("save prompt");
+
+    let job = TranscriptionJob {
+        id: job_id,
+        session_id: Some(session_id),
+        audio_path: "sample.wav".to_string(),
+        model: "base.en".to_string(),
+        state: JobState::Completed,
+        progress: JobProgress {
+            job_id,
+            progress: 1.0,
+            stage: "Completed".to_string(),
+            message: None,
+            updated_at: now,
+        },
+        created_at: now,
+        finished_at: Some(now),
+    };
+    db.save_job(&job).expect("save job");
+
+    // Delete session
+    db.delete_session(session_id).expect("delete session");
+
+    // 1. transcript_translations removed
+    let translations = db
+        .get_transcript_translations(&session_id.to_string())
+        .expect("get translations");
+    assert!(translations.is_empty(), "transcript_translations should be deleted with session");
+
+    // 2. cue_card_prompts removed
+    let prompts = db.get_cue_card_prompts_for_document(doc_id).expect("get prompts");
+    assert!(prompts.is_empty(), "cue_card_prompts for session should be deleted");
+
+    // 3. jobs removed
+    assert!(db.get_job(job_id).is_err(), "jobs for session should be deleted");
+
+    // 4. document remains stored, but documents.session_id is cleared to None
+    let reloaded_doc = db.get_document_metadata(doc_id).expect("doc still exists");
+    assert_eq!(reloaded_doc.session_id, None, "documents.session_id must be cleared");
+}
+
+#[test]
+fn test_migration_5_indexes_and_temp_store_memory() {
+    let db = Database::open_in_memory().expect("db open");
+    assert_eq!(db.current_schema_version().expect("schema version"), 5);
+
+    let conn = db.conn().expect("conn");
+    let temp_store: i64 = conn
+        .query_row("PRAGMA temp_store;", [], |row| row.get(0))
+        .expect("pragma temp_store");
+    assert_eq!(temp_store, 2, "PRAGMA temp_store should be MEMORY (2)");
+
+    let index_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1",
+            rusqlite::params![name],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    };
+
+    assert!(!index_exists("idx_translation_cache_source_hash"), "duplicate index must be dropped");
+    assert!(!index_exists("idx_transcript_translations_session"), "duplicate index must be dropped");
+    assert!(index_exists("idx_transcripts_session_updated"), "composite index must exist");
+}
+
+#[test]
+fn test_prepare_for_update_backup_creates_valid_snapshot_and_keeps_newest_3() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("studio.db");
+    let backups_dir = dir.path().join("backups");
+
+    let db = Database::open(&db_path).expect("open disk db");
+    let session_id = Uuid::new_v4();
+    let now = Utc::now();
+    let session = LearningSession {
+        id: session_id,
+        title: "Pre-update preserved session".to_string(),
+        audio_file_path: Some("audio.wav".to_string()),
+        audio_hash: Some("hash_backup".to_string()),
+        document_ids: Vec::new(),
+        transcript_id: None,
+        status: SessionStatus::Completed,
+        created_at: now,
+        updated_at: now,
+        metadata: serde_json::json!({ "band": 8.0 }),
+    };
+    db.save_session(&session).expect("save session");
+
+    let mut created_paths = Vec::new();
+    for version in ["0.2.0", "0.2.1", "0.3.0", "0.4.0", "0.5.0"] {
+        let path = db
+            .prepare_for_update_backup(&backups_dir, version)
+            .expect("backup should succeed");
+        assert!(path.is_file(), "backup file must exist");
+        created_paths.push(path);
+    }
+
+    // Verify no leftover .tmp files exist and only the newest 3 .db snapshots remain
+    let entries: Vec<_> = std::fs::read_dir(&backups_dir)
+        .expect("read backups dir")
+        .flatten()
+        .collect();
+    let db_files: Vec<_> = entries
+        .iter()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("db"))
+        .collect();
+    let tmp_files: Vec<_> = entries
+        .iter()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+        .collect();
+
+    assert_eq!(db_files.len(), 3, "must prune older backups keeping newest 3");
+    assert!(tmp_files.is_empty(), "must leave zero .tmp files behind");
+    assert!(!created_paths[0].exists(), "oldest backup should be pruned");
+    assert!(!created_paths[1].exists(), "second oldest backup should be pruned");
+    assert!(created_paths[2].exists());
+    assert!(created_paths[3].exists());
+    assert!(created_paths[4].exists());
+
+    // Open latest backup snapshot as an independent SQLite database and verify data integrity
+    let restored = Database::open(&created_paths[4]).expect("open backup snapshot");
+    let loaded = restored.get_session(session_id).expect("session in snapshot");
+    assert_eq!(loaded.title, "Pre-update preserved session");
+    assert_eq!(loaded.metadata["band"], 8.0);
+}
+
+#[test]
+fn test_list_queries_multi_row_ordering_and_associations() {
+    let db = Database::open_in_memory().expect("db open");
+    let t1 = Utc::now() - chrono::Duration::seconds(60);
+    let t2 = Utc::now();
+
+    let s1 = Uuid::new_v4();
+    let s2 = Uuid::new_v4();
+    let d1 = Uuid::new_v4();
+    let d2 = Uuid::new_v4();
+
+    db.save_session(&LearningSession {
+        id: s1,
+        title: "Older session".to_string(),
+        audio_file_path: None,
+        audio_hash: None,
+        document_ids: vec![d1],
+        transcript_id: None,
+        status: SessionStatus::Created,
+        created_at: t1,
+        updated_at: t1,
+        metadata: serde_json::json!({ "order": 1 }),
+    })
+    .unwrap();
+    db.save_session(&LearningSession {
+        id: s2,
+        title: "Newer session".to_string(),
+        audio_file_path: None,
+        audio_hash: None,
+        document_ids: vec![d1, d2],
+        transcript_id: None,
+        status: SessionStatus::Completed,
+        created_at: t2,
+        updated_at: t2,
+        metadata: serde_json::json!({ "order": 2 }),
+    })
+    .unwrap();
+
+    let sessions = db.list_sessions().expect("list sessions");
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].id, s2);
+    assert_eq!(sessions[0].document_ids.len(), 2);
+    assert_eq!(sessions[1].id, s1);
+    assert_eq!(sessions[1].document_ids, vec![d1]);
+
+    // Documents & session-scoped listing
+    for (doc_id, sid, name, ts) in [
+        (d1, Some(s1), "doc1.pdf", t1),
+        (d2, Some(s2), "doc2.txt", t2),
+    ] {
+        db.save_document_metadata(&DocumentMetadata {
+            id: doc_id,
+            session_id: sid,
+            original_filename: name.to_string(),
+            stored_filename: format!("{}_{}", doc_id, name),
+            mime_type: "text/plain".to_string(),
+            format: DocumentFormat::Txt,
+            file_size_bytes: 10,
+            file_hash: format!("hash_{}", name),
+            page_count: Some(1),
+            created_at: ts,
+        })
+        .unwrap();
+    }
+
+    let all_docs = db.list_documents().expect("list docs");
+    assert_eq!(all_docs.len(), 2);
+    assert_eq!(all_docs[0].id, d2);
+    assert_eq!(all_docs[1].id, d1);
+
+    let s2_docs = db.list_documents_for_session(s2).expect("s2 docs");
+    assert_eq!(s2_docs.len(), 2, "s2 links d1 via session_documents and d2 via documents.session_id");
+}

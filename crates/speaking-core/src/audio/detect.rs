@@ -15,6 +15,11 @@ pub fn detect_audio_format_from_bytes(bytes: &[u8]) -> AudioFormat {
             return AudioFormat::Flac;
         }
 
+        // OGG container (Vorbis / Opus): "OggS"
+        if bytes.starts_with(b"OggS") {
+            return AudioFormat::Ogg;
+        }
+
         // WAV / RF64: "RIFF....WAVE" or "RF64....WAVE"
         if (bytes.starts_with(b"RIFF") || bytes.starts_with(b"RF64")) && bytes.len() >= 12 {
             if &bytes[8..12] == b"WAVE" {
@@ -27,13 +32,16 @@ pub fn detect_audio_format_from_bytes(bytes: &[u8]) -> AudioFormat {
             return AudioFormat::Mp3;
         }
 
-        // MP4 / M4A: ISO base media file with "ftyp" box at offset 4
+        // MP4 / M4A: ISO base media file with "ftyp" box at offset 4 (audio/MP4 brands only)
         if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
             let brand = &bytes[8..12];
-            if brand == b"M4A " || brand == b"M4B " || brand == b"mp41" || brand == b"mp42" || brand == b"isom" || brand == b"dash" {
+            if matches!(
+                brand,
+                b"M4A " | b"M4B " | b"M4P " | b"mp41" | b"mp42" | b"isom" | b"iso2" | b"dash" | b"3gp4" | b"3gp5"
+            ) {
                 return AudioFormat::M4a;
             }
-            return AudioFormat::M4a;
+            return AudioFormat::Unknown;
         }
 
         // Raw MP3 frame header (MPEG-1/2/2.5 Audio Layer III sync word)
@@ -62,6 +70,7 @@ pub fn detect_audio_format_from_extension<P: AsRef<Path>>(path: P) -> AudioForma
         Some("m4a") => AudioFormat::M4a,
         Some("aac") => AudioFormat::Aac,
         Some("flac") => AudioFormat::Flac,
+        Some("ogg") | Some("oga") => AudioFormat::Ogg,
         _ => AudioFormat::Unknown,
     }
 }

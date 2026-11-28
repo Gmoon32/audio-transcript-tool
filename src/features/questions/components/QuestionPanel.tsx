@@ -63,9 +63,12 @@ const EMPTY_LOADED_CONTENT: LoadedDocContent = {
   text: '',
 };
 
+const TAURI_DOC_CACHE_MAX = 2;
+
 export interface QuestionPanelProps {
   sessionId?: string | null;
   onDocumentImported?: (doc: DocumentMetadata) => void;
+  onDocumentRemoved?: (docId: string) => void;
   className?: string;
 }
 
@@ -79,6 +82,7 @@ const ViewerFallback: React.FC<{ label: string }> = ({ label }) => (
 export const QuestionPanel: React.FC<QuestionPanelProps> = ({
   sessionId = null,
   onDocumentImported,
+  onDocumentRemoved,
   className = '',
 }) => {
   // Document List State (genuinely empty by default until imported or loaded from Tauri DB)
@@ -112,10 +116,29 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const onDocumentImportedRef = useRef(onDocumentImported);
   onDocumentImportedRef.current = onDocumentImported;
+  const onDocumentRemovedRef = useRef(onDocumentRemoved);
+  onDocumentRemovedRef.current = onDocumentRemoved;
   const documentsRef = useRef<DocumentMetadata[]>(documents);
   documentsRef.current = documents;
   const activeDocIdRef = useRef<string>(activeDocId);
   activeDocIdRef.current = activeDocId;
+
+  // Store local doc bytes with LRU eviction (max 2 entries) in Tauri desktop mode
+  // so multi-MB PDFs/DOCXs do not accumulate unboundedly in JS heap.
+  const cacheLocalDocContent = useCallback((docId: string, content: LocalDocContent) => {
+    const cache = localDocContentsRef.current;
+    if (cache.has(docId)) {
+      cache.delete(docId);
+    }
+    cache.set(docId, content);
+    if (isTauriEnvironment()) {
+      while (cache.size > TAURI_DOC_CACHE_MAX) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
+    }
+  }, []);
 
   const activeDoc = documents.find((d) => d.id === activeDocId) || documents[0] || null;
 
@@ -264,9 +287,10 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
     setZoom(1.0);
     setContentError(null);
 
-    // Use cached local bytes/text directly when present
+    // Use cached local bytes/text directly when present (and refresh LRU recency)
     const cached = localDocContentsRef.current.get(activeDocKey);
     if (cached) {
+      cacheLocalDocContent(activeDocKey, cached);
       setLoadedContent({
         docId: activeDocKey,
         bytes: cached.bytes,
@@ -312,7 +336,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
         setContentLoading(false);
       }
     }
-  }, [activeDocKey, activeDocFormat, activeDocPageCount]);
+  }, [activeDocKey, activeDocFormat, activeDocPageCount, cacheLocalDocContent]);
 
   useEffect(() => {
     loadActiveDocContent();
@@ -452,7 +476,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
           };
 
       // Cache bytes/text before triggering activeDocId change for instant zero-flicker display
-      localDocContentsRef.current.set(newDoc.id, { bytes, text: decodedText });
+      cacheLocalDocContent(newDoc.id, { bytes, text: decodedText });
 
       setDocuments((prev) => [newDoc, ...prev.filter((d) => d.id !== newDoc.id)]);
       setActiveDocId(newDoc.id);
@@ -559,6 +583,8 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
     } else if (docId === activeDocId) {
       setActiveDocId(remaining[0].id);
     }
+
+    onDocumentRemovedRef.current?.(docId);
   };
 
   const isActiveContentReady = Boolean(activeDoc && loadedContent.docId === activeDoc.id);

@@ -38,84 +38,108 @@ export const TranscriptionProgress: React.FC<TranscriptionProgressProps> = ({
     completedRef.current = false;
     setProgress(0);
     setStage('Starting transcription...');
+    setMessage(null);
     setStatus('Running');
     setErrorText(null);
     setIsCancelling(false);
 
+    let disposed = false;
     let unlistenProgress: UnlistenFn | null = null;
     let unlistenProgressLegacy: UnlistenFn | null = null;
     let unlistenState: UnlistenFn | null = null;
     let unlistenStateLegacy: UnlistenFn | null = null;
 
     if (isTauri()) {
+      const handleProgress = (payload: TranscriptionProgressPayload) => {
+        if (disposed || payload.jobId !== jobId) return;
+        setProgress(Math.min(1.0, Math.max(0, payload.progress)));
+        setStage(payload.stage);
+        if (payload.message) setMessage(payload.message);
+      };
+
       listen<TranscriptionProgressPayload>('transcription://progress', (event) => {
-        if (event.payload.jobId === jobId) {
-          setProgress(Math.min(1.0, Math.max(0, event.payload.progress)));
-          setStage(event.payload.stage);
-          if (event.payload.message) setMessage(event.payload.message);
-        }
-      }).then((unlisten) => {
-        unlistenProgress = unlisten;
-      });
+        handleProgress(event.payload);
+      })
+        .then((unlisten) => {
+          if (disposed) {
+            unlisten();
+            return;
+          }
+          unlistenProgress = unlisten;
+        })
+        .catch(() => {});
 
       listen<TranscriptionProgressPayload>('transcription-progress', (event) => {
-        if (event.payload.jobId === jobId) {
-          setProgress(Math.min(1.0, Math.max(0, event.payload.progress)));
-          setStage(event.payload.stage);
-          if (event.payload.message) setMessage(event.payload.message);
-        }
-      }).then((unlisten) => {
-        unlistenProgressLegacy = unlisten;
-      });
+        handleProgress(event.payload);
+      })
+        .then((unlisten) => {
+          if (disposed) {
+            unlisten();
+            return;
+          }
+          unlistenProgressLegacy = unlisten;
+        })
+        .catch(() => {});
 
       listen<TranscriptionStateChangedPayload>('transcription://state-changed', (event) => {
-        if (event.payload.jobId === jobId) {
-          const rawState = event.payload.state;
-          if (typeof rawState === 'string') {
-            if (rawState === 'Completed') {
-              setStatus('Completed');
-              setProgress(1.0);
-              if (!completedRef.current) {
-                completedRef.current = true;
-                if (onCompleted) onCompleted(jobId);
-              }
-            } else if (rawState === 'Cancelled') {
-              setStatus('Cancelled');
-              if (onCancelled) onCancelled();
-            } else if (rawState === 'Failed') {
-              setStatus('Failed');
-              setErrorText('Transcription failed');
-              if (onError) onError('Transcription failed');
-            }
-          } else if (typeof rawState === 'object' && rawState !== null && 'Failed' in rawState) {
-            setStatus('Failed');
-            const err = (rawState as { Failed: { error: string } }).Failed.error;
-            setErrorText(err);
-            if (onError) onError(err);
-          }
-        }
-      }).then((unlisten) => {
-        unlistenState = unlisten;
-      });
-
-      listen<TranscriptionStateChangedPayload>('transcription-state-changed', (event) => {
-        if (event.payload.jobId === jobId) {
-          const rawState = event.payload.state;
-          if (typeof rawState === 'string' && rawState === 'Completed') {
+        if (disposed || event.payload.jobId !== jobId) return;
+        const rawState = event.payload.state;
+        if (typeof rawState === 'string') {
+          if (rawState === 'Completed') {
             setStatus('Completed');
             setProgress(1.0);
             if (!completedRef.current) {
               completedRef.current = true;
               if (onCompleted) onCompleted(jobId);
             }
+          } else if (rawState === 'Cancelled') {
+            setStatus('Cancelled');
+            if (onCancelled) onCancelled();
+          } else if (rawState === 'Failed') {
+            setStatus('Failed');
+            setErrorText('Transcription failed');
+            if (onError) onError('Transcription failed');
+          }
+        } else if (typeof rawState === 'object' && rawState !== null && 'Failed' in rawState) {
+          setStatus('Failed');
+          const err = (rawState as { Failed: { error: string } }).Failed.error;
+          setErrorText(err);
+          if (onError) onError(err);
+        }
+      })
+        .then((unlisten) => {
+          if (disposed) {
+            unlisten();
+            return;
+          }
+          unlistenState = unlisten;
+        })
+        .catch(() => {});
+
+      listen<TranscriptionStateChangedPayload>('transcription-state-changed', (event) => {
+        if (disposed || event.payload.jobId !== jobId) return;
+        const rawState = event.payload.state;
+        if (typeof rawState === 'string' && rawState === 'Completed') {
+          setStatus('Completed');
+          setProgress(1.0);
+          if (!completedRef.current) {
+            completedRef.current = true;
+            if (onCompleted) onCompleted(jobId);
           }
         }
-      }).then((unlisten) => {
-        unlistenStateLegacy = unlisten;
-      });
+      })
+        .then((unlisten) => {
+          if (disposed) {
+            unlisten();
+            return;
+          }
+          unlistenStateLegacy = unlisten;
+        })
+        .catch(() => {});
     }
 
     return () => {
+      disposed = true;
       if (unlistenProgress) unlistenProgress();
       if (unlistenProgressLegacy) unlistenProgressLegacy();
       if (unlistenState) unlistenState();
@@ -173,7 +197,7 @@ export const TranscriptionProgress: React.FC<TranscriptionProgressProps> = ({
                       : 'Transcribing Audio...'}
               </h4>
               {hasNumericProgress && status === 'Running' && (
-                <span className="rounded bg-[var(--bg-tray)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)] font-semibold tabular-nums border border-[var(--border-subtle)]">
+                <span className="rounded bg-[var(--bg-tray)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] font-semibold tabular-nums border border-[var(--border-subtle)]">
                   {percent}%
                 </span>
               )}

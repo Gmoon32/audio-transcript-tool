@@ -221,6 +221,64 @@ fn test_prohibited_and_spoofed_file_filtering() {
 }
 
 #[test]
+fn test_spoofed_xlsx_and_pptx_renamed_to_docx_are_rejected() {
+    let dir = tempdir().expect("tempdir");
+    let manager = DocumentManager::new(dir.path());
+
+    // Spoofed Excel workbook (.xlsx) renamed to .docx: has [Content_Types].xml and xl/ but NOT word/
+    let mut xlsx_bytes = Vec::new();
+    xlsx_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+    xlsx_bytes.extend_from_slice(b"header_[Content_Types].xml_xl/workbook.xml_data");
+    let xlsx_err = manager.import_document_bytes("budget.docx", &xlsx_bytes, None);
+    assert!(xlsx_err.is_err(), "spoofed .xlsx renamed to .docx must be rejected");
+
+    // Spoofed PowerPoint (.pptx) renamed to .docx: has [Content_Types].xml and ppt/ but NOT word/
+    let mut pptx_bytes = Vec::new();
+    pptx_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+    pptx_bytes.extend_from_slice(b"header_[Content_Types].xml_ppt/presentation.xml_data");
+    let pptx_err = manager.import_document_bytes("slides.docx", &pptx_bytes, None);
+    assert!(pptx_err.is_err(), "spoofed .pptx renamed to .docx must be rejected");
+
+    // Archive with word/ folder but missing [Content_Types].xml must also be rejected
+    let mut partial_zip = Vec::new();
+    partial_zip.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+    partial_zip.extend_from_slice(b"header_word/document.xml_no_content_types");
+    let partial_err = manager.import_document_bytes("partial.docx", &partial_zip, None);
+    assert!(partial_err.is_err(), "zip missing [Content_Types].xml must be rejected");
+}
+
+#[test]
+fn test_save_document_bytes_enforces_size_limit_and_sandbox() {
+    let dir = tempdir().expect("tempdir");
+    let manager = DocumentManager::new(dir.path());
+
+    let meta = manager
+        .import_document_bytes("notes.txt", b"initial safe text", None)
+        .expect("import");
+
+    // 1. Oversized save (> 50 MB) must be rejected
+    let oversized = vec![b'a'; crate::documents::validator::MAX_DOCUMENT_SIZE_BYTES + 1];
+    let size_err = manager.save_document_bytes(meta.id, &oversized, Some("too big"));
+    assert!(size_err.is_err(), "save_document_bytes must reject payloads > 50 MB");
+
+    // 2. Tampered stored_filename escaping sandbox must be blocked before writing
+    let mut tampered = meta.clone();
+    tampered.stored_filename = "../../escaped_save.txt".to_string();
+    manager.database().save_document_metadata(&tampered).expect("save tampered meta");
+
+    let sandbox_err = manager.save_document_bytes(meta.id, b"evil overwrite", Some("escape"));
+    assert!(sandbox_err.is_err(), "save_document_bytes must block sandbox traversal");
+
+    // Verify no leftover .tmp files exist in documents_dir
+    let leftover_tmps: Vec<_> = std::fs::read_dir(manager.documents_dir())
+        .expect("read docs dir")
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "No .tmp files should remain after failed save");
+}
+
+#[test]
 fn test_document_manager_with_shared_database() {
     let dir = tempdir().expect("tempdir");
     let db = Arc::new(Database::open_in_memory().expect("in-memory db"));

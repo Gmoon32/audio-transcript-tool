@@ -1,4 +1,4 @@
-package com.ieltsspeakingstudio.client
+package com.ieltslisteningstudio.client
 
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge

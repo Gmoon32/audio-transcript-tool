@@ -1,0 +1,505 @@
+name: Release (4-OS Draft Pipeline)
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  # Re-run releases manually via GitHub UI -> "Use workflow from: Tag vX.Y.Z"
+  # (no `inputs.tag` so `github.ref` remains `refs/tags/v*` and satisfies the
+  # `release-signing` environment's tag-only deployment policy).
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Preflight & Create Draft Release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+      notes_b64: ${{ steps.notes.outputs.notes_b64 }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+
+      - name: Validate SemVer tag & CRLF-safe workspace version sync
+        id: meta
+        shell: bash
+        env:
+          GIT_REF: ${{ github.ref }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$GIT_REF" != refs/tags/v* ]]; then
+            echo "::error::Release workflow must run from a v* tag ref (got '$GIT_REF'). Use 'Use workflow from: Tag vX.Y.Z'."
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Invalid SemVer tag: $TAG"
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          IS_PRE=$([[ "$VERSION" == *-* ]] && echo "true" || echo "false")
+
+          node scripts/check-version-sync.mjs --tag "$TAG"
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "is_prerelease=$IS_PRE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Extract clean release notes
+        id: notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.env.VER || "";
+            let body = "";
+            if (fs.existsSync("CHANGELOG.md")) {
+              const md = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n");
+              const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const re = new RegExp(`^## \\[?v?${escaped}\\]?[^\\n]*\\n([\\s\\S]*?)(?=^## |$)`, "m");
+              const m = md.match(re);
+              if (m) body = m[1].trim();
+            }
+            fs.writeFileSync("/tmp/release-notes.md", body, "utf8");
+          '
+
+          if [[ ! -s /tmp/release-notes.md ]]; then
+            gh api "repos/$REPO/releases/generate-notes" \
+              -f tag_name="$TAG" --jq '.body' \
+              | sed '/^\*\*Full Changelog\*\*/d; s/ by @[^ ]* in https:\/\/github\.com\/[^ )]*//g' \
+              > /tmp/release-notes.md
+          fi
+
+          head -c 60000 /tmp/release-notes.md > /tmp/release-notes-clean.md
+          NOTES_B64=$(base64 -w0 /tmp/release-notes-clean.md)
+          echo "notes_b64=$NOTES_B64" >> "$GITHUB_OUTPUT"
+
+      - name: Create or reuse Draft GitHub Release
+        id: draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          EXISTING_ID=$(gh api "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == env.TAG and .draft == true) | .id" | head -n1 || true)
+
+          if [[ -n "$EXISTING_ID" ]]; then
+            RELEASE_ID="$EXISTING_ID"
+            gh api "repos/$REPO/releases/$RELEASE_ID" -X PATCH \
+              -f name="IELTS Listening Studio $TAG" \
+              -F prerelease="$IS_PRE" \
+              -F body=@/tmp/release-notes-clean.md >/dev/null
+          else
+            RELEASE_ID=$(gh api "repos/$REPO/releases" -X POST \
+              -f tag_name="$TAG" \
+              -f name="IELTS Listening Studio $TAG" \
+              -F draft=true \
+              -F prerelease="$IS_PRE" \
+              -F body=@/tmp/release-notes-clean.md \
+              --jq '.id')
+          fi
+
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Desktop (${{ matrix.label }})
+    needs: prepare
+    environment: release-signing
+    permissions:
+      contents: write
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            tauri_args: '--bundles nsis'
+            ggml_env: x86_64-msvc
+            osx_arch: ''
+            asset_name_pattern: ''
+          # Note: x86_64-apple-darwin is intentionally omitted because ort-sys 2.0.0-rc.15
+          # does not publish a prebuilt Intel macOS archive.
+          - label: macos-aarch64
+            os: macos-14
+            rust_target: aarch64-apple-darwin
+            tauri_args: '--target aarch64-apple-darwin'
+            ggml_env: arm64-apple
+            osx_arch: arm64
+            asset_name_pattern: '[name]_[arch][ext]'
+          - label: linux-x86_64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            tauri_args: '--bundles appimage,deb'
+            ggml_env: x86_64-unix
+            osx_arch: ''
+            asset_name_pattern: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install Rust toolchain (pinned to rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: '1.100.0'
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Linux packaging dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libssl-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf libxdo-dev libgtk-3-dev libfuse2
+
+      - name: Ensure CMake on macOS
+        if: startsWith(matrix.os, 'macos')
+        run: command -v cmake >/dev/null || brew install cmake
+
+      - name: Configure portable Whisper/GGML, CMake & Tauri build args
+        id: build_env
+        shell: bash
+        env:
+          RUNNER_OS_NAME: ${{ runner.os }}
+          MATRIX_OS: ${{ matrix.os }}
+          GGML_ENV: ${{ matrix.ggml_env }}
+          OSX_ARCH: ${{ matrix.osx_arch }}
+          BASE_TAURI_ARGS: ${{ matrix.tauri_args }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          CMAKE_BIN=$(command -v cmake)
+          if [[ "$RUNNER_OS_NAME" == "Windows" ]]; then
+            CMAKE_BIN=$(cygpath -w "$CMAKE_BIN")
+            mkdir -p target/release/deps target/release/examples
+          fi
+
+          # Portable x86-64-v3 baseline (2013+ CPUs): avoids AVX-512/AVX-VNNI SIGILL crashes.
+          # Trade-off: to support pre-2013 or budget Intel Celeron/Pentium Silver (SSE4.2-only)
+          # laptops at ~2-3x slower Whisper speed, flip GGML_AVX/GGML_AVX2/GGML_BMI2/GGML_FMA/GGML_F16C to OFF.
+          {
+            echo "CMAKE=$CMAKE_BIN"
+            echo "WHISPER_DONT_GENERATE_BINDINGS=1"
+            echo "GGML_NATIVE=OFF"
+            echo "GGML_AVX512=OFF"
+            echo "GGML_AVX_VNNI=OFF"
+            echo "GGML_CCACHE=OFF"
+            echo "GGML_SSE42=ON"
+          } >> "$GITHUB_ENV"
+
+          if [[ "$GGML_ENV" == "x86_64-msvc" ]]; then
+            {
+              echo "GGML_AVX=ON"
+              echo "GGML_AVX2=ON"
+              echo "GGML_BMI2=ON"
+            } >> "$GITHUB_ENV"
+          elif [[ "$GGML_ENV" == "x86_64-unix" ]]; then
+            {
+              echo "GGML_AVX=ON"
+              echo "GGML_AVX2=ON"
+              echo "GGML_BMI2=ON"
+              echo "GGML_FMA=ON"
+              echo "GGML_F16C=ON"
+            } >> "$GITHUB_ENV"
+          elif [[ "$GGML_ENV" == "arm64-apple" ]]; then
+            echo "GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16" >> "$GITHUB_ENV"
+          fi
+
+          if [[ -n "$OSX_ARCH" ]]; then
+            {
+              echo "CMAKE_OSX_ARCHITECTURES=$OSX_ARCH"
+              echo "MACOSX_DEPLOYMENT_TARGET=11.0"
+            } >> "$GITHUB_ENV"
+          fi
+
+          if [[ "$MATRIX_OS" == "ubuntu-22.04" ]]; then
+            # Cargo [profile.release] already sets strip = true; avoids linuxdeploy .relr.dyn failure.
+            echo "NO_STRIP=true" >> "$GITHUB_ENV"
+          fi
+
+          # Fork safety: only inject official updater endpoints & pubkey on the upstream repo.
+          TAURI_ARGS="$BASE_TAURI_ARGS"
+          if [[ "$REPO" == "Gmoon32/audio-transcript-tool" && -f "src-tauri/tauri.release.conf.json" ]]; then
+            TAURI_ARGS="$TAURI_ARGS --config src-tauri/tauri.release.conf.json"
+          fi
+          echo "tauri_args=$TAURI_ARGS" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: '. -> target'
+          key: release-${{ matrix.label }}
+
+      - name: Cache ONNX Runtime prebuilt static archives (ort-sys)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cache/ort.pyke.io
+            ~/Library/Caches/ort.pyke.io
+            ~/AppData/Local/ort.pyke.io
+          key: ort-dfbin-${{ matrix.label }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build & sign Tauri desktop bundles
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          releaseDraft: true
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: true
+          updaterJsonPreferNsis: true
+          releaseAssetNamePattern: ${{ matrix.asset_name_pattern }}
+          retryAttempts: 3
+          args: ${{ steps.build_env.outputs.tauri_args }}
+
+  build-android:
+    name: Build Android (arm64-v8a APK)
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: write
+    timeout-minutes: 60
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Setup JDK 21 (for AGP 9 / Gradle 9)
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Rust toolchain & aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: '1.100.0'
+          targets: aarch64-linux-android
+
+      - name: Install Android SDK 36, NDK 27 LTS & CMake/Ninja
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build unzip
+
+          ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$ANDROID_SDK_DIR/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | head -n1 || true)
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "::error::Unable to locate Android sdkmanager under $ANDROID_SDK_DIR"
+            exit 1
+          fi
+
+          NDK_VER="27.2.12479018"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_SDK_DIR" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_SDK_DIR" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;$NDK_VER"
+
+          CMAKE_BIN=$(command -v cmake)
+          {
+            echo "ANDROID_HOME=$ANDROID_SDK_DIR"
+            echo "ANDROID_SDK_ROOT=$ANDROID_SDK_DIR"
+            echo "ANDROID_COMPILE_SDK=36"
+            echo "ANDROID_TARGET_SDK=36"
+            echo "ANDROID_NDK_VERSION=$NDK_VER"
+            echo "NDK_HOME=$ANDROID_SDK_DIR/ndk/$NDK_VER"
+            echo "ANDROID_NDK_HOME=$ANDROID_SDK_DIR/ndk/$NDK_VER"
+            echo "CMAKE=$CMAKE_BIN"
+            echo "WHISPER_DONT_GENERATE_BINDINGS=1"
+            echo "GGML_NATIVE=OFF"
+            echo "GGML_CCACHE=OFF"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache Rust workspace (Android)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: '. -> target'
+          key: release-android-arm64
+
+      - name: Cache ONNX Runtime prebuilt static archives (Android)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-dfbin-android-arm64-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('src-tauri/gen/android/**/*.gradle*', 'src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Prepare optional Android release keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_B64" ]]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/android-release.keystore"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
+            chmod 600 "$KEYSTORE_FILE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "Configured Android release keystore signing."
+          else
+            echo "ANDROID_KEYSTORE_BASE64 not set; building unsigned release APK for Draft QA."
+          fi
+
+      - name: Build Android arm64 APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          npx tauri android build --target aarch64 --apk
+
+      - name: Verify APK native libs & upload to Draft Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK_DIR="src-tauri/gen/android/app/build/outputs/apk"
+          APK_SRC=$(find "$APK_DIR" -type f -name '*arm64*release*.apk' | head -n1 || true)
+          if [[ -z "$APK_SRC" ]]; then
+            APK_SRC=$(find "$APK_DIR" -type f -name '*release*.apk' | head -n1 || true)
+          fi
+          if [[ -z "$APK_SRC" ]]; then
+            echo "::error::No release APK found under $APK_DIR"
+            exit 1
+          fi
+
+          # Guard against UnsatisfiedLinkError: both the Rust cdylib and NDK libc++_shared.so must be packed.
+          APK_ENTRIES=$(unzip -Z1 "$APK_SRC")
+          if ! grep -qx 'lib/arm64-v8a/libielts_speaking_studio_lib.so' <<< "$APK_ENTRIES"; then
+            echo "::error::APK is missing lib/arm64-v8a/libielts_speaking_studio_lib.so"
+            exit 1
+          fi
+          if ! grep -qx 'lib/arm64-v8a/libc++_shared.so' <<< "$APK_ENTRIES"; then
+            echo "::error::APK is missing lib/arm64-v8a/libc++_shared.so (runtime UnsatisfiedLinkError)"
+            exit 1
+          fi
+
+          export ASSET_NAME="IELTS.Listening.Studio_${VERSION}_android-arm64.apk"
+          cp "$APK_SRC" "$RUNNER_TEMP/$ASSET_NAME"
+
+          # Delete existing draft asset with the same name so re-runs are idempotent.
+          EXISTING_ASSET_ID=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" \
+            --jq ".[] | select(.name == env.ASSET_NAME) | .id" | head -n1 || true)
+          if [[ -n "$EXISTING_ASSET_ID" ]]; then
+            gh api "repos/$REPO/releases/assets/$EXISTING_ASSET_ID" -X DELETE
+          fi
+
+          UPLOAD_URL=$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq '.upload_url' | sed 's/{?name,label}$//')
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary "@$RUNNER_TEMP/$ASSET_NAME" \
+            "${UPLOAD_URL}?name=${ASSET_NAME}" >/dev/null
+          echo "Uploaded $ASSET_NAME to Draft Release #$RELEASE_ID."
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/android-release.keystore"
+
+  assemble-manifest:
+    name: Assemble latest.json & SHA256SUMS (Draft)
+    needs: [prepare, build, build-android]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+
+      - name: Verify 4-OS assets, upload latest.json & SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NOTES_B64: ${{ needs.prepare.outputs.notes_b64 }}
+          REQUIRE_ANDROID_APK: 'true'
+          WRITE_SHA256SUMS: 'true'
+        run: node scripts/assemble-latest-json.mjs

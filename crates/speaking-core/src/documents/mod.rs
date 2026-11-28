@@ -158,7 +158,10 @@ impl DocumentManager {
         let temp_path = docs_dir.join(&temp_filename);
         let dest_path = docs_dir.join(&stored_filename);
 
-        fs::write(&temp_path, data)?;
+        if let Err(err) = fs::write(&temp_path, data) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(StorageError::DocumentIo(err));
+        }
         if let Err(_rename_err) = fs::rename(&temp_path, &dest_path) {
             // Fallback for cross-device moves
             let copy_res = fs::copy(&temp_path, &dest_path);
@@ -252,21 +255,63 @@ impl DocumentManager {
         bytes: &[u8],
         summary: Option<&str>,
     ) -> Result<DocumentMetadata, StorageError> {
+        if bytes.len() > validator::MAX_DOCUMENT_SIZE_BYTES {
+            return Err(StorageError::InvalidDocument(format!(
+                "Document exceeds maximum allowed size of 50 MB (got {:.2} MB).",
+                bytes.len() as f64 / (1024.0 * 1024.0)
+            )));
+        }
+
         let mut meta = self.get_document_metadata(id)?;
-        let file_hash = compute_sha256(bytes);
+
+        // Verify stored filename is strictly a single normal filename component (no path traversal)
+        if meta.stored_filename.is_empty()
+            || meta.stored_filename.contains('/')
+            || meta.stored_filename.contains('\\')
+            || Path::new(&meta.stored_filename)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(StorageError::InvalidDocument(
+                "Document path escapes storage sandbox".into(),
+            ));
+        }
 
         // Safe atomic write to documents directory
         let docs_dir = self.documents_dir();
         fs::create_dir_all(&docs_dir)?;
 
+        let dest_path = docs_dir.join(&meta.stored_filename);
+        let canon_dir = docs_dir.canonicalize()?;
+        if dest_path.exists() {
+            let canon_dest = dest_path.canonicalize()?;
+            if !canon_dest.starts_with(&canon_dir) {
+                return Err(StorageError::InvalidDocument(
+                    "Document path escapes storage sandbox".into(),
+                ));
+            }
+        } else if let Some(parent) = dest_path.parent() {
+            let canon_parent = parent.canonicalize()?;
+            if !canon_parent.starts_with(&canon_dir) {
+                return Err(StorageError::InvalidDocument(
+                    "Document path escapes storage sandbox".into(),
+                ));
+            }
+        }
+
+        let file_hash = compute_sha256(bytes);
+
         let temp_filename = format!("{}.tmp", Uuid::new_v4());
         let temp_path = docs_dir.join(&temp_filename);
-        let dest_path = docs_dir.join(&meta.stored_filename);
 
-        fs::write(&temp_path, bytes)?;
-        if let Err(_) = fs::rename(&temp_path, &dest_path) {
-            fs::copy(&temp_path, &dest_path)?;
+        if let Err(err) = fs::write(&temp_path, bytes) {
             let _ = fs::remove_file(&temp_path);
+            return Err(StorageError::DocumentIo(err));
+        }
+        if let Err(_rename_err) = fs::rename(&temp_path, &dest_path) {
+            let copy_res = fs::copy(&temp_path, &dest_path);
+            let _ = fs::remove_file(&temp_path);
+            copy_res?;
         }
 
         // Record revision history

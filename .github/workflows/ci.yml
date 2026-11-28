@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend, Version Sync & Release Scripts
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Verify workspace version sync
+        run: node scripts/check-version-sync.mjs
+
+      - name: Run release script tests
+        run: node --test scripts/release-scripts.test.mjs
+
+      - name: Run frontend unit tests
+        run: npm test
+
+      - name: Type-check TypeScript
+        run: npx tsc --noEmit
+
+      - name: Build frontend production bundle
+        run: npm run build
+
+  rust:
+    name: Rust Workspace (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-22.04
+            ggml_env: x86_64-unix
+          - label: windows-x86_64
+            os: windows-latest
+            ggml_env: x86_64-msvc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install Rust toolchain (pinned to rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: '1.100.0'
+
+      - name: Install Linux native dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libssl-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf libxdo-dev libgtk-3-dev
+
+      - name: Configure portable Whisper/GGML and CMake environment
+        shell: bash
+        env:
+          RUNNER_OS_NAME: ${{ runner.os }}
+          GGML_ENV: ${{ matrix.ggml_env }}
+        run: |
+          set -euo pipefail
+          CMAKE_BIN=$(command -v cmake)
+          if [[ "$RUNNER_OS_NAME" == "Windows" ]]; then
+            CMAKE_BIN=$(cygpath -w "$CMAKE_BIN")
+            mkdir -p target/debug/deps target/debug/examples
+          fi
+          {
+            echo "CMAKE=$CMAKE_BIN"
+            echo "WHISPER_DONT_GENERATE_BINDINGS=1"
+            echo "GGML_NATIVE=OFF"
+            echo "GGML_AVX512=OFF"
+            echo "GGML_AVX_VNNI=OFF"
+            echo "GGML_CCACHE=OFF"
+            echo "GGML_SSE42=ON"
+            echo "GGML_AVX=ON"
+            echo "GGML_AVX2=ON"
+            echo "GGML_BMI2=ON"
+          } >> "$GITHUB_ENV"
+
+          if [[ "$GGML_ENV" == "x86_64-unix" ]]; then
+            {
+              echo "GGML_FMA=ON"
+              echo "GGML_F16C=ON"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache Rust workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: '. -> target'
+          key: ci-${{ matrix.label }}
+
+      - name: Cache ONNX Runtime prebuilt static archives (ort-sys)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cache/ort.pyke.io
+            ~/Library/Caches/ort.pyke.io
+            ~/AppData/Local/ort.pyke.io
+          key: ort-dfbin-${{ matrix.label }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Run Cargo workspace tests
+        run: cargo test --workspace

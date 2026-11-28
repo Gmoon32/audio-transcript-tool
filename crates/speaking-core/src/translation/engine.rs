@@ -101,6 +101,71 @@ impl OpusMtEngine {
     const REPETITION_PENALTY: f32 = 1.18;
     const REPETITION_WINDOW: usize = 12;
 
+    const PAST_DECODER_KEY_NAMES: [&'static str; Self::NUM_LAYERS] = [
+        "past_key_values.0.decoder.key",
+        "past_key_values.1.decoder.key",
+        "past_key_values.2.decoder.key",
+        "past_key_values.3.decoder.key",
+        "past_key_values.4.decoder.key",
+        "past_key_values.5.decoder.key",
+    ];
+    const PAST_DECODER_VALUE_NAMES: [&'static str; Self::NUM_LAYERS] = [
+        "past_key_values.0.decoder.value",
+        "past_key_values.1.decoder.value",
+        "past_key_values.2.decoder.value",
+        "past_key_values.3.decoder.value",
+        "past_key_values.4.decoder.value",
+        "past_key_values.5.decoder.value",
+    ];
+    const PAST_ENCODER_KEY_NAMES: [&'static str; Self::NUM_LAYERS] = [
+        "past_key_values.0.encoder.key",
+        "past_key_values.1.encoder.key",
+        "past_key_values.2.encoder.key",
+        "past_key_values.3.encoder.key",
+        "past_key_values.4.encoder.key",
+        "past_key_values.5.encoder.key",
+    ];
+    const PAST_ENCODER_VALUE_NAMES: [&'static str; Self::NUM_LAYERS] = [
+        "past_key_values.0.encoder.value",
+        "past_key_values.1.encoder.value",
+        "past_key_values.2.encoder.value",
+        "past_key_values.3.encoder.value",
+        "past_key_values.4.encoder.value",
+        "past_key_values.5.encoder.value",
+    ];
+    const PRESENT_DECODER_KEY_NAMES: [&'static str; Self::NUM_LAYERS] = [
+        "present.0.decoder.key",
+        "present.1.decoder.key",
+        "present.2.decoder.key",
+        "present.3.decoder.key",
+        "present.4.decoder.key",
+        "present.5.decoder.key",
+    ];
+    const PRESENT_DECODER_VALUE_NAMES: [&'static str; Self::NUM_LAYERS] = [
+        "present.0.decoder.value",
+        "present.1.decoder.value",
+        "present.2.decoder.value",
+        "present.3.decoder.value",
+        "present.4.decoder.value",
+        "present.5.decoder.value",
+    ];
+    const PRESENT_ENCODER_KEY_NAMES: [&'static str; Self::NUM_LAYERS] = [
+        "present.0.encoder.key",
+        "present.1.encoder.key",
+        "present.2.encoder.key",
+        "present.3.encoder.key",
+        "present.4.encoder.key",
+        "present.5.encoder.key",
+    ];
+    const PRESENT_ENCODER_VALUE_NAMES: [&'static str; Self::NUM_LAYERS] = [
+        "present.0.encoder.value",
+        "present.1.encoder.value",
+        "present.2.encoder.value",
+        "present.3.encoder.value",
+        "present.4.encoder.value",
+        "present.5.encoder.value",
+    ];
+
     /// Creates an uninitialized (lazy-loading) OPUS-MT translation engine.
     pub fn new<P: AsRef<Path>>(models_dir: P) -> Self {
         Self {
@@ -299,7 +364,9 @@ impl OpusMtEngine {
             .run(encoder_inputs)
             .map_err(|e| TranslationError::Ort(format!("Encoder inference error: {}", e)))?;
 
-        let (hidden_shape, hidden_data) = encoder_outputs["last_hidden_state"]
+        let (hidden_shape, hidden_data) = encoder_outputs
+            .get("last_hidden_state")
+            .ok_or_else(|| TranslationError::Ort("Missing encoder output 'last_hidden_state'".to_string()))?
             .try_extract_tensor::<f32>()
             .map_err(|e| TranslationError::Ort(format!("Failed to extract hidden states: {}", e)))?;
         let enc_hidden_shape = hidden_shape.clone();
@@ -321,10 +388,12 @@ impl OpusMtEngine {
             .run(step0_inputs)
             .map_err(|e| TranslationError::Ort(format!("Decoder step 0 inference error: {}", e)))?;
 
-        let (_logits_shape, logits_slice) = step0_outputs["logits"]
+        let (_logits_shape, logits_slice) = step0_outputs
+            .get("logits")
+            .ok_or_else(|| TranslationError::Ort("Missing decoder step 0 output 'logits'".to_string()))?
             .try_extract_tensor::<f32>()
             .map_err(|e| TranslationError::Ort(format!("Failed to extract step 0 logits: {}", e)))?;
-        let last_logits = &logits_slice[logits_slice.len() - Self::VOCAB_SIZE..];
+        let last_logits = extract_last_logits(logits_slice, Self::VOCAB_SIZE, "beam step 0")?;
         let step0_top = top_k_log_probs(last_logits, &[], &sessions.tokenizer, false, num_beams);
 
         if step0_top.is_empty() {
@@ -344,23 +413,47 @@ impl OpusMtEngine {
         let mut dec_kv_dims = [0usize; 4];
 
         for i in 0..Self::NUM_LAYERS {
-            let (ek_shape, ek_data) = step0_outputs[format!("present.{}.encoder.key", i).as_str()]
+            let ek_name = Self::PRESENT_ENCODER_KEY_NAMES[i];
+            let ev_name = Self::PRESENT_ENCODER_VALUE_NAMES[i];
+            let dk_name = Self::PRESENT_DECODER_KEY_NAMES[i];
+            let dv_name = Self::PRESENT_DECODER_VALUE_NAMES[i];
+
+            let (ek_shape, ek_data) = step0_outputs
+                .get(ek_name)
+                .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", ek_name)))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Extract ek error: {}", e)))?;
-            let (_ev_shape, ev_data) = step0_outputs[format!("present.{}.encoder.value", i).as_str()]
+            let (_ev_shape, ev_data) = step0_outputs
+                .get(ev_name)
+                .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", ev_name)))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Extract ev error: {}", e)))?;
-            let (dk_shape, dk_data) = step0_outputs[format!("present.{}.decoder.key", i).as_str()]
+            let (dk_shape, dk_data) = step0_outputs
+                .get(dk_name)
+                .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", dk_name)))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Extract dk error: {}", e)))?;
-            let (_dv_shape, dv_data) = step0_outputs[format!("present.{}.decoder.value", i).as_str()]
+            let (_dv_shape, dv_data) = step0_outputs
+                .get(dv_name)
+                .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", dv_name)))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Extract dv error: {}", e)))?;
 
             if i == 0 {
+                if ek_shape.len() < 4 || dk_shape.len() < 4 {
+                    return Err(TranslationError::Ort(format!(
+                        "Unexpected KV cache rank (ek={}, dk={})",
+                        ek_shape.len(),
+                        dk_shape.len()
+                    )));
+                }
                 for d in 0..4 {
-                    enc_kv_dims[d] = ek_shape[d] as usize;
-                    dec_kv_dims[d] = dk_shape[d] as usize;
+                    enc_kv_dims[d] = usize::try_from(ek_shape[d]).map_err(|_| {
+                        TranslationError::Ort(format!("Negative encoder KV dim: {}", ek_shape[d]))
+                    })?;
+                    dec_kv_dims[d] = usize::try_from(dk_shape[d]).map_err(|_| {
+                        TranslationError::Ort(format!("Negative decoder KV dim: {}", dk_shape[d]))
+                    })?;
                 }
             }
             base_ek.push(ek_data.to_vec());
@@ -418,11 +511,25 @@ impl OpusMtEngine {
 
             let dec_input_ids: Vec<i64> = active_tokens
                 .iter()
-                .map(|toks| *toks.last().unwrap() as i64)
-                .collect();
+                .map(|toks| {
+                    toks.last()
+                        .copied()
+                        .map(|id| id as i64)
+                        .ok_or_else(|| TranslationError::Internal("Active beam has no tokens".to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let attn_slice = batched_attn.get(..b * seq_len).ok_or_else(|| {
+                TranslationError::Ort(format!(
+                    "Beam attention mask slice out of bounds (b={}, seq_len={}, buf={})",
+                    b,
+                    seq_len,
+                    batched_attn.len()
+                ))
+            })?;
 
             let mut past_inputs = ort::inputs![
-                "encoder_attention_mask" => TensorRef::from_array_view(([b, seq_len], &batched_attn[..b * seq_len]))
+                "encoder_attention_mask" => TensorRef::from_array_view(([b, seq_len], attn_slice))
                     .map_err(|e| TranslationError::Ort(format!("Beam past mask error: {}", e)))?,
                 "input_ids" => TensorRef::from_array_view(([b, 1], dec_input_ids.as_slice()))
                     .map_err(|e| TranslationError::Ort(format!("Beam past input error: {}", e)))?,
@@ -430,28 +537,35 @@ impl OpusMtEngine {
 
             let dk_shape = [b, dec_kv_dims[1], past_dec_len, dec_kv_dims[3]];
             let ek_shape = [b, enc_kv_dims[1], enc_kv_dims[2], enc_kv_dims[3]];
+            let ek_slice_len = b.saturating_mul(enc_beam_stride);
             for i in 0..Self::NUM_LAYERS {
+                let ek_slice = batched_ek[i].get(..ek_slice_len).ok_or_else(|| {
+                    TranslationError::Ort(format!("Beam encoder key slice out of bounds for layer {}", i))
+                })?;
+                let ev_slice = batched_ev[i].get(..ek_slice_len).ok_or_else(|| {
+                    TranslationError::Ort(format!("Beam encoder value slice out of bounds for layer {}", i))
+                })?;
                 past_inputs.push((
-                    format!("past_key_values.{}.decoder.key", i).into(),
+                    Self::PAST_DECODER_KEY_NAMES[i].into(),
                     TensorRef::from_array_view((dk_shape, batched_dk[i].as_slice()))
                         .map_err(|e| TranslationError::Ort(format!("Beam dk tensor error: {}", e)))?
                         .into(),
                 ));
                 past_inputs.push((
-                    format!("past_key_values.{}.decoder.value", i).into(),
+                    Self::PAST_DECODER_VALUE_NAMES[i].into(),
                     TensorRef::from_array_view((dk_shape, batched_dv[i].as_slice()))
                         .map_err(|e| TranslationError::Ort(format!("Beam dv tensor error: {}", e)))?
                         .into(),
                 ));
                 past_inputs.push((
-                    format!("past_key_values.{}.encoder.key", i).into(),
-                    TensorRef::from_array_view((ek_shape, &batched_ek[i][..b * enc_beam_stride]))
+                    Self::PAST_ENCODER_KEY_NAMES[i].into(),
+                    TensorRef::from_array_view((ek_shape, ek_slice))
                         .map_err(|e| TranslationError::Ort(format!("Beam ek tensor error: {}", e)))?
                         .into(),
                 ));
                 past_inputs.push((
-                    format!("past_key_values.{}.encoder.value", i).into(),
-                    TensorRef::from_array_view((ek_shape, &batched_ev[i][..b * enc_beam_stride]))
+                    Self::PAST_ENCODER_VALUE_NAMES[i].into(),
+                    TensorRef::from_array_view((ek_shape, ev_slice))
                         .map_err(|e| TranslationError::Ort(format!("Beam ev tensor error: {}", e)))?
                         .into(),
                 ));
@@ -462,15 +576,20 @@ impl OpusMtEngine {
                 .run(past_inputs)
                 .map_err(|e| TranslationError::Ort(format!("Beam decoder step error: {}", e)))?;
 
-            let (_ls, logits_slice) = step_outputs["logits"]
+            let (_ls, logits_slice) = step_outputs
+                .get("logits")
+                .ok_or_else(|| TranslationError::Ort("Missing beam decoder output 'logits'".to_string()))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Beam extract logits error: {}", e)))?;
 
             // Gather top candidates per active beam
             let mut all_candidates: Vec<(f32, usize, u32)> = Vec::with_capacity(b * num_beams * 2);
             for beam_idx in 0..b {
-                let row_start = beam_idx * Self::VOCAB_SIZE;
-                let row_logits = &logits_slice[row_start..row_start + Self::VOCAB_SIZE];
+                let row_start = beam_idx.checked_mul(Self::VOCAB_SIZE).ok_or_else(|| {
+                    TranslationError::Ort("Beam logits offset overflow".to_string())
+                })?;
+                let row_logits =
+                    extract_logits_row(logits_slice, row_start, Self::VOCAB_SIZE, "beam step")?;
                 let local_top = top_k_log_probs(
                     row_logits,
                     &active_tokens[beam_idx],
@@ -537,19 +656,36 @@ impl OpusMtEngine {
             let b_next = parent_indices.len();
 
             for i in 0..Self::NUM_LAYERS {
-                let (_dk_s, dk_data) = step_outputs[format!("present.{}.decoder.key", i).as_str()]
+                let dk_name = Self::PRESENT_DECODER_KEY_NAMES[i];
+                let dv_name = Self::PRESENT_DECODER_VALUE_NAMES[i];
+                let (_dk_s, dk_data) = step_outputs
+                    .get(dk_name)
+                    .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", dk_name)))?
                     .try_extract_tensor::<f32>()
                     .map_err(|e| TranslationError::Ort(format!("Beam extract next dk error: {}", e)))?;
-                let (_dv_s, dv_data) = step_outputs[format!("present.{}.decoder.value", i).as_str()]
+                let (_dv_s, dv_data) = step_outputs
+                    .get(dv_name)
+                    .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", dv_name)))?
                     .try_extract_tensor::<f32>()
                     .map_err(|e| TranslationError::Ort(format!("Beam extract next dv error: {}", e)))?;
 
                 let mut next_dk = Vec::with_capacity(b_next * dec_beam_stride);
                 let mut next_dv = Vec::with_capacity(b_next * dec_beam_stride);
                 for &p_idx in &parent_indices {
-                    let start = p_idx * dec_beam_stride;
-                    next_dk.extend_from_slice(&dk_data[start..start + dec_beam_stride]);
-                    next_dv.extend_from_slice(&dv_data[start..start + dec_beam_stride]);
+                    let start = p_idx.checked_mul(dec_beam_stride).ok_or_else(|| {
+                        TranslationError::Ort("Beam KV stride overflow".to_string())
+                    })?;
+                    let end = start.checked_add(dec_beam_stride).ok_or_else(|| {
+                        TranslationError::Ort("Beam KV slice overflow".to_string())
+                    })?;
+                    let dk_chunk = dk_data.get(start..end).ok_or_else(|| {
+                        TranslationError::Ort(format!("Beam dk tensor too short for layer {}", i))
+                    })?;
+                    let dv_chunk = dv_data.get(start..end).ok_or_else(|| {
+                        TranslationError::Ort(format!("Beam dv tensor too short for layer {}", i))
+                    })?;
+                    next_dk.extend_from_slice(dk_chunk);
+                    next_dv.extend_from_slice(dv_chunk);
                 }
                 batched_dk[i] = next_dk;
                 batched_dv[i] = next_dv;
@@ -636,7 +772,9 @@ impl OpusMtEngine {
             .run(encoder_inputs)
             .map_err(|e| TranslationError::Ort(format!("Encoder inference error: {}", e)))?;
 
-        let (hidden_shape, hidden_data) = encoder_outputs["last_hidden_state"]
+        let (hidden_shape, hidden_data) = encoder_outputs
+            .get("last_hidden_state")
+            .ok_or_else(|| TranslationError::Ort("Missing encoder output 'last_hidden_state'".to_string()))?
             .try_extract_tensor::<f32>()
             .map_err(|e| TranslationError::Ort(format!("Failed to extract hidden states: {}", e)))?;
         let enc_hidden_shape = hidden_shape.clone();
@@ -658,10 +796,12 @@ impl OpusMtEngine {
             .run(step0_inputs)
             .map_err(|e| TranslationError::Ort(format!("Decoder step 0 inference error: {}", e)))?;
 
-        let (_logits_shape, logits_slice) = step0_outputs["logits"]
+        let (_logits_shape, logits_slice) = step0_outputs
+            .get("logits")
+            .ok_or_else(|| TranslationError::Ort("Missing decoder step 0 output 'logits'".to_string()))?
             .try_extract_tensor::<f32>()
             .map_err(|e| TranslationError::Ort(format!("Failed to extract step 0 logits: {}", e)))?;
-        let last_token_logits = &logits_slice[logits_slice.len() - Self::VOCAB_SIZE..];
+        let last_token_logits = extract_last_logits(logits_slice, Self::VOCAB_SIZE, "greedy step 0")?;
 
         let best_id = select_next_token(last_token_logits, &[], &sessions.tokenizer);
         let next_token_id = best_id as i64;
@@ -682,16 +822,29 @@ impl OpusMtEngine {
         let mut past_values_decoder: Vec<(Shape, Vec<f32>)> = Vec::with_capacity(Self::NUM_LAYERS);
 
         for i in 0..Self::NUM_LAYERS {
-            let (ek_shape, ek_data) = step0_outputs[format!("present.{}.encoder.key", i).as_str()]
+            let ek_name = Self::PRESENT_ENCODER_KEY_NAMES[i];
+            let ev_name = Self::PRESENT_ENCODER_VALUE_NAMES[i];
+            let dk_name = Self::PRESENT_DECODER_KEY_NAMES[i];
+            let dv_name = Self::PRESENT_DECODER_VALUE_NAMES[i];
+
+            let (ek_shape, ek_data) = step0_outputs
+                .get(ek_name)
+                .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", ek_name)))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Extract ek error: {}", e)))?;
-            let (ev_shape, ev_data) = step0_outputs[format!("present.{}.encoder.value", i).as_str()]
+            let (ev_shape, ev_data) = step0_outputs
+                .get(ev_name)
+                .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", ev_name)))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Extract ev error: {}", e)))?;
-            let (dk_shape, dk_data) = step0_outputs[format!("present.{}.decoder.key", i).as_str()]
+            let (dk_shape, dk_data) = step0_outputs
+                .get(dk_name)
+                .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", dk_name)))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Extract dk error: {}", e)))?;
-            let (dv_shape, dv_data) = step0_outputs[format!("present.{}.decoder.value", i).as_str()]
+            let (dv_shape, dv_data) = step0_outputs
+                .get(dv_name)
+                .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", dv_name)))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Extract dv error: {}", e)))?;
 
@@ -723,25 +876,25 @@ impl OpusMtEngine {
 
             for i in 0..Self::NUM_LAYERS {
                 past_inputs.push((
-                    format!("past_key_values.{}.decoder.key", i).into(),
+                    Self::PAST_DECODER_KEY_NAMES[i].into(),
                     TensorRef::from_array_view((&past_keys_decoder[i].0[..], past_keys_decoder[i].1.as_slice()))
                         .map_err(|e| TranslationError::Ort(format!("Past dk tensor error: {}", e)))?
                         .into(),
                 ));
                 past_inputs.push((
-                    format!("past_key_values.{}.decoder.value", i).into(),
+                    Self::PAST_DECODER_VALUE_NAMES[i].into(),
                     TensorRef::from_array_view((&past_values_decoder[i].0[..], past_values_decoder[i].1.as_slice()))
                         .map_err(|e| TranslationError::Ort(format!("Past dv tensor error: {}", e)))?
                         .into(),
                 ));
                 past_inputs.push((
-                    format!("past_key_values.{}.encoder.key", i).into(),
+                    Self::PAST_ENCODER_KEY_NAMES[i].into(),
                     TensorRef::from_array_view((&past_keys_encoder[i].0[..], past_keys_encoder[i].1.as_slice()))
                         .map_err(|e| TranslationError::Ort(format!("Past ek tensor error: {}", e)))?
                         .into(),
                 ));
                 past_inputs.push((
-                    format!("past_key_values.{}.encoder.value", i).into(),
+                    Self::PAST_ENCODER_VALUE_NAMES[i].into(),
                     TensorRef::from_array_view((&past_values_encoder[i].0[..], past_values_encoder[i].1.as_slice()))
                         .map_err(|e| TranslationError::Ort(format!("Past ev tensor error: {}", e)))?
                         .into(),
@@ -753,10 +906,12 @@ impl OpusMtEngine {
                 .run(past_inputs)
                 .map_err(|e| TranslationError::Ort(format!("Decoder with past step error: {}", e)))?;
 
-            let (_logits_shape, logits_slice) = step_outputs["logits"]
+            let (_logits_shape, logits_slice) = step_outputs
+                .get("logits")
+                .ok_or_else(|| TranslationError::Ort("Missing decoder step output 'logits'".to_string()))?
                 .try_extract_tensor::<f32>()
                 .map_err(|e| TranslationError::Ort(format!("Extract step logits error: {}", e)))?;
-            let last_token_logits = &logits_slice[logits_slice.len() - Self::VOCAB_SIZE..];
+            let last_token_logits = extract_last_logits(logits_slice, Self::VOCAB_SIZE, "greedy step")?;
 
             let best_id = select_next_token(last_token_logits, &generated_tokens, &sessions.tokenizer);
             let next_token_id = best_id as i64;
@@ -776,10 +931,16 @@ impl OpusMtEngine {
 
             // Update decoder KV cache
             for i in 0..Self::NUM_LAYERS {
-                let (dk_shape, dk_data) = step_outputs[format!("present.{}.decoder.key", i).as_str()]
+                let dk_name = Self::PRESENT_DECODER_KEY_NAMES[i];
+                let dv_name = Self::PRESENT_DECODER_VALUE_NAMES[i];
+                let (dk_shape, dk_data) = step_outputs
+                    .get(dk_name)
+                    .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", dk_name)))?
                     .try_extract_tensor::<f32>()
                     .map_err(|e| TranslationError::Ort(format!("Extract next dk error: {}", e)))?;
-                let (dv_shape, dv_data) = step_outputs[format!("present.{}.decoder.value", i).as_str()]
+                let (dv_shape, dv_data) = step_outputs
+                    .get(dv_name)
+                    .ok_or_else(|| TranslationError::Ort(format!("Missing ONNX output '{}'", dv_name)))?
                     .try_extract_tensor::<f32>()
                     .map_err(|e| TranslationError::Ort(format!("Extract next dv error: {}", e)))?;
 
@@ -895,6 +1056,42 @@ impl OpusMtEngine {
     }
 }
 
+fn extract_last_logits<'a>(
+    logits_slice: &'a [f32],
+    vocab_size: usize,
+    context: &str,
+) -> Result<&'a [f32], TranslationError> {
+    let start = logits_slice.len().checked_sub(vocab_size).ok_or_else(|| {
+        TranslationError::Ort(format!(
+            "{}: logits slice shorter than vocab size (len={}, vocab={})",
+            context,
+            logits_slice.len(),
+            vocab_size
+        ))
+    })?;
+    Ok(&logits_slice[start..])
+}
+
+fn extract_logits_row<'a>(
+    logits_slice: &'a [f32],
+    offset: usize,
+    vocab_size: usize,
+    context: &str,
+) -> Result<&'a [f32], TranslationError> {
+    let end = offset.checked_add(vocab_size).ok_or_else(|| {
+        TranslationError::Ort(format!("{}: logits offset overflow", context))
+    })?;
+    logits_slice.get(offset..end).ok_or_else(|| {
+        TranslationError::Ort(format!(
+            "{}: logits row out of bounds (len={}, needed {}..{})",
+            context,
+            logits_slice.len(),
+            offset,
+            end
+        ))
+    })
+}
+
 /// Applies bad-word suppression, consecutive repeat blocking, 3-gram blocking,
 /// and windowed repetition penalty, then computes exact top-K log-probabilities
 /// in O(V) without allocating or sorting the full 53k vocabulary.
@@ -954,8 +1151,8 @@ fn top_k_log_probs(
 
             let mut score = val;
             if id != OpusMtEngine::EOS_TOKEN as usize
-                && !is_punctuation_token(tokenizer, uid)
                 && recent.contains(&uid)
+                && !is_punctuation_token(tokenizer, uid)
             {
                 score = if score > 0.0 {
                     score / OpusMtEngine::REPETITION_PENALTY
@@ -1026,8 +1223,8 @@ fn select_next_token(logits: &[f32], generated: &[u32], tokenizer: &Tokenizer) -
 
         let mut score = val;
         if id != OpusMtEngine::EOS_TOKEN as usize
-            && !is_punctuation_token(tokenizer, uid)
             && recent.contains(&uid)
+            && !is_punctuation_token(tokenizer, uid)
         {
             score = if score > 0.0 {
                 score / OpusMtEngine::REPETITION_PENALTY
@@ -1480,8 +1677,13 @@ fn strip_carrier_artifacts(source_fragment: &str, candidate: &str) -> String {
         || src_lower.starts_with("do not ");
     if !is_imperative_src {
         let lower = s.to_lowercase();
-        if let Some(rest) = lower.strip_prefix("hãy ") {
-            let byte_offset = s.len() - rest.len();
+        if lower.starts_with("hãy ") {
+            let prefix_chars = "hãy ".chars().count();
+            let byte_offset = s
+                .char_indices()
+                .nth(prefix_chars)
+                .map(|(idx, _)| idx)
+                .unwrap_or(s.len());
             let trimmed_rest = s[byte_offset..].trim();
             if trimmed_rest.chars().any(|c| c.is_alphabetic()) {
                 return trimmed_rest.to_string();
@@ -2053,5 +2255,53 @@ impl TranslationEngine for MockTranslationEngine {
             cached: false,
             idioms_detected: idioms,
         })
+    }
+}
+
+#[cfg(test)]
+mod engine_unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_carrier_artifacts_utf8_lowercase_expansion_no_panic() {
+        // Turkish capital dotted I ('\u{0130}', 2 bytes) lowercases to "i\u{0307}" (3 bytes),
+        // causing `lower.len() > s.len()` and an underflow/mid-char slice panic in naive byte subtraction.
+        let candidate = "Hãy \u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130} test";
+        let cleaned = strip_carrier_artifacts("test", candidate);
+        assert_eq!(cleaned, "\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130} test");
+    }
+
+    #[test]
+    fn test_extract_logits_bounds_guard() {
+        let data = [1.0f32, 2.0, 3.0, 4.0];
+        assert_eq!(extract_last_logits(&data, 2, "test").unwrap(), &[3.0, 4.0]);
+        assert!(extract_last_logits(&data, 5, "test").is_err());
+
+        assert_eq!(extract_logits_row(&data, 2, 2, "test").unwrap(), &[3.0, 4.0]);
+        assert!(extract_logits_row(&data, 3, 2, "test").is_err());
+        assert!(extract_logits_row(&data, usize::MAX, 2, "test").is_err());
+    }
+
+    #[test]
+    fn test_repetition_penalty_skips_punctuation_and_penalizes_recent_words() {
+        let tok_json = br#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"</s>":0,"<unk>":1,"hello":2,",":3,"world":4},"unk_token":"<unk>"}}"#;
+        let tokenizer = Tokenizer::from_bytes(tok_json).expect("minimal tokenizer");
+
+        // Token 2 ("hello") is in recent history (not last_tok), token 4 ("world") is not.
+        // Without penalty token 2 (10.0) beats token 4 (9.0); with 1.18 penalty: 10.0 / 1.18 = 8.47 < 9.0.
+        let logits = [0.0f32, 0.0, 10.0, 5.0, 9.0];
+        let picked = select_next_token(&logits, &[2, 3], &tokenizer);
+        assert_eq!(picked, 4, "recent content token should be penalized below fresh token");
+
+        // Punctuation token 3 (",") in recent history (not last_tok) must NOT be penalized.
+        let logits_punct = [0.0f32, 0.0, 8.0, 10.0, 9.0];
+        let picked_punct = select_next_token(&logits_punct, &[3, 2], &tokenizer);
+        assert_eq!(picked_punct, 3, "recent punctuation token must not be penalized");
+
+        // Verify top_k_log_probs ranks fresh token 4 above penalized recent token 2
+        let top = top_k_log_probs(&logits, &[2, 3], &tokenizer, false, 2);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].0, 4);
+        assert_eq!(top[1].0, 2);
     }
 }

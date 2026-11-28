@@ -458,7 +458,8 @@
 
   .audio-scrub-thumb {
     position: absolute;
-    inset-inline: 0;
+    left: 0;
+    width: 0;
     height: 10px;
     pointer-events: none;
   }
@@ -546,7 +547,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .audio-play-button, .audio-deck-control, .studio-secondary-button, .studio-primary-button, .studio-toolbar-button, .karaoke-word, .timeline-block, .timeline-silence { transition: none; }
+    .audio-play-button, .audio-deck-control, .studio-secondary-button, .studio-primary-button, .studio-toolbar-button, .karaoke-word, .timeline-block, .timeline-silence, .update-hairline-fill { transition: none; }
   }
 
   /* Zero-reflow 60fps karaoke word & timeline block states (driven via data-* attributes) */
@@ -623,6 +624,27 @@
   .timeline-silence[data-block-active="true"] {
     border-color: var(--accent-primary);
     background-color: color-mix(in srgb, var(--accent-soft) 60%, transparent);
+  }
+
+  .update-hairline {
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 2px;
+    height: 2px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--bg-tray);
+    pointer-events: none;
+  }
+
+  .update-hairline-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent-primary);
+    transform-origin: left center;
+    transition: transform 140ms linear;
   }
 }
 

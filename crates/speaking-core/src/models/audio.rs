@@ -8,6 +8,7 @@ pub enum AudioFormat {
     M4a,
     Aac,
     Flac,
+    Ogg,
     Unknown,
 }
 
@@ -19,6 +20,7 @@ impl std::fmt::Display for AudioFormat {
             Self::M4a => write!(f, "m4a"),
             Self::Aac => write!(f, "aac"),
             Self::Flac => write!(f, "flac"),
+            Self::Ogg => write!(f, "ogg"),
             Self::Unknown => write!(f, "unknown"),
         }
     }

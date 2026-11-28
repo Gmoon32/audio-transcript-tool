@@ -1,7 +1,8 @@
-use crate::audio::detect::detect_audio_format;
+use crate::audio::detect::{detect_audio_format_from_bytes, detect_audio_format_from_extension};
 use crate::errors::AudioError;
 use crate::models::audio::{AudioFormat, AudioMetadata};
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use symphonia::core::codecs::audio::{AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
 use symphonia::core::codecs::CodecParameters;
@@ -10,19 +11,30 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
-/// Reads metadata (duration, sample rate, channels, codec, file size) from an audio file.
+/// Reads metadata (duration, sample rate, channels, codec, file size) from an audio file
+/// using a single file handle.
 pub fn read_audio_metadata<P: AsRef<Path>>(path: P) -> Result<AudioMetadata, AudioError> {
     let path_ref = path.as_ref();
-    if !path_ref.exists() {
-        return Err(AudioError::FileNotFound(path_ref.display().to_string()));
-    }
+    let mut file = File::open(path_ref).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AudioError::FileNotFound(path_ref.display().to_string())
+        } else {
+            AudioError::IoError(e)
+        }
+    })?;
 
-    let file_metadata = std::fs::metadata(path_ref).map_err(AudioError::IoError)?;
-    let file_size_bytes = file_metadata.len();
+    let file_size_bytes = file.metadata().map_err(AudioError::IoError)?.len();
 
-    let format = detect_audio_format(path_ref)?;
+    let mut probe_buf = [0u8; 128];
+    let bytes_read = file.read(&mut probe_buf).map_err(AudioError::IoError)?;
+    let detected = detect_audio_format_from_bytes(&probe_buf[..bytes_read]);
+    let format = if detected != AudioFormat::Unknown {
+        detected
+    } else {
+        detect_audio_format_from_extension(path_ref)
+    };
 
-    let file = File::open(path_ref).map_err(AudioError::IoError)?;
+    file.seek(SeekFrom::Start(0)).map_err(AudioError::IoError)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     let mut hint = Hint::new();

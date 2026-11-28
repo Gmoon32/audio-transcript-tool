@@ -1,7 +1,9 @@
 //! Tauri 2 IPC commands mapping frontend calls to speaking-core domain services.
 //! Implements strict serialization matching API_CONTRACT.md and FRONTEND_HANDOFF.md.
 
-use crate::state::{AppState, JobRuntimeMeta};
+pub mod updater;
+
+use crate::state::{AppState, JobRuntimeMeta, MAX_RETAINED_JOB_RUNTIME};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use speaking_core::alignment::{align_words_with_options, AlignmentOptions, SpokenEnglishMode};
@@ -385,32 +387,54 @@ pub struct ExportTranscriptResponse {
 // Helper Functions
 // ============================================================================
 
+/// Rejects mutating operations and new background jobs while an update installation is tearing down the app.
+pub fn ensure_not_updating(state: &AppState) -> Result<(), CommandError> {
+    if state.is_updating.load(Ordering::SeqCst) {
+        return Err(CommandError::new(
+            "APP_UPDATING",
+            "Application is installing an update and cannot start new writes or jobs.",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the canonical cache key label for the actually loaded Whisper model kind,
+/// preventing fallback models from poisoning the cache entry of a missing requested model.
+pub fn resolve_effective_cache_model_key(resolved_kind: &ModelKind) -> String {
+    resolved_kind.to_string()
+}
+
 pub async fn resolve_transcript_inner(
     session_id: Option<Uuid>,
     transcript_id: Option<Uuid>,
     state: &AppState,
 ) -> Result<Transcript, CommandError> {
-    if let Some(t_id) = transcript_id {
-        state.database.get_transcript(t_id).map_err(CommandError::from)
-    } else if let Some(s_id) = session_id {
-        state
-            .database
-            .get_transcript_by_session(s_id)
-            .map_err(CommandError::from)?
-            .ok_or_else(|| {
-                CommandError::new(
-                    "TRANSCRIPT_NOT_FOUND",
-                    format!("Transcript for session '{}' not found", s_id),
-                    None,
-                )
-            })
-    } else {
-        Err(CommandError::new(
-            "INVALID_ARGUMENT",
-            "Either 'transcriptId' or 'sessionId' must be provided",
-            None,
-        ))
-    }
+    let database = state.database.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(t_id) = transcript_id {
+            database.get_transcript(t_id).map_err(CommandError::from)
+        } else if let Some(s_id) = session_id {
+            database
+                .get_transcript_by_session(s_id)
+                .map_err(CommandError::from)?
+                .ok_or_else(|| {
+                    CommandError::new(
+                        "TRANSCRIPT_NOT_FOUND",
+                        format!("Transcript for session '{}' not found", s_id),
+                        None,
+                    )
+                })
+        } else {
+            Err(CommandError::new(
+                "INVALID_ARGUMENT",
+                "Either 'transcriptId' or 'sessionId' must be provided",
+                None,
+            ))
+        }
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 const ALLOWED_AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "m4a", "ogg", "flac", "aac", "wave"];
@@ -419,7 +443,7 @@ const ALLOWED_AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "m4a", "ogg", "flac", 
 /// Returns `(display_name, safe_disk_filename)` after stripping path separators and validating extension.
 fn sanitize_audio_file_name(raw_name: &str, bytes: &[u8]) -> Result<(String, String), CommandError> {
     let base = raw_name
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .replace('\0', "")
@@ -454,6 +478,7 @@ fn sanitize_audio_file_name(raw_name: &str, bytes: &[u8]) -> Result<(String, Str
             AudioFormat::M4a => "m4a".to_string(),
             AudioFormat::Flac => "flac".to_string(),
             AudioFormat::Aac => "aac".to_string(),
+            AudioFormat::Ogg => "ogg".to_string(),
             AudioFormat::Unknown => {
                 return Err(CommandError::new(
                     "AUDIO_UNSUPPORTED_FORMAT",
@@ -578,6 +603,8 @@ pub async fn import_audio_bytes_inner(
     bytes: &[u8],
     state: &AppState,
 ) -> Result<ImportAudioBytesResponse, CommandError> {
+    ensure_not_updating(state)?;
+
     if bytes.is_empty() {
         return Err(CommandError::new(
             "AUDIO_EMPTY",
@@ -587,40 +614,48 @@ pub async fn import_audio_bytes_inner(
     }
 
     let (display_name, safe_disk_name) = sanitize_audio_file_name(&file_name, bytes)?;
+    let audio_dir = state.audio_dir.clone();
+    let owned_bytes = bytes.to_vec();
 
-    std::fs::create_dir_all(&state.audio_dir)?;
-    let audio_id = Uuid::new_v4();
-    let saved_path = state.audio_dir.join(format!("{}_{}", audio_id, safe_disk_name));
+    tokio::task::spawn_blocking(move || {
+        // Hash in-memory buffer directly instead of re-reading from disk after writing
+        let sha256 = speaking_core::storage::cache::compute_sha256(&owned_bytes);
 
-    std::fs::write(&saved_path, bytes)?;
+        std::fs::create_dir_all(&audio_dir)?;
+        let audio_id = Uuid::new_v4();
+        let saved_path = audio_dir.join(format!("{}_{}", audio_id, safe_disk_name));
 
-    let metadata = match read_audio_metadata(&saved_path) {
-        Ok(meta) => meta,
-        Err(err) => {
-            let _ = std::fs::remove_file(&saved_path);
-            return Err(CommandError::from(err));
-        }
-    };
+        std::fs::write(&saved_path, &owned_bytes)?;
 
-    let sha256 = speaking_core::storage::cache::compute_file_sha256(&saved_path).unwrap_or_default();
-    let duration_ms = if metadata.duration_secs.is_finite() && metadata.duration_secs > 0.0 {
-        (metadata.duration_secs * 1000.0).round() as u64
-    } else {
-        0
-    };
+        let metadata = match read_audio_metadata(&saved_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = std::fs::remove_file(&saved_path);
+                return Err(CommandError::from(err));
+            }
+        };
 
-    Ok(ImportAudioBytesResponse {
-        id: audio_id,
-        file_name: display_name,
-        format: format!("{:?}", metadata.format),
-        duration_ms,
-        sample_rate: metadata.sample_rate,
-        channels: metadata.channels,
-        file_size_bytes: metadata.file_size_bytes,
-        sha256,
-        created_at: Utc::now(),
-        file_path: saved_path.to_string_lossy().to_string(),
+        let duration_ms = if metadata.duration_secs.is_finite() && metadata.duration_secs > 0.0 {
+            (metadata.duration_secs * 1000.0).round() as u64
+        } else {
+            0
+        };
+
+        Ok(ImportAudioBytesResponse {
+            id: audio_id,
+            file_name: display_name,
+            format: format!("{:?}", metadata.format),
+            duration_ms,
+            sample_rate: metadata.sample_rate,
+            channels: metadata.channels,
+            file_size_bytes: metadata.file_size_bytes,
+            sha256,
+            created_at: Utc::now(),
+            file_path: saved_path.to_string_lossy().to_string(),
+        })
     })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// Core testable implementation of `import_document_bytes`.
@@ -630,6 +665,8 @@ pub async fn import_document_bytes_inner(
     session_id: Option<Uuid>,
     state: &AppState,
 ) -> Result<DocumentMetadata, CommandError> {
+    ensure_not_updating(state)?;
+
     if bytes.is_empty() {
         return Err(CommandError::new(
             "DOCUMENT_INVALID_FORMAT",
@@ -639,7 +676,7 @@ pub async fn import_document_bytes_inner(
     }
 
     let clean_name = file_name
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("document")
         .replace('\0', "")
@@ -651,10 +688,15 @@ pub async fn import_document_bytes_inner(
         clean_name
     };
 
-    state
-        .document_manager
-        .import_document_bytes(&effective_name, bytes, session_id)
-        .map_err(CommandError::from)
+    let document_manager = state.document_manager.clone();
+    let owned_bytes = bytes.to_vec();
+    tokio::task::spawn_blocking(move || {
+        document_manager
+            .import_document_bytes(&effective_name, &owned_bytes, session_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// Core testable implementation of `attach_document_to_session`.
@@ -663,22 +705,27 @@ pub async fn attach_document_to_session_inner(
     session_id: Uuid,
     state: &AppState,
 ) -> Result<DocumentMetadata, CommandError> {
-    let mut meta = state
-        .document_manager
-        .get_document_metadata(document_id)
-        .map_err(CommandError::from)?;
+    ensure_not_updating(state)?;
 
-    meta.session_id = Some(session_id);
-    state
-        .database
-        .save_document_metadata(&meta)
-        .map_err(CommandError::from)?;
-    state
-        .document_manager
-        .associate_session(document_id, session_id)
-        .map_err(CommandError::from)?;
+    let document_manager = state.document_manager.clone();
+    let database = state.database.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut meta = document_manager
+            .get_document_metadata(document_id)
+            .map_err(CommandError::from)?;
 
-    Ok(meta)
+        meta.session_id = Some(session_id);
+        database
+            .save_document_metadata(&meta)
+            .map_err(CommandError::from)?;
+        document_manager
+            .associate_session(document_id, session_id)
+            .map_err(CommandError::from)?;
+
+        Ok(meta)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// Alignment/DTW schema version mixed into `transcript_cache` settings hashes so pre-DTW
@@ -697,6 +744,7 @@ pub fn compute_transcription_settings_hash(
 }
 
 /// Core testable implementation of `start_transcription` with explicit Whisper model search directories.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_transcription_with_model_dirs(
     audio_path: Option<String>,
     file_path: Option<String>,
@@ -707,6 +755,8 @@ pub async fn start_transcription_with_model_dirs(
     state: &AppState,
     model_search_dirs: Vec<PathBuf>,
 ) -> Result<StartTranscriptionResponse, CommandError> {
+    ensure_not_updating(state)?;
+
     let model_name = options
         .as_ref()
         .and_then(|o| o.model.clone())
@@ -716,11 +766,15 @@ pub async fn start_transcription_with_model_dirs(
     let target_path = if let Some(p) = audio_path.or(file_path) {
         p
     } else if let Some(sid) = session_id {
-        if let Ok(session) = state.database.get_session(sid) {
-            session.audio_file_path.unwrap_or_default()
-        } else {
-            String::new()
-        }
+        let db = state.database.clone();
+        tokio::task::spawn_blocking(move || {
+            db.get_session(sid)
+                .ok()
+                .and_then(|s| s.audio_file_path)
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     } else if let Some(aid) = audio_id {
         aid.to_string()
     } else {
@@ -736,35 +790,57 @@ pub async fn start_transcription_with_model_dirs(
     }
 
     let settings_hash = compute_transcription_settings_hash(&options);
+    let requested_cache_model = resolve_effective_cache_model_key(&parse_whisper_model_kind(&model_name));
 
-    // Deterministic caching check: sha256 + model + settings
-    if let Ok(audio_hash) = speaking_core::storage::cache::compute_file_sha256(&target_path) {
+    // Compute audio SHA-256 ONCE on a blocking worker thread and reuse it for both cache lookup and worker.
+    let hash_target = PathBuf::from(&target_path);
+    let precomputed_audio_hash = tokio::task::spawn_blocking(move || {
+        speaking_core::storage::cache::compute_file_sha256(&hash_target).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    // Deterministic caching check: sha256 + canonical model + settings
+    if let Some(ref audio_hash) = precomputed_audio_hash {
+        let cache_db = state.database.clone();
         let cache_key = speaking_core::models::storage::CacheKey::new(
-            &audio_hash,
-            &model_name,
+            audio_hash,
+            &requested_cache_model,
             &settings_hash,
         );
 
-        if let Ok(Some(mut cached_transcript)) = state.database.get_cached_transcript(&cache_key) {
-            let needs_persist = match session_id {
-                Some(sid) if cached_transcript.session_id != Some(sid) => {
-                    cached_transcript.id = Uuid::new_v4();
-                    cached_transcript.session_id = Some(sid);
-                    cached_transcript.updated_at = Utc::now();
-                    true
+        let cached_hit = tokio::task::spawn_blocking(move || {
+            if let Ok(Some(mut cached_transcript)) = cache_db.get_cached_transcript(&cache_key) {
+                let needs_persist = match session_id {
+                    Some(sid) if cached_transcript.session_id != Some(sid) => {
+                        cached_transcript.id = Uuid::new_v4();
+                        cached_transcript.session_id = Some(sid);
+                        cached_transcript.updated_at = Utc::now();
+                        true
+                    }
+                    _ => cache_db.get_transcript(cached_transcript.id).is_err(),
+                };
+
+                if needs_persist {
+                    let _ = cache_db.save_transcript(&cached_transcript);
                 }
-                _ => state.database.get_transcript(cached_transcript.id).is_err(),
-            };
 
-            if needs_persist {
-                let _ = state.database.save_transcript(&cached_transcript);
+                Some(cached_transcript.id)
+            } else {
+                None
             }
+        })
+        .await
+        .ok()
+        .flatten();
 
+        if let Some(transcript_id) = cached_hit {
             return Ok(StartTranscriptionResponse {
                 job_id: Uuid::new_v4(),
                 status: "Completed".to_string(),
                 is_cached: true,
-                transcript_id: Some(cached_transcript.id),
+                transcript_id: Some(transcript_id),
             });
         }
     }
@@ -781,243 +857,298 @@ pub async fn start_transcription_with_model_dirs(
         .job_manager
         .submit_custom_job(target_path, move |cancel_flag, progress_tx, job_id| {
             Box::pin(async move {
-                let record_progress = |runtime: &Arc<tokio::sync::RwLock<std::collections::HashMap<Uuid, JobRuntimeMeta>>>,
-                                       tx: &tokio::sync::broadcast::Sender<JobProgress>,
-                                       progress_val: f32,
-                                       stage: &str,
-                                       message: String| {
-                    let runtime = runtime.clone();
-                    let tx = tx.clone();
-                    let stage_str = stage.to_string();
-                    async move {
-                        let progress_evt = JobProgress {
-                            job_id,
-                            progress: progress_val,
-                            stage: stage_str,
-                            message: Some(message),
-                            updated_at: Utc::now(),
-                        };
-                        {
-                            let mut guard = runtime.write().await;
-                            let entry = guard.entry(job_id).or_default();
-                            entry.session_id = session_id;
-                            entry.latest_progress = Some(progress_evt.clone());
-                        }
-                        let _ = tx.send(progress_evt);
-                    }
-                };
+                let job_runtime_for_cleanup = job_runtime.clone();
 
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-
-                // Verify audio file exists before decoding
-                if !Path::new(&worker_audio_path).is_file() {
-                    return Err(format!("Audio file not found on disk: {}", worker_audio_path));
-                }
-
-                // 1. Locate a real local Whisper GGML `.bin` model on disk
-                let requested_kind = parse_whisper_model_kind(&worker_model_name);
-                let (resolved_dir, resolved_model_path, resolved_kind) =
-                    match find_local_whisper_model(&model_search_dirs, &requested_kind) {
-                        Some(found) => found,
-                        None => {
-                            return Err(
-                                "Whisper model file not found. Place ggml-base.en.bin (or ggml-tiny.en.bin) in the project's models/ folder to enable offline transcription."
-                                    .to_string(),
-                            );
+                let work_result: Result<(), String> = async {
+                    let record_progress = |runtime: &Arc<tokio::sync::RwLock<std::collections::HashMap<Uuid, JobRuntimeMeta>>>,
+                                           tx: &tokio::sync::broadcast::Sender<JobProgress>,
+                                           progress_val: f32,
+                                           stage: &str,
+                                           message: String| {
+                        let runtime = runtime.clone();
+                        let tx = tx.clone();
+                        let stage_str = stage.to_string();
+                        async move {
+                            let now = Utc::now();
+                            let progress_evt = JobProgress {
+                                job_id,
+                                progress: progress_val,
+                                stage: stage_str,
+                                message: Some(message),
+                                updated_at: now,
+                            };
+                            {
+                                let mut guard = runtime.write().await;
+                                let entry = guard.entry(job_id).or_default();
+                                entry.session_id = session_id;
+                                entry.latest_progress = Some(progress_evt.clone());
+                                entry.updated_at = now;
+                            }
+                            let _ = tx.send(progress_evt);
                         }
                     };
 
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-
-                // 2. Decode & resample audio to 16kHz mono f32 PCM
-                record_progress(
-                    &job_runtime,
-                    &progress_tx,
-                    0.15,
-                    "Decoding audio",
-                    "Decoding and resampling audio to 16kHz mono PCM".to_string(),
-                )
-                .await;
-
-                let decode_path = PathBuf::from(&worker_audio_path);
-                let (pcm, audio_hash) = tokio::task::spawn_blocking(move || {
-                    let hash = speaking_core::storage::cache::compute_file_sha256(&decode_path)
-                        .unwrap_or_default();
-                    let pcm = decode_and_resample(&decode_path)?;
-                    Ok::<_, speaking_core::errors::AudioError>((pcm, hash))
-                })
-                .await
-                .map_err(|e| format!("Audio decoding task failed: {}", e))?
-                .map_err(|e| format!("Failed to decode audio file: {}", e))?;
-
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-
-                // 3. Load Whisper model context on blocking worker thread
-                let loaded_model_label = resolved_kind.to_string();
-                record_progress(
-                    &job_runtime,
-                    &progress_tx,
-                    0.35,
-                    "Loading Whisper model",
-                    format!("Loading offline Whisper model ({})", loaded_model_label),
-                )
-                .await;
-
-                let model_path_clone = resolved_model_path.clone();
-                let model_kind_clone = resolved_kind.clone();
-                let engine = tokio::task::spawn_blocking(move || {
-                    let manager = ModelManager::new(&resolved_dir);
-                    manager.load_model_from_file(&model_path_clone, Some(model_kind_clone))
-                })
-                .await
-                .map_err(|e| format!("Whisper model loading task failed: {}", e))?
-                .map_err(|e| format!("Failed to load Whisper model: {}", e))?;
-
-                resource_manager.on_whisper_loaded(&loaded_model_label).await;
-
-                if cancel_flag.load(Ordering::SeqCst) {
-                    drop(engine);
-                    resource_manager.on_whisper_unloaded().await;
-                    return Ok(());
-                }
-
-                // 4. Execute real offline Whisper speech-to-text inference
-                record_progress(
-                    &job_runtime,
-                    &progress_tx,
-                    0.55,
-                    "Transcribing speech",
-                    format!("Running offline Whisper inference ({})", loaded_model_label),
-                )
-                .await;
-
-                let tx_options = TranscriptionOptions {
-                    language: worker_options
-                        .as_ref()
-                        .and_then(|o| o.language.clone())
-                        .or_else(|| Some("en".to_string())),
-                    task: TranscriptionTask::Transcribe,
-                    temperature: worker_options
-                        .as_ref()
-                        .and_then(|o| o.temperature)
-                        .or(Some(0.0)),
-                    initial_prompt: None,
-                    word_timestamps: true,
-                    speed_up: false,
-                };
-
-                let samples = pcm.samples;
-                let inference_res = tokio::task::spawn_blocking(move || {
-                    let res = engine.transcribe(&samples, &tx_options);
-                    drop(engine);
-                    res
-                })
-                .await;
-
-                resource_manager.on_whisper_unloaded().await;
-
-                let transcription_result = inference_res
-                    .map_err(|e| format!("Whisper inference task failed: {}", e))?
-                    .map_err(|e| format!("Whisper transcription failed: {}", e))?;
-
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-
-                // 5. Align word timestamps and build natural sentence segments
-                record_progress(
-                    &job_runtime,
-                    &progress_tx,
-                    0.85,
-                    "Aligning timestamps",
-                    "Aligning word timestamps and segmenting sentences".to_string(),
-                )
-                .await;
-
-                let spoken_mode = match worker_options
-                    .as_ref()
-                    .and_then(|o| o.spoken_mode.as_deref())
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("expand") | Some("expand_canonical") | Some("canonical") => {
-                        SpokenEnglishMode::ExpandCanonical
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Ok(());
                     }
-                    _ => SpokenEnglishMode::PreserveSpoken,
-                };
 
-                let align_options = AlignmentOptions {
-                    spoken_english_mode: spoken_mode,
-                    ..Default::default()
-                };
+                    // Verify audio file exists before decoding
+                    if !Path::new(&worker_audio_path).is_file() {
+                        return Err(format!("Audio file not found on disk: {}", worker_audio_path));
+                    }
 
-                let words = align_words_with_options(&transcription_result.segments, &align_options)
-                    .map_err(|e| format!("Word timestamp alignment failed: {}", e))?;
+                    // 1. Locate a real local Whisper GGML `.bin` model on disk
+                    let requested_kind = parse_whisper_model_kind(&worker_model_name);
+                    let (resolved_dir, resolved_model_path, resolved_kind) =
+                        match find_local_whisper_model(&model_search_dirs, &requested_kind) {
+                            Some(found) => found,
+                            None => {
+                                return Err(
+                                    "Whisper model file not found. Place ggml-base.en.bin (or ggml-tiny.en.bin) in the project's models/ folder to enable offline transcription."
+                                        .to_string(),
+                                );
+                            }
+                        };
 
-                let sentences = segment_sentences(&words, &SegmentationOptions::default());
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
 
-                let full_text = if !sentences.is_empty() {
-                    sentences
-                        .iter()
-                        .map(|s| s.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                } else {
-                    transcription_result.text.trim().to_string()
-                };
+                    // 2. Decode & resample audio to 16kHz mono f32 PCM (reusing precomputed audio hash)
+                    record_progress(
+                        &job_runtime,
+                        &progress_tx,
+                        0.15,
+                        "Decoding audio",
+                        "Decoding and resampling audio to 16kHz mono PCM".to_string(),
+                    )
+                    .await;
 
-                let language = transcription_result
-                    .language
-                    .or_else(|| worker_options.as_ref().and_then(|o| o.language.clone()))
-                    .unwrap_or_else(|| "en".to_string());
+                    let decode_path = PathBuf::from(&worker_audio_path);
+                    let (pcm, audio_hash) = tokio::task::spawn_blocking(move || {
+                        let hash = precomputed_audio_hash.unwrap_or_else(|| {
+                            speaking_core::storage::cache::compute_file_sha256(&decode_path)
+                                .unwrap_or_default()
+                        });
+                        let pcm = decode_and_resample(&decode_path)?;
+                        Ok::<_, speaking_core::errors::AudioError>((pcm, hash))
+                    })
+                    .await
+                    .map_err(|e| format!("Audio decoding task failed: {}", e))?
+                    .map_err(|e| format!("Failed to decode audio file: {}", e))?;
 
-                let now = Utc::now();
-                let transcript = Transcript {
-                    id: Uuid::new_v4(),
-                    session_id,
-                    audio_hash: audio_hash.clone(),
-                    mode: TranscriptMode::RawAsr,
-                    language,
-                    full_text,
-                    words,
-                    sentences,
-                    version: 1,
-                    created_at: now,
-                    updated_at: now,
-                };
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
 
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return Ok(());
+                    // 3. Load Whisper model context on blocking worker thread honoring `enable_dtw`
+                    let loaded_model_label = resolve_effective_cache_model_key(&resolved_kind);
+                    let enable_dtw = worker_options
+                        .as_ref()
+                        .and_then(|o| o.enable_dtw)
+                        .unwrap_or(true);
+                    record_progress(
+                        &job_runtime,
+                        &progress_tx,
+                        0.35,
+                        "Loading Whisper model",
+                        format!("Loading offline Whisper model ({})", loaded_model_label),
+                    )
+                    .await;
+
+                    let model_path_clone = resolved_model_path.clone();
+                    let model_kind_clone = resolved_kind.clone();
+                    let engine = tokio::task::spawn_blocking(move || {
+                        let manager = ModelManager::new(&resolved_dir);
+                        manager.load_model_from_file_with_options(
+                            &model_path_clone,
+                            Some(model_kind_clone),
+                            enable_dtw,
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("Whisper model loading task failed: {}", e))?
+                    .map_err(|e| format!("Failed to load Whisper model: {}", e))?;
+
+                    resource_manager.on_whisper_loaded(&loaded_model_label).await;
+
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        drop(engine);
+                        resource_manager.on_whisper_unloaded().await;
+                        return Ok(());
+                    }
+
+                    // 4. Execute real offline Whisper speech-to-text inference with mid-inference abort
+                    record_progress(
+                        &job_runtime,
+                        &progress_tx,
+                        0.55,
+                        "Transcribing speech",
+                        format!("Running offline Whisper inference ({})", loaded_model_label),
+                    )
+                    .await;
+
+                    let tx_options = TranscriptionOptions {
+                        language: worker_options
+                            .as_ref()
+                            .and_then(|o| o.language.clone())
+                            .or_else(|| Some("en".to_string())),
+                        task: TranscriptionTask::Transcribe,
+                        temperature: worker_options
+                            .as_ref()
+                            .and_then(|o| o.temperature)
+                            .or(Some(0.0)),
+                        initial_prompt: None,
+                        word_timestamps: true,
+                        speed_up: false,
+                    };
+
+                    let samples = pcm.samples;
+                    let cancel_for_whisper = Arc::clone(&cancel_flag);
+                    let inference_res = tokio::task::spawn_blocking(move || {
+                        let res = engine.transcribe_with_cancel(
+                            &samples,
+                            &tx_options,
+                            Some(cancel_for_whisper),
+                        );
+                        drop(engine);
+                        res
+                    })
+                    .await;
+
+                    resource_manager.on_whisper_unloaded().await;
+
+                    let transcription_result = match inference_res {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(speaking_core::errors::TranscriptionError::Cancelled)) => {
+                            return Ok(());
+                        }
+                        Ok(Err(e)) => {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                return Ok(());
+                            }
+                            return Err(format!("Whisper transcription failed: {}", e));
+                        }
+                        Err(e) => return Err(format!("Whisper inference task failed: {}", e)),
+                    };
+
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+
+                    // 5. Align word timestamps and build natural sentence segments
+                    record_progress(
+                        &job_runtime,
+                        &progress_tx,
+                        0.85,
+                        "Aligning timestamps",
+                        "Aligning word timestamps and segmenting sentences".to_string(),
+                    )
+                    .await;
+
+                    let spoken_mode = match worker_options
+                        .as_ref()
+                        .and_then(|o| o.spoken_mode.as_deref())
+                        .map(|s| s.to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("expand") | Some("expand_canonical") | Some("canonical") => {
+                            SpokenEnglishMode::ExpandCanonical
+                        }
+                        _ => SpokenEnglishMode::PreserveSpoken,
+                    };
+
+                    let align_options = AlignmentOptions {
+                        spoken_english_mode: spoken_mode,
+                        ..Default::default()
+                    };
+
+                    let words =
+                        align_words_with_options(&transcription_result.segments, &align_options)
+                            .map_err(|e| format!("Word timestamp alignment failed: {}", e))?;
+
+                    let sentences = segment_sentences(&words, &SegmentationOptions::default());
+
+                    let full_text = if !sentences.is_empty() {
+                        sentences
+                            .iter()
+                            .map(|s| s.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        transcription_result.text.trim().to_string()
+                    };
+
+                    let language = transcription_result
+                        .language
+                        .or_else(|| worker_options.as_ref().and_then(|o| o.language.clone()))
+                        .unwrap_or_else(|| "en".to_string());
+
+                    let now = Utc::now();
+                    let transcript = Transcript {
+                        id: Uuid::new_v4(),
+                        session_id,
+                        audio_hash: audio_hash.clone(),
+                        mode: TranscriptMode::RawAsr,
+                        language,
+                        full_text,
+                        words,
+                        sentences,
+                        version: 1,
+                        created_at: now,
+                        updated_at: now,
+                    };
+
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+
+                    // 6. Persist transcript & populate deterministic SQLite cache under `loaded_model_label`
+                    let transcript_id = transcript.id;
+                    let save_db = database.clone();
+                    let cache_model_label = loaded_model_label.clone();
+                    let cache_settings_hash = worker_settings_hash.clone();
+                    let cache_audio_hash = audio_hash.clone();
+
+                    tokio::task::spawn_blocking(move || {
+                        save_db
+                            .save_transcript(&transcript)
+                            .map_err(|e| format!("Failed to save transcript to SQLite: {}", e))?;
+
+                        if !cache_audio_hash.is_empty() {
+                            let cache_key = speaking_core::models::storage::CacheKey::new(
+                                &cache_audio_hash,
+                                &cache_model_label,
+                                &cache_settings_hash,
+                            );
+                            let _ = save_db.cache_transcript_direct(&cache_key, &transcript);
+                        }
+                        Ok::<_, String>(())
+                    })
+                    .await
+                    .map_err(|e| format!("Transcript persistence task failed: {}", e))??;
+
+                    {
+                        let mut guard = job_runtime.write().await;
+                        let entry = guard.entry(job_id).or_default();
+                        entry.session_id = session_id;
+                        entry.transcript_id = Some(transcript_id);
+                        entry.updated_at = Utc::now();
+                    }
+
+                    Ok(())
                 }
-
-                // 6. Persist transcript & populate deterministic SQLite cache
-                database
-                    .save_transcript(&transcript)
-                    .map_err(|e| format!("Failed to save transcript to SQLite: {}", e))?;
-
-                if !audio_hash.is_empty() {
-                    let cache_key = speaking_core::models::storage::CacheKey::new(
-                        &audio_hash,
-                        &worker_model_name,
-                        &worker_settings_hash,
-                    );
-                    let _ = database.cache_transcript_direct(&cache_key, &transcript);
-                }
+                .await;
 
                 {
-                    let mut guard = job_runtime.write().await;
+                    let mut guard = job_runtime_for_cleanup.write().await;
                     let entry = guard.entry(job_id).or_default();
-                    entry.session_id = session_id;
-                    entry.transcript_id = Some(transcript.id);
+                    entry.finished = true;
+                    entry.updated_at = Utc::now();
+                    AppState::prune_finished_job_runtime(&mut guard, MAX_RETAINED_JOB_RUNTIME);
                 }
 
-                Ok(())
+                work_result
             })
         })
         .await
@@ -1025,8 +1156,10 @@ pub async fn start_transcription_with_model_dirs(
 
     {
         let mut guard = state.job_runtime.write().await;
+        AppState::prune_finished_job_runtime(&mut guard, MAX_RETAINED_JOB_RUNTIME);
         let entry = guard.entry(job_id).or_default();
         entry.session_id = session_id;
+        entry.updated_at = Utc::now();
     }
 
     Ok(StartTranscriptionResponse {
@@ -1052,28 +1185,37 @@ pub async fn import_audio(
         .ok_or_else(|| CommandError::new("AUDIO_INVALID_INPUT", "Missing filePath parameter", None))?;
 
     let path_buf = PathBuf::from(&raw_path);
-    let metadata = read_audio_metadata(&path_buf)?;
+    tokio::task::spawn_blocking(move || {
+        let metadata = read_audio_metadata(&path_buf)?;
 
-    let file_name = path_buf
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("recording.wav")
-        .to_string();
+        let file_name = path_buf
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("recording.wav")
+            .to_string();
 
-    let sha256 = speaking_core::storage::cache::compute_file_sha256(&path_buf).unwrap_or_default();
-    let duration_ms = (metadata.duration_secs * 1000.0).round() as u64;
+        let sha256 =
+            speaking_core::storage::cache::compute_file_sha256(&path_buf).unwrap_or_default();
+        let duration_ms = if metadata.duration_secs.is_finite() && metadata.duration_secs > 0.0 {
+            (metadata.duration_secs * 1000.0).round() as u64
+        } else {
+            0
+        };
 
-    Ok(ImportAudioResponse {
-        id: Uuid::new_v4(),
-        file_name,
-        format: format!("{:?}", metadata.format),
-        duration_ms,
-        sample_rate: metadata.sample_rate,
-        channels: metadata.channels,
-        file_size_bytes: metadata.file_size_bytes,
-        sha256,
-        created_at: Utc::now(),
+        Ok(ImportAudioResponse {
+            id: Uuid::new_v4(),
+            file_name,
+            format: format!("{:?}", metadata.format),
+            duration_ms,
+            sample_rate: metadata.sample_rate,
+            channels: metadata.channels,
+            file_size_bytes: metadata.file_size_bytes,
+            sha256,
+            created_at: Utc::now(),
+        })
     })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// 1b. `import_audio_bytes`: Accepts Tauri v2 raw binary `InvokeBody::Raw` bytes + `x-file-name` header
@@ -1310,7 +1452,7 @@ pub async fn get_word_at_time_inner(
     let lookup = core_lookup_at_time(&transcript, time_ms);
 
     let current_word = lookup.word.as_ref().map(|w| {
-        let index = transcript.words.iter().position(|tw| tw.id == w.id).unwrap_or(0);
+        let index = lookup.word_index.unwrap_or(0);
         CurrentWordPayload {
             index,
             id: w.id,
@@ -1327,12 +1469,10 @@ pub async fn get_word_at_time_inner(
         }
     });
 
-    let current_segment_index = lookup.sentence.as_ref().and_then(|s| {
-        transcript.sentences.iter().position(|ts| ts.id == s.id)
-    });
+    let current_segment_index = lookup.sentence_index;
 
     let current_sentence = lookup.sentence.as_ref().map(|s| {
-        let index = transcript.sentences.iter().position(|ts| ts.id == s.id).unwrap_or(0);
+        let index = lookup.sentence_index.unwrap_or(0);
         CurrentSentencePayload {
             index,
             id: s.id,
@@ -1342,9 +1482,9 @@ pub async fn get_word_at_time_inner(
         }
     });
 
-    let next_word_start_ms = current_word.as_ref().and_then(|cw| {
-        transcript.words.get(cw.index + 1).map(|w| w.start_ms)
-    });
+    let next_word_start_ms = current_word
+        .as_ref()
+        .and_then(|cw| transcript.words.get(cw.index + 1).map(|w| w.start_ms));
 
     Ok(WordAtTimeResponse {
         time_ms,
@@ -1453,14 +1593,20 @@ pub async fn import_document(
     session_id: Option<Uuid>,
     state: State<'_, AppState>,
 ) -> Result<ImportDocumentResponse, CommandError> {
+    ensure_not_updating(&state)?;
+
     let resolved_path = file_path
         .or(path)
         .ok_or_else(|| CommandError::new("INVALID_ARGUMENT", "Missing filePath parameter", None))?;
 
-    let meta = state
-        .document_manager
-        .import_document(&resolved_path, session_id)
-        .map_err(CommandError::from)?;
+    let document_manager = state.document_manager.clone();
+    let meta = tokio::task::spawn_blocking(move || {
+        document_manager
+            .import_document(&resolved_path, session_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))??;
 
     let page_count = meta.page_count.unwrap_or(1);
     let paragraph_count = page_count.max(1) * 4;
@@ -1568,16 +1714,49 @@ pub async fn get_document_metadata(
     })
 }
 
-/// Reads raw binary bytes of a document (for PDF rendering in pdfjs-dist or DOCX in docx-preview).
+/// Core testable implementation of `read_document_content`.
+pub async fn read_document_content_inner(
+    document_id: Uuid,
+    state: &AppState,
+) -> Result<Vec<u8>, CommandError> {
+    let document_manager = state.document_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        document_manager
+            .read_document_bytes(document_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
+}
+
+/// Core testable implementation of `save_document_bytes`.
+pub async fn save_document_bytes_inner(
+    document_id: Uuid,
+    bytes: Vec<u8>,
+    summary: Option<String>,
+    state: &AppState,
+) -> Result<DocumentMetadata, CommandError> {
+    ensure_not_updating(state)?;
+
+    let document_manager = state.document_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        document_manager
+            .save_document_bytes(document_id, &bytes, summary.as_deref())
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
+}
+
+/// Reads raw binary bytes of a document via Tauri v2 raw binary `Response`
+/// (zero JSON array serialization overhead for large PDF/DOCX files).
 #[tauri::command]
 pub async fn read_document_content(
     document_id: Uuid,
     state: State<'_, AppState>,
-) -> Result<Vec<u8>, String> {
-    state
-        .document_manager
-        .read_document_bytes(document_id)
-        .map_err(|e| e.to_string())
+) -> Result<tauri::ipc::Response, CommandError> {
+    let bytes = read_document_content_inner(document_id, &state).await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Reads document text content as a UTF-8 string (specifically for TXT IELTS prompt files).
@@ -1585,11 +1764,15 @@ pub async fn read_document_content(
 pub async fn read_document_text(
     document_id: Uuid,
     state: State<'_, AppState>,
-) -> Result<String, String> {
-    state
-        .document_manager
-        .read_document_text(document_id)
-        .map_err(|e| e.to_string())
+) -> Result<String, CommandError> {
+    let document_manager = state.document_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        document_manager
+            .read_document_text(document_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// Saves updated text content to a document, recording a new revision and updating metadata.
@@ -1599,25 +1782,69 @@ pub async fn save_document_text(
     content: String,
     summary: Option<String>,
     state: State<'_, AppState>,
-) -> Result<DocumentMetadata, String> {
-    state
-        .document_manager
-        .save_document_text(document_id, &content, summary.as_deref())
-        .map_err(|e| e.to_string())
+) -> Result<DocumentMetadata, CommandError> {
+    ensure_not_updating(&state)?;
+
+    let document_manager = state.document_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        document_manager
+            .save_document_text(document_id, &content, summary.as_deref())
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
-/// Saves updated raw bytes to a document, recording a new revision and updating metadata.
+/// Saves updated raw bytes to a document via Tauri v2 raw binary `InvokeBody::Raw`,
+/// reading `x-document-id` (required UUID) and optional percent-encoded `x-summary` headers.
 #[tauri::command]
 pub async fn save_document_bytes(
-    document_id: Uuid,
-    bytes: Vec<u8>,
-    summary: Option<String>,
+    request: tauri::ipc::Request<'_>,
     state: State<'_, AppState>,
-) -> Result<DocumentMetadata, String> {
-    state
-        .document_manager
-        .save_document_bytes(document_id, &bytes, summary.as_deref())
-        .map_err(|e| e.to_string())
+) -> Result<DocumentMetadata, CommandError> {
+    ensure_not_updating(&state)?;
+
+    let raw_bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err(CommandError::new(
+                "DOCUMENT_INVALID_FORMAT",
+                "save_document_bytes requires a raw binary Uint8Array/ArrayBuffer IPC body with an x-document-id header.",
+                None,
+            ));
+        }
+    };
+
+    let raw_doc_id = request
+        .headers()
+        .get("x-document-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CommandError::new(
+                "INVALID_ARGUMENT",
+                "Missing required x-document-id header for save_document_bytes.",
+                None,
+            )
+        })?;
+
+    let document_id = Uuid::parse_str(raw_doc_id).map_err(|_| {
+        CommandError::new(
+            "INVALID_ARGUMENT",
+            format!("Invalid x-document-id UUID header: '{}'", raw_doc_id),
+            None,
+        )
+    })?;
+
+    let summary = request
+        .headers()
+        .get("x-summary")
+        .and_then(|v| v.to_str().ok())
+        .map(percent_decode_utf8)
+        .filter(|s| !s.is_empty());
+
+    save_document_bytes_inner(document_id, raw_bytes, summary, &state).await
 }
 
 /// Retrieves all annotations (highlights, freetext, pen drawings) for a document.
@@ -1625,11 +1852,15 @@ pub async fn save_document_bytes(
 pub async fn get_document_annotations(
     document_id: Uuid,
     state: State<'_, AppState>,
-) -> Result<Vec<DocumentAnnotation>, String> {
-    state
-        .document_manager
-        .get_document_annotations(document_id)
-        .map_err(|e| e.to_string())
+) -> Result<Vec<DocumentAnnotation>, CommandError> {
+    let document_manager = state.document_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        document_manager
+            .get_document_annotations(document_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// Saves or updates annotations for a document, returning the complete current list.
@@ -1638,11 +1869,17 @@ pub async fn save_document_annotations(
     document_id: Uuid,
     annotations: Vec<DocumentAnnotationInput>,
     state: State<'_, AppState>,
-) -> Result<Vec<DocumentAnnotation>, String> {
-    state
-        .document_manager
-        .save_document_annotations(document_id, &annotations)
-        .map_err(|e| e.to_string())
+) -> Result<Vec<DocumentAnnotation>, CommandError> {
+    ensure_not_updating(&state)?;
+
+    let document_manager = state.document_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        document_manager
+            .save_document_annotations(document_id, &annotations)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// Deletes a document from both local storage and database.
@@ -1650,11 +1887,17 @@ pub async fn save_document_annotations(
 pub async fn delete_document(
     document_id: Uuid,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    state
-        .document_manager
-        .delete_document(document_id)
-        .map_err(|e| e.to_string())
+) -> Result<(), CommandError> {
+    ensure_not_updating(&state)?;
+
+    let document_manager = state.document_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        document_manager
+            .delete_document(document_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// Lists all documents associated with a learning session.
@@ -1662,11 +1905,15 @@ pub async fn delete_document(
 pub async fn list_documents_for_session(
     session_id: Uuid,
     state: State<'_, AppState>,
-) -> Result<Vec<DocumentMetadata>, String> {
-    state
-        .document_manager
-        .list_documents_for_session(session_id)
-        .map_err(|e| e.to_string())
+) -> Result<Vec<DocumentMetadata>, CommandError> {
+    let document_manager = state.document_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        document_manager
+            .list_documents_for_session(session_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// 13. `list_learning_sessions`: Lists all persisted learning study sessions.
@@ -1674,7 +1921,10 @@ pub async fn list_documents_for_session(
 pub async fn list_learning_sessions(
     state: State<'_, AppState>,
 ) -> Result<Vec<LearningSession>, CommandError> {
-    state.database.list_sessions().map_err(CommandError::from)
+    let database = state.database.clone();
+    tokio::task::spawn_blocking(move || database.list_sessions().map_err(CommandError::from))
+        .await
+        .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// 14. `save_learning_session`: Persists or updates a session associating audio, transcript, and documents.
@@ -1683,7 +1933,12 @@ pub async fn save_learning_session(
     session: LearningSession,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
-    state.database.save_session(&session).map_err(CommandError::from)
+    ensure_not_updating(&state)?;
+
+    let database = state.database.clone();
+    tokio::task::spawn_blocking(move || database.save_session(&session).map_err(CommandError::from))
+        .await
+        .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// 15. `delete_learning_session`: Deletes a study session and unlinks associated assets.
@@ -1693,11 +1948,20 @@ pub async fn delete_learning_session(
     id: Option<Uuid>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
+    ensure_not_updating(&state)?;
+
     let target_id = session_id
         .or(id)
         .ok_or_else(|| CommandError::new("INVALID_ARGUMENT", "Missing sessionId parameter", None))?;
 
-    state.database.delete_session(target_id).map_err(CommandError::from)
+    let database = state.database.clone();
+    tokio::task::spawn_blocking(move || {
+        database
+            .delete_session(target_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
 /// 16. `export_transcript`: Exports transcript in standard format (`txt`, `json`, `srt`, `vtt`).
@@ -1709,13 +1973,23 @@ pub async fn export_transcript(
     output_path: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ExportTranscriptResponse, CommandError> {
-    let transcript = resolve_transcript_inner(session_id, transcript_id, &state).await?;
-    let content = core_export_transcript(&transcript, format).map_err(CommandError::from)?;
-    let bytes_written = content.as_bytes().len();
-
-    if let Some(ref path_str) = output_path {
-        std::fs::write(path_str, &content).map_err(CommandError::from)?;
+    if output_path.is_some() {
+        ensure_not_updating(&state)?;
     }
+
+    let transcript = resolve_transcript_inner(session_id, transcript_id, &state).await?;
+    let path_for_write = output_path.clone();
+
+    let (content, bytes_written) = tokio::task::spawn_blocking(move || {
+        let content = core_export_transcript(&transcript, format).map_err(CommandError::from)?;
+        let bytes_written = content.len();
+        if let Some(ref path_str) = path_for_write {
+            std::fs::write(path_str, &content).map_err(CommandError::from)?;
+        }
+        Ok::<_, CommandError>((content, bytes_written))
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))??;
 
     Ok(ExportTranscriptResponse {
         success: true,
@@ -1776,7 +2050,8 @@ pub async fn translate_text_inner(
         .clone()
         .unwrap_or_else(|| "opus-mt-en-vi-int8".to_string());
 
-    let engine = state.translation_engine.clone();
+    state.refresh_translation_engine_if_needed();
+    let engine = state.translation_engine.engine();
     let task_res = tokio::task::spawn_blocking(move || engine.translate(&text, &opts))
         .await
         .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
@@ -1806,6 +2081,8 @@ pub async fn translate_transcript_inner(
 ) -> Result<TranscriptTranslationResponse, CommandError> {
     use speaking_core::translation::TranslationEngine;
 
+    ensure_not_updating(state)?;
+
     let start_time = std::time::Instant::now();
     let opts = options.unwrap_or_default();
     let model_name = opts
@@ -1814,7 +2091,8 @@ pub async fn translate_transcript_inner(
         .unwrap_or_else(|| "opus-mt-en-vi-int8".to_string());
 
     let transcript = resolve_transcript_inner(Some(session_id), None, state).await?;
-    let engine = state.translation_engine.clone();
+    state.refresh_translation_engine_if_needed();
+    let engine = state.translation_engine.engine();
     let sentences = transcript.sentences;
 
     let task_res = tokio::task::spawn_blocking(move || {
@@ -1854,9 +2132,12 @@ pub async fn translate_transcript_inner(
     let (translated_sentences, cached_count, db_records) = task_res?;
     let total_sentences = translated_sentences.len();
 
-    let _ = state
-        .database
-        .save_transcript_translations(&session_id.to_string(), &db_records);
+    let save_db = state.database.clone();
+    let sid_str = session_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        save_db.save_transcript_translations(&sid_str, &db_records)
+    })
+    .await;
 
     Ok(TranscriptTranslationResponse {
         session_id,
@@ -1888,14 +2169,27 @@ pub async fn translate_transcript(
     translate_transcript_inner(session_id, options, &state).await
 }
 
-/// 19. `get_transcript_translation`: Retrieves cached sentence translations for a session.
-#[tauri::command]
-pub async fn get_transcript_translation(
+/// Core testable implementation of `get_transcript_translation`, hydrating sentence timestamps from the session's `Transcript`.
+pub async fn get_transcript_translation_inner(
     session_id: Uuid,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<Option<TranscriptTranslationResponse>, CommandError> {
-    let rows = state.database.get_transcript_translations(&session_id.to_string())
-        .map_err(CommandError::from)?;
+    let database = state.database.clone();
+    let sid_str = session_id.to_string();
+
+    let (rows, transcript) = tokio::task::spawn_blocking(move || {
+        let rows = database
+            .get_transcript_translations(&sid_str)
+            .map_err(CommandError::from)?;
+        let transcript = if rows.is_empty() {
+            None
+        } else {
+            database.get_transcript_by_session(session_id).ok().flatten()
+        };
+        Ok::<_, CommandError>((rows, transcript))
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))??;
 
     if rows.is_empty() {
         return Ok(None);
@@ -1906,10 +2200,15 @@ pub async fn get_transcript_translation(
         .into_iter()
         .map(|(idx, src, trans)| {
             let idioms = normalizer.detect_idioms(&src);
+            let (start_time, end_time) = transcript
+                .as_ref()
+                .and_then(|t| t.sentences.get(idx))
+                .map(|s| (s.start_ms as f64 / 1000.0, s.end_ms as f64 / 1000.0))
+                .unwrap_or((0.0, 0.0));
             speaking_core::models::translation::TranslatedSentence {
                 sentence_index: idx,
-                start_time: 0.0,
-                end_time: 0.0,
+                start_time,
+                end_time,
                 original_text: src,
                 translated_text: trans,
                 idioms,
@@ -1928,6 +2227,15 @@ pub async fn get_transcript_translation(
     }))
 }
 
+/// 19. `get_transcript_translation`: Retrieves cached sentence translations for a session.
+#[tauri::command]
+pub async fn get_transcript_translation(
+    session_id: Uuid,
+    state: State<'_, AppState>,
+) -> Result<Option<TranscriptTranslationResponse>, CommandError> {
+    get_transcript_translation_inner(session_id, &state).await
+}
+
 /// 20. `unload_translation_model`: Frees OPUS-MT ONNX models from RAM to reclaim memory.
 #[tauri::command]
 pub async fn unload_translation_model(
@@ -1938,13 +2246,21 @@ pub async fn unload_translation_model(
     Ok(true)
 }
 
-/// 21. `unload_transcription_model`: Frees Whisper context from RAM.
+/// Core testable implementation of `unload_transcription_model` guarded against active jobs.
+pub async fn unload_transcription_model_inner(state: &AppState) -> Result<bool, CommandError> {
+    if state.job_manager.active_job_count().await > 0 {
+        return Ok(false);
+    }
+    state.resource_manager.on_whisper_unloaded().await;
+    Ok(true)
+}
+
+/// 21. `unload_transcription_model`: Frees Whisper context status when no transcription job is active.
 #[tauri::command]
 pub async fn unload_transcription_model(
     state: State<'_, AppState>,
 ) -> Result<bool, CommandError> {
-    state.resource_manager.on_whisper_unloaded().await;
-    Ok(true)
+    unload_transcription_model_inner(&state).await
 }
 
 /// 22. `get_model_status`: Returns current RAM status of Whisper and OPUS-MT models.
@@ -1966,20 +2282,32 @@ pub async fn get_model_status(
 pub async fn clear_translation_cache(
     state: State<'_, AppState>,
 ) -> Result<usize, CommandError> {
-    state.database.clear_translation_cache().map_err(CommandError::from)
+    ensure_not_updating(&state)?;
+
+    let database = state.database.clone();
+    tokio::task::spawn_blocking(move || {
+        database
+            .clear_translation_cache()
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
-/// 24. `preload_translation_model`: Eagerly warms up OPUS-MT ONNX models into RAM ahead of time.
+/// 24. `preload_translation_model`: Eagerly warms up OPUS-MT ONNX models into RAM ahead of time,
+/// re-resolving candidate directories first so weights dropped into `<app_dir>/models/opus-mt-en-vi`
+/// after startup are detected without restarting.
 #[tauri::command]
 pub async fn preload_translation_model(
     state: State<'_, AppState>,
 ) -> Result<bool, CommandError> {
-    let engine = state.translation_engine.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        engine.preload()
-    })
-    .await
-    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
+    ensure_not_updating(&state)?;
+    state.refresh_translation_engine_if_needed();
+
+    let engine = state.translation_engine.engine();
+    let res = tokio::task::spawn_blocking(move || engine.preload())
+        .await
+        .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
 
     res.map_err(CommandError::from)?;
     state.resource_manager.on_translation_loaded("opus-mt-en-vi-int8").await;

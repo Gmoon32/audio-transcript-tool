@@ -6,6 +6,7 @@ pub mod state;
 
 use state::AppState;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use tauri::{Emitter, Manager};
 
 /// Resolves a persistent per-user application data directory for SQLite, imported audio, and documents.
@@ -38,7 +39,9 @@ fn resolve_persistent_app_dir<R: tauri::Runtime>(app: &tauri::App<R>) -> PathBuf
 }
 
 /// Sets up background progress & terminal state event forwarding to Tauri frontend windows.
-pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn setup_app<R: tauri::Runtime>(
+    app: &mut tauri::App<R>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let app_handle = app.handle().clone();
     let state = app.state::<AppState>();
     let mut progress_rx = state.job_manager.subscribe_progress();
@@ -99,11 +102,24 @@ pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<d
     let app_handle = app.handle().clone();
     let translation_engine = state.translation_engine.clone();
     let resource_manager = state.resource_manager.clone();
+    let is_updating = state.is_updating.clone();
     tauri::async_runtime::spawn(async move {
+        if is_updating.load(Ordering::SeqCst) {
+            return;
+        }
+        let engine_for_unload = translation_engine.clone();
         let res = tokio::task::spawn_blocking(move || translation_engine.preload()).await;
 
+        if is_updating.load(Ordering::SeqCst) {
+            engine_for_unload.unload();
+            resource_manager.on_translation_unloaded().await;
+            return;
+        }
+
         if let Ok(Ok(())) = res {
-            resource_manager.on_translation_loaded("opus-mt-en-vi-int8").await;
+            resource_manager
+                .on_translation_loaded("opus-mt-en-vi-int8")
+                .await;
             #[cfg(debug_assertions)]
             eprintln!("[speaking-core] OPUS-MT translation engine preloaded and warm in RAM, ready for instant translation.");
         } else if let Ok(Err(_err)) = res {
@@ -119,7 +135,19 @@ pub fn setup_app<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<d
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            // Register desktop updater plugin only when `plugins.updater` is configured
+            // (official release overlay) so local dev and community fork builds launch cleanly.
+            #[cfg(desktop)]
+            {
+                if commands::updater::has_updater_plugin_config(app.config()) {
+                    app.handle()
+                        .plugin(tauri_plugin_updater::Builder::new().build())?;
+                }
+            }
+
             let app_dir = resolve_persistent_app_dir(app);
             let db_path = app_dir.join("studio.db");
             let docs_dir = app_dir.join("documents");
@@ -167,6 +195,13 @@ pub fn run() {
             commands::get_model_status,
             commands::clear_translation_cache,
             commands::preload_translation_model,
+            commands::updater::get_updater_runtime_info,
+            commands::updater::check_for_update,
+            commands::updater::download_update,
+            commands::updater::cancel_update_download,
+            commands::updater::discard_pending_update,
+            commands::updater::install_update_and_relaunch,
+            commands::updater::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

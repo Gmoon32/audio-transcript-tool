@@ -50,3 +50,23 @@ pub fn resample_to_16k(samples: &[f32], source_rate: u32) -> Result<Vec<f32>, Au
 
     Ok(result)
 }
+
+/// Resamples owned mono f32 PCM audio from `source_rate` to 16 kHz,
+/// returning the input `Vec` directly without cloning when `source_rate == 16_000`.
+pub fn resample_to_16k_owned(samples: Vec<f32>, source_rate: u32) -> Result<Vec<f32>, AudioError> {
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if source_rate == 0 {
+        return Err(AudioError::ResampleError(
+            "Invalid source sample rate: 0 Hz".to_string(),
+        ));
+    }
+
+    if source_rate == TARGET_SAMPLE_RATE {
+        return Ok(samples);
+    }
+
+    resample_to_16k(&samples, source_rate)
+}

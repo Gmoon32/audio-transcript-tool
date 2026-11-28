@@ -253,3 +253,39 @@ fn test_detect_m4a_aac_and_flac_formats() {
     let flac_bytes = b"fLaC\x00\x00\x00\x22\x10\x00\x10\x00";
     assert_eq!(detect_audio_format_from_bytes(flac_bytes), AudioFormat::Flac);
 }
+
+#[test]
+fn test_detect_rejects_non_audio_iso_bmff_ftyp_brands() {
+    assert_eq!(
+        detect_audio_format_from_bytes(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"),
+        AudioFormat::Unknown
+    );
+    assert_eq!(
+        detect_audio_format_from_bytes(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00"),
+        AudioFormat::Unknown
+    );
+    assert_eq!(
+        detect_audio_format_from_bytes(b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00"),
+        AudioFormat::Unknown
+    );
+}
+
+#[test]
+fn test_detect_ogg_magic_bytes_and_extension() {
+    assert_eq!(
+        detect_audio_format_from_bytes(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00"),
+        AudioFormat::Ogg
+    );
+    assert_eq!(detect_audio_format_from_extension("clip.ogg"), AudioFormat::Ogg);
+    assert_eq!(detect_audio_format_from_extension("clip.OGG"), AudioFormat::Ogg);
+    assert_eq!(AudioFormat::Ogg.to_string(), "ogg");
+}
+
+#[test]
+fn test_resample_to_16k_owned_zero_clone_passthrough() {
+    let input: Vec<f32> = (0..1600).map(|i| (i as f32 / 1600.0).sin()).collect();
+    let ptr_before = input.as_ptr();
+    let output = resample_to_16k_owned(input, 16_000).expect("16k passthrough");
+    assert_eq!(output.as_ptr(), ptr_before, "16kHz owned path should move without cloning");
+    assert_eq!(output.len(), 1600);
+}

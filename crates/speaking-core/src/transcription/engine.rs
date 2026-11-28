@@ -1,3 +1,5 @@
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperError};
 
@@ -627,6 +629,37 @@ pub trait TranscriptionEngine: Send + Sync {
         audio_samples: &[f32],
         options: &TranscriptionOptions,
     ) -> Result<TranscriptionResult, TranscriptionError>;
+
+    /// Transcribes 16kHz mono f32 PCM samples with cooperative cancellation via `cancel_flag`.
+    /// When `cancel_flag` becomes `true`, inference aborts promptly and returns
+    /// `Err(TranscriptionError::Cancelled)`.
+    fn transcribe_with_cancel(
+        &self,
+        audio_samples: &[f32],
+        options: &TranscriptionOptions,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<TranscriptionResult, TranscriptionError> {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(TranscriptionError::Cancelled);
+        }
+        self.transcribe(audio_samples, options)
+    }
+}
+
+/// C abort trampoline invoked periodically by `whisper.cpp` (`ggml_abort_callback`).
+///
+/// NOTE: We wire the raw C callback + `Arc::as_ptr(flag)` instead of `whisper-rs 0.16.0`'s
+/// `FullParams::set_abort_callback_safe` because upstream `0.16.0` passes `trampoline::<F>`
+/// for a double-boxed `Box<dyn FnMut() -> bool>` fat pointer (UB + memory leak).
+unsafe extern "C" fn whisper_abort_callback(user_data: *mut c_void) -> bool {
+    if user_data.is_null() {
+        return false;
+    }
+    let flag = &*(user_data as *const AtomicBool);
+    flag.load(Ordering::Acquire)
 }
 
 /// Production speech recognition engine backed by local Whisper C++ GGML models via `whisper-rs`.
@@ -744,6 +777,22 @@ impl TranscriptionEngine for WhisperEngine {
         audio_samples: &[f32],
         options: &TranscriptionOptions,
     ) -> Result<TranscriptionResult, TranscriptionError> {
+        self.transcribe_with_cancel(audio_samples, options, None)
+    }
+
+    fn transcribe_with_cancel(
+        &self,
+        audio_samples: &[f32],
+        options: &TranscriptionOptions,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<TranscriptionResult, TranscriptionError> {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(TranscriptionError::Cancelled);
+        }
+
         if audio_samples.is_empty() {
             return Err(TranscriptionError::InvalidAudio(
                 "Audio sample buffer is empty".to_string(),
@@ -800,6 +849,16 @@ impl TranscriptionEngine for WhisperEngine {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
 
+        // Wire cooperative abort callback so mid-inference C++ Whisper halts promptly on cancel
+        if let Some(ref flag) = cancel_flag {
+            // SAFETY: `flag` is owned by `cancel_flag` on this stack frame and outlives
+            // the synchronous `state.full(params, inference_samples)` call below.
+            unsafe {
+                params.set_abort_callback(Some(whisper_abort_callback));
+                params.set_abort_callback_user_data(Arc::as_ptr(flag) as *mut c_void);
+            }
+        }
+
         // Pad very short clips to >= 1.0s so whisper.cpp DTW median filter (width 7)
         // never triggers `WHISPER_ASSERT(filter_width < a->ne[2])`.
         let padded_buf: Vec<f32>;
@@ -814,9 +873,16 @@ impl TranscriptionEngine for WhisperEngine {
         };
 
         // Execute inference
-        state
-            .full(params, inference_samples)
-            .map_err(|e: WhisperError| TranscriptionError::InferenceFailed(e.to_string()))?;
+        let full_res = state.full(params, inference_samples);
+
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(TranscriptionError::Cancelled);
+        }
+
+        full_res.map_err(|e: WhisperError| TranscriptionError::InferenceFailed(e.to_string()))?;
 
         // Extract segments & refine token timestamps using DTW + original PCM energy
         let segments = self.extract_segments(&state, audio_samples)?;

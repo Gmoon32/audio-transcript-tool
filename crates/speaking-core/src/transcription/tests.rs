@@ -95,6 +95,37 @@ fn test_model_manager_missing_model_returns_error() {
         }
         _ => panic!("Expected ModelNotFound error"),
     }
+
+    let result_no_dtw = manager.load_model_from_file_with_options(
+        temp.path().join("missing.bin"),
+        Some(ModelKind::TinyEn),
+        false,
+    );
+    assert!(matches!(
+        result_no_dtw,
+        Err(crate::errors::TranscriptionError::ModelNotFound(_))
+    ));
+}
+
+#[test]
+fn test_transcribe_with_cancel_flag_aborts_when_set() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let engine = MockTranscriptionEngine::new("Cooperative cancellation test");
+    let samples = vec![0.0f32; 16_000];
+    let options = TranscriptionOptions::default();
+
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let err = engine.transcribe_with_cancel(&samples, &options, Some(cancelled));
+    assert!(
+        matches!(err, Err(crate::errors::TranscriptionError::Cancelled)),
+        "Expected Cancelled error when cancel flag is already set"
+    );
+
+    let active = Arc::new(AtomicBool::new(false));
+    let ok = engine.transcribe_with_cancel(&samples, &options, Some(active));
+    assert!(ok.is_ok(), "Transcription should succeed when cancel flag is false");
 }
 
 #[test]

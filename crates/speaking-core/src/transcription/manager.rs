@@ -170,8 +170,17 @@ impl ModelManager {
         results
     }
 
-    /// Loads a Whisper model from `models_dir` for offline CPU transcription.
+    /// Loads a Whisper model from `models_dir` for offline CPU transcription with DTW enabled.
     pub fn load_model(&self, kind: ModelKind) -> Result<Box<dyn TranscriptionEngine>, TranscriptionError> {
+        self.load_model_with_options(kind, true)
+    }
+
+    /// Loads a Whisper model from `models_dir` with configurable DTW alignment buffers.
+    pub fn load_model_with_options(
+        &self,
+        kind: ModelKind,
+        enable_dtw: bool,
+    ) -> Result<Box<dyn TranscriptionEngine>, TranscriptionError> {
         let path = self.find_model_file(&kind).ok_or_else(|| {
             let expected_path = self.models_dir.join(Self::standard_model_filename(&kind));
             TranscriptionError::ModelNotFound(format!(
@@ -181,7 +190,7 @@ impl ModelManager {
             ))
         })?;
 
-        self.load_model_from_file(path, Some(kind))
+        self.load_model_from_file_with_options(path, Some(kind), enable_dtw)
     }
 
     /// Resolves the optimal Whisper DTW alignment-head preset for a given model file path
@@ -278,6 +287,17 @@ impl ModelManager {
         path: P,
         kind: Option<ModelKind>,
     ) -> Result<Box<dyn TranscriptionEngine>, TranscriptionError> {
+        self.load_model_from_file_with_options(path, kind, true)
+    }
+
+    /// Loads a Whisper model directly from an explicit file path with configurable DTW support.
+    /// Setting `enable_dtw = false` skips allocating the 128 MB DTW alignment buffer.
+    pub fn load_model_from_file_with_options<P: AsRef<Path>>(
+        &self,
+        path: P,
+        kind: Option<ModelKind>,
+        enable_dtw: bool,
+    ) -> Result<Box<dyn TranscriptionEngine>, TranscriptionError> {
         let path_ref = path.as_ref();
         if !path_ref.is_file() {
             return Err(TranscriptionError::ModelNotFound(format!(
@@ -289,38 +309,38 @@ impl ModelManager {
         // Suppress C++ runtime stdout spam
         install_logging_hooks();
 
-        let primary_dtw = Self::resolve_dtw_mode(path_ref, kind.as_ref());
-
         // Helper to attempt context creation with a given DTW mode on CPU.
-        let try_init = |mode: DtwMode<'static>| {
+        let try_init = |mode: DtwMode<'static>, dtw_mem_size: usize| {
             let mut params = WhisperContextParameters::default();
             params.use_gpu = false;
             params.flash_attn = false;
-            params.dtw_parameters = DtwParameters {
-                mode,
-                dtw_mem_size: 1024 * 1024 * 128,
-            };
+            params.dtw_parameters = DtwParameters { mode, dtw_mem_size };
             WhisperContext::new_with_params(path_ref, params)
         };
 
-        // Try exact model DTW preset -> TopMost(2) fallback -> DtwMode::None fallback
-        // so custom/non-standard models never fail to load while standard models get full DTW.
-        let context = try_init(primary_dtw.clone())
-            .or_else(|_| {
-                if !matches!(primary_dtw, DtwMode::TopMost { .. }) {
-                    try_init(DtwMode::TopMost { n_top: 2 })
-                } else {
-                    try_init(DtwMode::None)
-                }
-            })
-            .or_else(|_| try_init(DtwMode::None))
-            .map_err(|e| {
-                TranscriptionError::ModelLoadError(format!(
-                    "Failed to initialize Whisper model from {}: {}",
-                    path_ref.display(),
-                    e
-                ))
-            })?;
+        let context = if enable_dtw {
+            let primary_dtw = Self::resolve_dtw_mode(path_ref, kind.as_ref());
+            // Try exact model DTW preset -> TopMost(2) fallback -> DtwMode::None fallback
+            // so custom/non-standard models never fail to load while standard models get full DTW.
+            try_init(primary_dtw.clone(), 1024 * 1024 * 128)
+                .or_else(|_| {
+                    if !matches!(primary_dtw, DtwMode::TopMost { .. }) {
+                        try_init(DtwMode::TopMost { n_top: 2 }, 1024 * 1024 * 128)
+                    } else {
+                        try_init(DtwMode::None, 0)
+                    }
+                })
+                .or_else(|_| try_init(DtwMode::None, 0))
+        } else {
+            try_init(DtwMode::None, 0)
+        }
+        .map_err(|e| {
+            TranscriptionError::ModelLoadError(format!(
+                "Failed to initialize Whisper model from {}: {}",
+                path_ref.display(),
+                e
+            ))
+        })?;
 
         let model_kind = kind.unwrap_or_else(|| {
             let filename = path_ref

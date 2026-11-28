@@ -11,7 +11,10 @@ import {
   type TimeInterval,
 } from '../utils/binarySearch';
 import { useSmoothAutoScroll } from '../utils/smoothAutoScroll';
-import { useTranscriptTextSelection } from '../utils/useTranscriptTextSelection';
+import {
+  hasTextSelectionInside,
+  useTranscriptTextSelection,
+} from '../utils/useTranscriptTextSelection';
 import { subscribeAudioPlaybackTime } from '../../audio/useAudioPlayback';
 
 export interface TimelineViewProps {
@@ -213,6 +216,7 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
   return (
     <div
       ref={viewRef}
+      data-transcript-content="true"
       className="space-y-2 font-sans text-sm select-text py-1"
     >
       {blocks.map((block, idx) => {
@@ -274,8 +278,7 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
             }}
             data-block-active="false"
             onClick={() => {
-              const sel = window.getSelection()?.toString().trim();
-              if (sel && sel.length > 0) return;
+              if (hasTextSelectionInside(viewRef.current)) return;
               onSeek(block.startMs);
               if (onBlockClick) onBlockClick(block);
             }}

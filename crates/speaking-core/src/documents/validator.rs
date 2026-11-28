@@ -226,11 +226,11 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 
 /// Inspects bytes of a ZIP archive for DOCX / OpenXML markers.
 fn is_valid_docx_archive(data: &[u8]) -> bool {
-    // Search for "[Content_Types].xml" or "word/" in the archive
+    // Require both "[Content_Types].xml" and "word/" so spoofed .xlsx/.pptx archives are rejected.
     let content_types = b"[Content_Types].xml";
     let word_folder = b"word/";
 
-    find_subsequence(data, content_types).is_some() || find_subsequence(data, word_folder).is_some()
+    find_subsequence(data, content_types).is_some() && find_subsequence(data, word_folder).is_some()
 }
 
 /// Estimates PDF page count by searching for `/Count` in `/Pages` or counting `/Type /Page` tokens.

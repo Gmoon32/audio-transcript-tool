@@ -1,4 +1,4 @@
-use crate::audio::resample::{resample_to_16k, TARGET_SAMPLE_RATE};
+use crate::audio::resample::{resample_to_16k_owned, TARGET_SAMPLE_RATE};
 use crate::audio::timing::samples_to_duration;
 use crate::errors::AudioError;
 use crate::models::audio::PcmAudio;
@@ -37,15 +37,26 @@ fn downmix_buffer_to_mono(buf_ref: GenericAudioBufferRef<'_>, dest: &mut Vec<f32
 
             if channels == 1 {
                 if let Some(plane) = $buf.plane(0) {
+                    dest.reserve(frames);
                     for &s in plane.iter().take(frames) {
                         let sample: f32 = s.into_sample();
                         dest.push(sample.clamp(-1.0, 1.0));
+                    }
+                }
+            } else if channels == 2 {
+                if let (Some(left), Some(right)) = ($buf.plane(0), $buf.plane(1)) {
+                    dest.reserve(frames);
+                    for (&l, &r) in left.iter().zip(right.iter()).take(frames) {
+                        let sl: f32 = l.into_sample();
+                        let sr: f32 = r.into_sample();
+                        dest.push(((sl + sr) * 0.5).clamp(-1.0, 1.0));
                     }
                 }
             } else {
                 let div = channels as f32;
                 let planes: Vec<&[_]> = (0..channels).filter_map(|ch| $buf.plane(ch)).collect();
                 if planes.len() == channels {
+                    dest.reserve(frames);
                     for f in 0..frames {
                         let mut sum = 0.0f32;
                         for plane in &planes {
@@ -82,7 +93,14 @@ pub fn decode_audio<P: AsRef<Path>>(path: P) -> Result<(Vec<f32>, u32), AudioErr
         return Err(AudioError::FileNotFound(path_ref.display().to_string()));
     }
 
-    let file = File::open(path_ref).map_err(AudioError::IoError)?;
+    let file = File::open(path_ref).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AudioError::FileNotFound(path_ref.display().to_string())
+        } else {
+            AudioError::IoError(e)
+        }
+    })?;
+    let file_size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     let mut hint = Hint::new();
@@ -95,12 +113,12 @@ pub fn decode_audio<P: AsRef<Path>>(path: P) -> Result<(Vec<f32>, u32), AudioErr
         .map_err(|e| AudioError::UnsupportedFormat(format!("Failed to probe audio format: {e}")))?;
 
     // Find first valid audio track
-    let (track_id, params) = reader
+    let (track_id, params, num_frames_hint) = reader
         .tracks()
         .iter()
         .find_map(|t| match &t.codec_params {
             Some(CodecParameters::Audio(params)) if params.codec != CODEC_ID_NULL_AUDIO => {
-                Some((t.id, params.clone()))
+                Some((t.id, params.clone(), t.num_frames))
             }
             _ => None,
         })
@@ -114,7 +132,15 @@ pub fn decode_audio<P: AsRef<Path>>(path: P) -> Result<(Vec<f32>, u32), AudioErr
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| AudioError::DecodeError(format!("Failed to create codec decoder: {e}")))?;
 
-    let mut mono_samples: Vec<f32> = Vec::new();
+    // Pre-allocate bounded by MAX_AUDIO_FRAMES and a plausible expansion cap from file size
+    // to prevent spoofed headers from triggering giant allocations while avoiding Vec reallocs.
+    let max_plausible_frames = file_size_bytes
+        .saturating_mul(64)
+        .min(MAX_AUDIO_FRAMES as u64);
+    let initial_cap = num_frames_hint
+        .map(|n| n.min(max_plausible_frames) as usize)
+        .unwrap_or(0);
+    let mut mono_samples: Vec<f32> = Vec::with_capacity(initial_cap);
 
     loop {
         let packet = match reader.next_packet() {
@@ -177,7 +203,7 @@ pub fn decode_audio<P: AsRef<Path>>(path: P) -> Result<(Vec<f32>, u32), AudioErr
 /// Decodes an audio file, downmixes to mono, and resamples to 16kHz f32 PCM.
 pub fn decode_and_resample<P: AsRef<Path>>(path: P) -> Result<PcmAudio, AudioError> {
     let (mono_samples, source_rate) = decode_audio(path)?;
-    let resampled = resample_to_16k(&mono_samples, source_rate)?;
+    let resampled = resample_to_16k_owned(mono_samples, source_rate)?;
     let duration_secs = samples_to_duration(resampled.len(), TARGET_SAMPLE_RATE);
 
     Ok(PcmAudio {

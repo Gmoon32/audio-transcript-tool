@@ -152,7 +152,7 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
       role="dialog"
       aria-modal="false"
       aria-label="Contextual Translation"
-      className="fixed bottom-5 right-5 z-50 w-[380px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xl select-text animate-in slide-in-from-bottom-2 fade-in duration-150"
+      className="fixed bottom-5 right-5 z-50 w-[380px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xl select-text"
     >
       {/* Popover Header */}
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5 mb-3">
@@ -227,7 +227,7 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
           <div className="rounded-lg bg-[var(--accent-soft)] p-3 border border-[var(--accent-border)]">
             <div className="flex items-center justify-between mb-1">
               <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--accent-primary)]">
-                Tiếng Việt
+                Vietnamese
               </span>
               <button
                 type="button"
@@ -237,12 +237,12 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
                 {copied ? (
                   <>
                     <Check className="h-3 w-3 text-[#1F7A5A]" strokeWidth={1.75} />
-                    <span className="text-[#1F7A5A]">Đã chép</span>
+                    <span className="text-[#1F7A5A]">Copied</span>
                   </>
                 ) : (
                   <>
                     <Copy className="h-3 w-3" strokeWidth={1.75} />
-                    <span>Sao chép</span>
+                    <span>Copy</span>
                   </>
                 )}
               </button>
@@ -273,7 +273,7 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
                         <span className="font-semibold text-[var(--text-primary)] italic text-[11px]">
                           "{idiom.phrase}"
                         </span>
-                        <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[9px] font-semibold text-[var(--accent-primary)]">
+                        <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--accent-primary)]">
                           Band 7+
                         </span>
                       </div>

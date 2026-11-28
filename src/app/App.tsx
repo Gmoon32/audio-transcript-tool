@@ -41,6 +41,12 @@ import {
   type IeltsPart,
   type LearningSession,
 } from '../features/sessions';
+import {
+  useUpdater,
+  UpdateStatusButton,
+  UpdateBanner,
+  UpdateDialog,
+} from '../features/updater';
 import { WorkspaceDivider, clampSplitPercent, DEFAULT_SPLIT_PERCENT } from './WorkspaceDivider';
 
 const DRAFT_WORKSPACE_KEY = '__draft__';
@@ -215,6 +221,15 @@ export function App() {
     initialDurationMs: activeWorkspace.audioMetadata?.durationMs || 0,
   });
 
+  // Destructure stable action callbacks so MemoSessionSwitcher & workspace handlers
+  // keep stable referential identity across playback state updates.
+  const {
+    pause: pausePlayback,
+    reset: resetPlayback,
+    loadAudio: loadPlaybackAudio,
+    seek: seekPlayback,
+  } = playback;
+
   // Persist splitPercent to localStorage
   useEffect(() => {
     try {
@@ -357,7 +372,7 @@ export function App() {
 
       activeRequestSeqRef.current += 1;
       abortRunningJobIfAny();
-      playback.pause();
+      pausePlayback();
 
       setCurrentSessionId(target.id);
       saveActiveSessionId(target.id);
@@ -372,7 +387,7 @@ export function App() {
         };
       });
     },
-    [currentSessionId, abortRunningJobIfAny, playback],
+    [currentSessionId, abortRunningJobIfAny, pausePlayback],
   );
 
   // Create a brand new user session
@@ -381,7 +396,7 @@ export function App() {
       activeRequestSeqRef.current += 1;
       activeAudioIdRef.current = null;
       abortRunningJobIfAny();
-      playback.reset();
+      resetPlayback();
 
       const blank = createBlankSession({ part });
       const initialWs = createEmptyWorkspace();
@@ -396,7 +411,7 @@ export function App() {
         console.warn('[App] Failed to save new session:', err);
       });
     },
-    [abortRunningJobIfAny, playback],
+    [abortRunningJobIfAny, resetPlayback],
   );
 
   // Rename session
@@ -419,7 +434,7 @@ export function App() {
       if (deletingActive) {
         activeRequestSeqRef.current += 1;
         abortRunningJobIfAny();
-        playback.reset();
+        resetPlayback();
 
         const nextSession = remaining[0] ?? null;
         setCurrentSessionId(nextSession ? nextSession.id : null);
@@ -442,7 +457,7 @@ export function App() {
         console.warn('[App] Failed to delete session:', err);
       });
     },
-    [currentSessionId, abortRunningJobIfAny, playback],
+    [currentSessionId, abortRunningJobIfAny, resetPlayback],
   );
 
   // Link imported document ID to active session when one exists
@@ -454,6 +469,18 @@ export function App() {
         document_ids: s.document_ids.includes(doc.id)
           ? s.document_ids
           : [...s.document_ids, doc.id],
+      }));
+    },
+    [currentSessionId, updateAndSaveSession],
+  );
+
+  // Prune removed document ID from active session JSON
+  const handleDocumentRemoved = useCallback(
+    (docId: string) => {
+      if (!currentSessionId) return;
+      updateAndSaveSession(currentSessionId, (s) => ({
+        ...s,
+        document_ids: s.document_ids.filter((id) => id !== docId),
       }));
     },
     [currentSessionId, updateAndSaveSession],
@@ -472,8 +499,8 @@ export function App() {
         sourceUrl,
       };
 
-      playback.pause();
-      playback.loadAudio(sourceUrl, normalizedMeta.durationMs);
+      pausePlayback();
+      loadPlaybackAudio(sourceUrl, normalizedMeta.durationMs);
 
       setWorkspaces((prev) => {
         const next: Record<string, SessionWorkspaceCache> = {};
@@ -531,7 +558,8 @@ export function App() {
       workspaceKey,
       currentSessionId,
       abortRunningJobIfAny,
-      playback,
+      pausePlayback,
+      loadPlaybackAudio,
       updateAndSaveSession,
     ],
   );
@@ -541,7 +569,7 @@ export function App() {
     activeRequestSeqRef.current += 1;
     activeAudioIdRef.current = null;
     abortRunningJobIfAny();
-    playback.reset();
+    resetPlayback();
 
     const targetKey = workspaceKey;
     setWorkspaces((prev) => {
@@ -573,7 +601,7 @@ export function App() {
         };
       });
     }
-  }, [workspaceKey, currentSessionId, abortRunningJobIfAny, playback, updateAndSaveSession]);
+  }, [workspaceKey, currentSessionId, abortRunningJobIfAny, resetPlayback, updateAndSaveSession]);
 
   // Hydrate real completed transcript from Tauri backend (never fabricates success)
   const applyCompletedTranscript = useCallback(
@@ -962,9 +990,18 @@ export function App() {
     activeWorkspace.transcript && activeWorkspace.transcript.sentences.length > 0,
   );
   const hasAudio = Boolean(activeWorkspace.audioMetadata);
+  const hasUnattachedDraft = activeWorkspace.audioMetadata !== null && currentSessionId === null;
   const isTranscribing =
     activeWorkspace.transcriptionState === 'transcribing' ||
     Boolean(activeJob);
+
+  const updater = useUpdater({
+    isPlaying: playback.isPlaying,
+    isTranscribing,
+    hasUnattachedDraft,
+    onPausePlayback: pausePlayback,
+    onCancelTranscription: abortRunningJobIfAny,
+  });
 
   return (
     <div className="studio-shell flex h-dvh w-full flex-col overflow-hidden">
@@ -989,6 +1026,8 @@ export function App() {
 
         <div className="flex items-center gap-2 shrink-0">
           <MemoModelMonitorPopover />
+
+          <UpdateStatusButton updater={updater} />
 
           <button
             type="button"
@@ -1044,6 +1083,7 @@ export function App() {
           <MemoQuestionPanel
             sessionId={currentSessionId}
             onDocumentImported={handleDocumentImported}
+            onDocumentRemoved={handleDocumentRemoved}
             className="h-full"
           />
         </section>
@@ -1100,12 +1140,11 @@ export function App() {
               transcript={activeWorkspace.transcript}
               fullScript={activeWorkspace.fullScript}
               timeline={activeWorkspace.timeline}
-              playbackClock={playback.clock}
               audioRef={playback.audioRef}
               isPlaying={playback.isPlaying}
               hasAudio={hasAudio}
               isTranscribing={isTranscribing}
-              onSeek={playback.seek}
+              onSeek={seekPlayback}
               sessionId={currentSessionId ?? undefined}
               className="h-full"
             />
@@ -1123,6 +1162,9 @@ export function App() {
           />
         </footer>
       )}
+
+      <UpdateBanner updater={updater} />
+      <UpdateDialog updater={updater} />
     </div>
   );
 }

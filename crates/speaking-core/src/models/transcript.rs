@@ -100,8 +100,10 @@ pub struct Timeline {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WordLookupResult {
     pub word: Option<Word>,
+    pub word_index: Option<usize>,
     pub at_time_ms: u64,
     pub sentence: Option<Sentence>,
+    pub sentence_index: Option<usize>,
     pub is_in_silence: bool,
 }
 

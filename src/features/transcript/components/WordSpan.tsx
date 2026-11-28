@@ -1,6 +1,7 @@
 import React, { memo, useCallback } from 'react';
 import type { TimelineWordPayload, Word } from '../types';
 import { formatTimeMs } from '../utils/binarySearch';
+import { hasTextSelectionInside } from '../utils/useTranscriptTextSelection';
 
 export interface WordSpanProps {
   word: Word | TimelineWordPayload;
@@ -35,8 +36,8 @@ export const WordSpan: React.FC<WordSpanProps> = memo(({
   );
 
   const handleClick = (e: React.MouseEvent) => {
-    const sel = window.getSelection()?.toString().trim();
-    if (sel && sel.length > 0) {
+    const transcriptRoot = e.currentTarget.closest('[data-transcript-content]');
+    if (hasTextSelectionInside(transcriptRoot ?? e.currentTarget)) {
       e.stopPropagation();
       return;
     }

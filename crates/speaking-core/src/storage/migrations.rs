@@ -185,6 +185,15 @@ CREATE TABLE IF NOT EXISTS transcript_translations (
 CREATE INDEX IF NOT EXISTS idx_transcript_translations_session ON transcript_translations(session_id);
 "#,
     },
+    Migration {
+        version: 5,
+        description: "Drop duplicate primary-key indexes and add composite transcript session/updated index",
+        sql: r#"
+DROP INDEX IF EXISTS idx_translation_cache_source_hash;
+DROP INDEX IF EXISTS idx_transcript_translations_session;
+CREATE INDEX IF NOT EXISTS idx_transcripts_session_updated ON transcripts(session_id, updated_at DESC);
+"#,
+    },
 ];
 
 /// Runs all pending schema migrations inside atomic transactions.

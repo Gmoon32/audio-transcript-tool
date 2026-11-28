@@ -20,6 +20,7 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragCounterRef = useRef<number>(0);
 
   // Process a local File object from browser or drag-and-drop
   const handleProcessFile = async (file: File) => {
@@ -29,7 +30,7 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
       if (!isAudioExtensionAllowed(file.name)) {
         const ext = file.name.split('.').pop()?.toLowerCase() || 'unknown';
         throw new Error(
-          `Unsupported audio format (.${ext}). Please select an MP3, WAV, or M4A file.`,
+          `Unsupported audio format (.${ext}). Please select an MP3, WAV, M4A, OGG, FLAC, or AAC file.`,
         );
       }
 
@@ -63,7 +64,7 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
             filters: [
               {
                 name: 'Audio Files',
-                extensions: ['mp3', 'wav', 'm4a', 'ogg', 'flac'],
+                extensions: ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac'],
               },
             ],
           });
@@ -92,21 +93,32 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
   };
 
   // Drag-and-drop event handlers
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current += 1;
+    setIsDragging(true);
+  };
+
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    setIsDragging(true);
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    setIsDragging(false);
+    dragCounterRef.current -= 1;
+    if (dragCounterRef.current <= 0) {
+      dragCounterRef.current = 0;
+      setIsDragging(false);
+    }
   };
 
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    dragCounterRef.current = 0;
     setIsDragging(false);
 
     const files = e.dataTransfer.files;
@@ -133,7 +145,7 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".mp3,.wav,.m4a,audio/mp3,audio/wav,audio/x-m4a,audio/*"
+        accept=".mp3,.wav,.m4a,.ogg,.flac,.aac,audio/*"
         onChange={handleFileInputChange}
         className="hidden"
         aria-label="Upload audio file"
@@ -149,6 +161,7 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
 
       {/* Drop Target Area */}
       <div
+        onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}

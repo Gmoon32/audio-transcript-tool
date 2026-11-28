@@ -4,7 +4,7 @@
  * smooth 60fps karaoke synchronization while keeping React UI updates decoupled.
  */
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import type { PlaybackRate, UseAudioPlaybackReturn } from './types';
 import { createPlaybackClock } from './playbackClock';
 
@@ -480,10 +480,12 @@ export function useAudioPlayback({
       }
       isPlayingRef.current = false;
       isBufferingRef.current = false;
+      durationMsRef.current = 0;
       const ms = resetAnchor(0, false, false);
       emitClock(ms, false, true);
       setIsPlaying(false);
       setIsBuffering(false);
+      setDurationMs(0);
       setError(null);
       return;
     }
@@ -512,8 +514,14 @@ export function useAudioPlayback({
       if (src !== undefined) {
         setAudioSource(src);
       }
+      const nextDuration = src ? Math.max(0, initialDurationMs) : 0;
+      durationMsRef.current = nextDuration;
+      setDurationMs(nextDuration);
+    } else if (src && durationMsRef.current === 0 && initialDurationMs > 0) {
+      durationMsRef.current = initialDurationMs;
+      setDurationMs(initialDurationMs);
     }
-  }, [src]);
+  }, [src, initialDurationMs]);
 
   // Play audio
   const play = useCallback(async () => {
@@ -655,10 +663,9 @@ export function useAudioPlayback({
     }
 
     setAudioSource(newSrc);
-    if (initialDurMs > 0) {
-      durationMsRef.current = initialDurMs;
-      setDurationMs(initialDurMs);
-    }
+    const nextDuration = initialDurMs > 0 ? initialDurMs : 0;
+    durationMsRef.current = nextDuration;
+    setDurationMs(nextDuration);
   }, []);
 
   // Reset audio playback state
@@ -693,27 +700,51 @@ export function useAudioPlayback({
     setError(null);
   }, [emitClock, resetAnchor]);
 
-  return {
-    isPlaying,
-    clock,
-    durationMs,
-    playbackRate,
-    volume,
-    isMuted,
-    isBuffering,
-    isEnded,
-    error,
-    audioSource,
-    play,
-    pause,
-    togglePlay,
-    seek,
-    jump,
-    setPlaybackRate,
-    setVolume,
-    toggleMute,
-    loadAudio,
-    reset,
-    audioRef,
-  };
+  return useMemo(
+    () => ({
+      isPlaying,
+      clock,
+      durationMs,
+      playbackRate,
+      volume,
+      isMuted,
+      isBuffering,
+      isEnded,
+      error,
+      audioSource,
+      play,
+      pause,
+      togglePlay,
+      seek,
+      jump,
+      setPlaybackRate,
+      setVolume,
+      toggleMute,
+      loadAudio,
+      reset,
+      audioRef,
+    }),
+    [
+      isPlaying,
+      clock,
+      durationMs,
+      playbackRate,
+      volume,
+      isMuted,
+      isBuffering,
+      isEnded,
+      error,
+      audioSource,
+      play,
+      pause,
+      togglePlay,
+      seek,
+      jump,
+      setPlaybackRate,
+      setVolume,
+      toggleMute,
+      loadAudio,
+      reset,
+    ],
+  );
 }

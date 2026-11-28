@@ -1,5 +1,6 @@
 import React, { memo, useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { isTauri } from '@tauri-apps/api/core';
 import {
   FileText,
   List,
@@ -22,7 +23,6 @@ import type {
   Word,
 } from '../types';
 import type { IdiomMatch } from '../../translation/types';
-import type { PlaybackClock } from '../../audio/playbackClock';
 import { FullScriptView } from './FullScriptView';
 import { TimelineView } from './TimelineView';
 import { TranslationPopover } from '../../translation/components/TranslationPopover';
@@ -37,7 +37,6 @@ export interface TranscriptRendererProps {
   transcript?: Transcript | null;
   fullScript?: FullScriptResponse | null;
   timeline?: TimelineResponse | null;
-  playbackClock?: PlaybackClock;
   currentTimeMs?: number;
   audioRef?: React.RefObject<HTMLAudioElement | null>;
   hasAudio?: boolean;
@@ -117,7 +116,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
   transcript: initialTranscript,
   fullScript: initialFullScript,
   timeline: initialTimeline,
-  playbackClock: _playbackClock,
   currentTimeMs = 0,
   audioRef,
   hasAudio = false,
@@ -164,7 +162,28 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
   const [isExportOpen, setIsExportOpen] = useState<boolean>(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const exportRef = useRef<HTMLDivElement | null>(null);
+  const exportNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const showExportNotice = useCallback((message: string) => {
+    if (exportNoticeTimerRef.current !== null) {
+      clearTimeout(exportNoticeTimerRef.current);
+    }
+    setExportNotice(message);
+    exportNoticeTimerRef.current = setTimeout(() => {
+      setExportNotice(null);
+      exportNoticeTimerRef.current = null;
+    }, 3000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (exportNoticeTimerRef.current !== null) {
+        clearTimeout(exportNoticeTimerRef.current);
+        exportNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // React to prop changes
   useEffect(() => {
@@ -219,7 +238,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
     };
   }, [isExportOpen]);
 
-  // Dismiss selection chip when selection is cleared or on Escape key
+  // Dismiss selection chip when selection is cleared, scrolled, resized, or on Escape key
   useEffect(() => {
     const handleSelectionChange = () => {
       const sel = window.getSelection();
@@ -239,6 +258,19 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, []);
+
+  useEffect(() => {
+    if (!selectionChip) return;
+    const container = scrollContainerRef.current;
+    const dismiss = () => setSelectionChip(null);
+
+    container?.addEventListener('scroll', dismiss, { passive: true });
+    window.addEventListener('resize', dismiss, { passive: true });
+    return () => {
+      container?.removeEventListener('scroll', dismiss);
+      window.removeEventListener('resize', dismiss);
+    };
+  }, [selectionChip]);
 
   const wordsList = useMemo(() => {
     if (transcriptData?.words && transcriptData.words.length > 0) {
@@ -318,20 +350,15 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
     }
   };
 
-  // Real File Export with browser download trigger
+  // Real File Export with distinct desktop (Tauri) vs browser download paths
   const handleExport = async (format: ExportFormat) => {
     setIsExportOpen(false);
     if (!transcriptData) {
-      setExportNotice('No transcript data to export');
-      setTimeout(() => setExportNotice(null), 3000);
+      showExportNotice('No transcript data to export');
       return;
     }
 
-    try {
-      // 1. Generate formatted content
-      const { content, mimeType } = generateExportContent(transcriptData, format);
-
-      // 2. Trigger actual browser file download via Blob & object URL
+    const triggerBrowserDownload = (content: string, mimeType: string) => {
       const blob = new Blob([content], { type: `${mimeType};charset=utf-8` });
       const downloadUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -341,20 +368,71 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(downloadUrl);
+    };
 
-      // 3. Optional IPC export invocation for native desktop file path persistence
-      await exportTranscript(
-        format,
-        sessionId || transcriptData?.sessionId || undefined,
-        transcriptData?.id,
-      );
+    try {
+      if (isTauri()) {
+        const defaultName = `transcript_${transcriptData.sessionId || 'session'}.${format}`;
+        let selectedPath: string | null | undefined;
+        let dialogAvailable = false;
 
-      setExportNotice(`Exported .${format.toUpperCase()} successfully`);
-      setTimeout(() => setExportNotice(null), 3000);
+        try {
+          const dialog = await import('@tauri-apps/plugin-dialog');
+          if (typeof dialog.save === 'function') {
+            dialogAvailable = true;
+            selectedPath = await dialog.save({
+              defaultPath: defaultName,
+              filters: [
+                {
+                  name: `${format.toUpperCase()} Transcript`,
+                  extensions: [format],
+                },
+              ],
+            });
+          }
+        } catch (dialogErr) {
+          console.warn('[TranscriptRenderer] Native save dialog unavailable, using fallback:', dialogErr);
+        }
+
+        if (dialogAvailable) {
+          if (!selectedPath) {
+            return; // User cancelled native save dialog
+          }
+          await exportTranscript(
+            format,
+            sessionId || transcriptData.sessionId || undefined,
+            transcriptData.id,
+            selectedPath,
+          );
+          showExportNotice(`Exported .${format.toUpperCase()} successfully`);
+          return;
+        }
+
+        // Fallback when native save dialog is unavailable in Tauri: prefer Rust formatted content if available
+        let exportedContent: string | null = null;
+        try {
+          const res = await exportTranscript(
+            format,
+            sessionId || transcriptData.sessionId || undefined,
+            transcriptData.id,
+          );
+          exportedContent = res.content ?? null;
+        } catch {
+          exportedContent = null;
+        }
+        const generated = generateExportContent(transcriptData, format);
+        triggerBrowserDownload(exportedContent ?? generated.content, generated.mimeType);
+        showExportNotice(`Exported .${format.toUpperCase()} successfully`);
+        return;
+      }
+
+      // Browser preview export path (zero Tauri IPC calls)
+      const { content, mimeType } = generateExportContent(transcriptData, format);
+      triggerBrowserDownload(content, mimeType);
+      showExportNotice(`Exported .${format.toUpperCase()} successfully`);
     } catch (err) {
       console.error('Export failed:', err);
-      setExportNotice('Export failed');
-      setTimeout(() => setExportNotice(null), 3000);
+      showExportNotice('Export failed');
     }
   };
 

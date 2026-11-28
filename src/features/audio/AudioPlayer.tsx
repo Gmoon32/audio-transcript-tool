@@ -2,9 +2,12 @@
  * Production-quality AudioPlayer component for IELTS Listening Studio.
  * Includes scrubber progress bar, volume controls, speed selector,
  * and tabular-nums formatted timestamps.
+ *
+ * 60fps scrubber DOM updates (progress bar, thumb, range value) mutate refs
+ * directly inside clock.subscribe so AudioPlayer does not re-render per frame.
  */
 
-import React, { useState, useRef, useSyncExternalStore } from 'react';
+import React, { memo, useState, useRef, useEffect } from 'react';
 import {
   Play,
   Pause,
@@ -18,10 +21,50 @@ import {
 } from '../../ui/icons';
 import type { AudioPlayerProps, PlaybackRate } from './types';
 import { formatTime } from './api';
-import { createPlaybackClock } from './playbackClock';
+import { createPlaybackClock, type PlaybackClock } from './playbackClock';
 
 const PLAYBACK_RATES: PlaybackRate[] = [0.75, 1.0, 1.25, 1.5];
 const idleClock = createPlaybackClock();
+
+interface AudioTimeReadoutProps {
+  clock: PlaybackClock;
+  durationMs: number;
+  showMilliseconds: boolean;
+  onToggleMilliseconds: () => void;
+}
+
+const AudioTimeReadout: React.FC<AudioTimeReadoutProps> = memo(
+  ({ clock, durationMs, showMilliseconds, onToggleMilliseconds }) => {
+    const [formattedCurrentTime, setFormattedCurrentTime] = useState<string>(() =>
+      formatTime(clock.getTimeMs(), showMilliseconds),
+    );
+
+    useEffect(() => {
+      const sync = () => {
+        const next = formatTime(clock.getTimeMs(), showMilliseconds);
+        setFormattedCurrentTime((prev) => (prev === next ? prev : next));
+      };
+      sync();
+      return clock.subscribe(sync);
+    }, [clock, showMilliseconds]);
+
+    return (
+      <button
+        type="button"
+        onClick={onToggleMilliseconds}
+        title="Toggle millisecond precision"
+        aria-pressed={showMilliseconds}
+        className="audio-time"
+      >
+        {formattedCurrentTime}
+        <span className="mx-1 opacity-60">/</span>
+        {formatTime(durationMs, showMilliseconds)}
+      </button>
+    );
+  },
+);
+
+AudioTimeReadout.displayName = 'AudioTimeReadout';
 
 export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   src,
@@ -36,6 +79,11 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   const [isHoveringScrubber, setIsHoveringScrubber] = useState<boolean>(false);
   const [hoverTimeMs, setHoverTimeMs] = useState<number>(0);
   const previousVolumeRef = useRef<number>(1.0);
+  const progressBarRef = useRef<HTMLSpanElement | null>(null);
+  const thumbRef = useRef<HTMLSpanElement | null>(null);
+  const rangeInputRef = useRef<HTMLInputElement | null>(null);
+  const showMillisecondsRef = useRef<boolean>(showMilliseconds);
+  showMillisecondsRef.current = showMilliseconds;
 
   // Derive source availability
   const activeSource = src || playback?.audioSource || metadata?.sourceUrl || null;
@@ -44,7 +92,6 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   // Playback state
   const isPlaying = playback ? playback.isPlaying : false;
   const clock = playback?.clock ?? idleClock;
-  const currentTimeMs = useSyncExternalStore(clock.subscribe, clock.getTimeMs);
   const durationMs =
     playback && playback.durationMs > 0
       ? playback.durationMs
@@ -52,8 +99,35 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   const playbackRate = playback ? playback.playbackRate : 1.0;
   const volume = playback ? playback.volume : 1.0;
   const isMuted = playback ? playback.isMuted : false;
+  const effectivelyMuted = isMuted || volume === 0;
   const isBuffering = playback ? playback.isBuffering : false;
   const playbackError = playback?.error || null;
+
+  // 60fps zero-re-render DOM sync for scrubber progress fill, thumb, and range input
+  useEffect(() => {
+    const syncScrubberDom = () => {
+      const timeMs = clock.getTimeMs();
+      const progressPercent =
+        durationMs > 0 ? Math.max(0, Math.min(100, (timeMs / durationMs) * 100)) : 0;
+
+      if (progressBarRef.current) {
+        progressBarRef.current.style.transform = `scaleX(${progressPercent / 100})`;
+      }
+      if (thumbRef.current) {
+        thumbRef.current.style.left = `${progressPercent}%`;
+      }
+      if (rangeInputRef.current) {
+        rangeInputRef.current.value = String(timeMs);
+        rangeInputRef.current.setAttribute(
+          'aria-valuetext',
+          formatTime(timeMs, showMillisecondsRef.current),
+        );
+      }
+    };
+
+    syncScrubberDom();
+    return clock.subscribe(syncScrubberDom);
+  }, [clock, durationMs, showMilliseconds]);
 
   const handlePlayPause = () => {
     if (playback && hasAudioSource) {
@@ -73,7 +147,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
 
   const handleScrubberMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const position = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const position =
+      rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
     setHoverTimeMs(Math.round(position * durationMs));
   };
 
@@ -94,17 +169,15 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   };
 
   const handleMuteToggle = () => {
-    if (playback) {
-      if (!isMuted) {
-        previousVolumeRef.current = volume > 0 ? volume : 1.0;
-        playback.toggleMute();
-      } else {
-        playback.toggleMute();
-        // Restore previous volume if muted at 0
-        if (previousVolumeRef.current > 0) {
-          playback.setVolume(previousVolumeRef.current);
-        }
-      }
+    if (!playback) return;
+    if (!effectivelyMuted) {
+      previousVolumeRef.current = volume > 0 ? volume : 1.0;
+      playback.toggleMute();
+    } else if (volume === 0) {
+      const restoreVol = previousVolumeRef.current > 0 ? previousVolumeRef.current : 1.0;
+      playback.setVolume(restoreVol);
+    } else {
+      playback.toggleMute();
     }
   };
 
@@ -114,7 +187,13 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
     }
   };
 
-  const progressPercent = durationMs > 0 ? Math.min(100, (currentTimeMs / durationMs) * 100) : 0;
+  const handleToggleMilliseconds = () => {
+    setShowMilliseconds((prev) => !prev);
+  };
+
+  const initialTimeMs = clock.getTimeMs();
+  const initialPercent =
+    durationMs > 0 ? Math.max(0, Math.min(100, (initialTimeMs / durationMs) * 100)) : 0;
 
   return (
     <div data-testid="audio-player" className={`audio-deck ${className}`}>
@@ -183,32 +262,36 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
             </div>
           )}
           <div className="audio-scrub-track">
-            <span className="audio-scrub-progress" style={{ transform: `scaleX(${progressPercent / 100})` }} />
-            <span className="audio-scrub-thumb" style={{ transform: `translateX(${progressPercent}%)` }} />
+            <span
+              ref={progressBarRef}
+              className="audio-scrub-progress"
+              style={{ transform: `scaleX(${initialPercent / 100})` }}
+            />
+            <span
+              ref={thumbRef}
+              className="audio-scrub-thumb"
+              style={{ left: `${initialPercent}%` }}
+            />
             <input
+              ref={rangeInputRef}
               type="range"
               min={0}
               max={durationMs || 100}
-              value={currentTimeMs}
+              defaultValue={initialTimeMs}
               disabled={!hasAudioSource}
               onChange={handleScrubChange}
               aria-label="Audio playback scrubber"
-              aria-valuetext={formatTime(currentTimeMs, showMilliseconds)}
+              aria-valuetext={formatTime(initialTimeMs, showMilliseconds)}
               className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
             />
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowMilliseconds((prev) => !prev)}
-          title="Toggle millisecond precision"
-          aria-pressed={showMilliseconds}
-          className="audio-time"
-        >
-          {formatTime(currentTimeMs, showMilliseconds)}
-          <span className="mx-1 opacity-60">/</span>
-          {formatTime(durationMs, showMilliseconds)}
-        </button>
+        <AudioTimeReadout
+          clock={clock}
+          durationMs={durationMs}
+          showMilliseconds={showMilliseconds}
+          onToggleMilliseconds={handleToggleMilliseconds}
+        />
       </div>
 
       <div className="audio-settings">
@@ -225,12 +308,12 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           type="button"
           onClick={handleMuteToggle}
           disabled={!hasAudioSource}
-          title={isMuted ? 'Unmute' : 'Mute'}
-          aria-label={isMuted ? 'Unmute' : 'Mute'}
-          data-muted={isMuted || volume === 0}
+          title={effectivelyMuted ? 'Unmute' : 'Mute'}
+          aria-label={effectivelyMuted ? 'Unmute' : 'Mute'}
+          data-muted={effectivelyMuted}
           className="audio-deck-control"
         >
-          {isMuted || volume === 0 ? (
+          {effectivelyMuted ? (
             <VolumeX aria-hidden="true" size={17} />
           ) : volume < 0.5 ? (
             <Volume1 aria-hidden="true" size={17} />

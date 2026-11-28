@@ -17,9 +17,52 @@ use crate::models::storage::{CacheEntry, CacheKey, LearningSession, SessionStatu
 use crate::models::transcript::{Sentence, Transcript, TranscriptMode, Word};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 use uuid::Uuid;
+
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+type RawTranscriptRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    u32,
+    String,
+    String,
+);
+
+type RawDocumentRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    Option<i64>,
+    String,
+);
+
+type RawJobRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
 
 /// Thread-safe SQLite persistence engine.
 pub struct Database {
@@ -73,9 +116,242 @@ impl Database {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
             "#,
         )?;
         Ok(())
+    }
+
+    /// Checkpoints the SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)` with retry), writes an
+    /// atomic backup snapshot via SQLite's online backup API into `backups_dir`, and prunes
+    /// older snapshots to keep the newest 3 backups.
+    pub fn prepare_for_update_backup(
+        &self,
+        backups_dir: &Path,
+        target_version: &str,
+    ) -> Result<PathBuf, StorageError> {
+        std::fs::create_dir_all(backups_dir)?;
+
+        // 1. Flush and truncate WAL with up to 3 attempts if busy
+        for attempt in 0..3 {
+            let busy: i64 = {
+                let conn = self.conn()?;
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+                    .unwrap_or(0)
+            };
+            if busy == 0 {
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+
+        // 2. Build collision-free, sanitized backup filename
+        let sanitized_ver: String = target_version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(32)
+            .collect();
+        let safe_ver = if sanitized_ver.is_empty() {
+            "unknown"
+        } else {
+            sanitized_ver.as_str()
+        };
+        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed) % 1000;
+        let ts = format!("{}_{:03}Z", Utc::now().format("%Y%m%dT%H%M%S_%6f"), seq);
+        let final_name = format!("studio-pre-v{}-{}.db", safe_ver, ts);
+        let final_path = backups_dir.join(&final_name);
+        let tmp_path = backups_dir.join(format!("{}.tmp", final_name));
+
+        // 3. Snapshot using SQLite's online Backup API into .tmp file, then atomically rename
+        {
+            let src_conn = self.conn()?;
+            let mut dst_conn = Connection::open(&tmp_path)?;
+            let backup_res = (|| -> Result<(), rusqlite::Error> {
+                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+                backup.run_to_completion(100, Duration::from_millis(10), None)?;
+                Ok(())
+            })();
+            drop(dst_conn);
+            if let Err(err) = backup_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(StorageError::DatabaseError(err));
+            }
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(StorageError::DocumentIo(err));
+        }
+
+        // 4. Prune older `studio-pre-v*.db` backups, retaining the newest 3
+        let mut backups: Vec<(String, PathBuf)> = std::fs::read_dir(backups_dir)?
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_file() {
+                    return None;
+                }
+                let name = path.file_name()?.to_str()?;
+                if !name.starts_with("studio-pre-v") || !name.ends_with(".db") {
+                    return None;
+                }
+                let stem = name.strip_suffix(".db")?;
+                let sort_key = stem
+                    .rsplit_once('-')
+                    .map(|(_, ts_part)| ts_part.to_string())
+                    .unwrap_or_else(|| name.to_string());
+                Some((sort_key, path))
+            })
+            .collect();
+
+        backups.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old_path) in backups.into_iter().skip(3) {
+            let _ = std::fs::remove_file(old_path);
+        }
+
+        Ok(final_path)
+    }
+
+    fn parse_transcript_row(
+        raw: RawTranscriptRow,
+        fallback_id: Option<Uuid>,
+    ) -> Result<Transcript, StorageError> {
+        let (
+            id_raw,
+            session_id_raw,
+            audio_hash,
+            mode_raw,
+            language,
+            full_text,
+            words_json,
+            sentences_json,
+            version,
+            created_at_raw,
+            updated_at_raw,
+        ) = raw;
+
+        let transcript_id = Uuid::parse_str(&id_raw)
+            .ok()
+            .or(fallback_id)
+            .unwrap_or_else(Uuid::new_v4);
+        let session_id = session_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
+        let mode = if mode_raw == "user_corrected" {
+            TranscriptMode::UserCorrected
+        } else {
+            TranscriptMode::RawAsr
+        };
+
+        let words: Vec<Word> = serde_json::from_str(&words_json)?;
+        let sentences: Vec<Sentence> = serde_json::from_str(&sentences_json)?;
+
+        let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        Ok(Transcript {
+            id: transcript_id,
+            session_id,
+            audio_hash,
+            mode,
+            language,
+            full_text,
+            words,
+            sentences,
+            version,
+            created_at,
+            updated_at,
+        })
+    }
+
+    fn parse_document_row(raw: RawDocumentRow, fallback_id: Option<Uuid>) -> DocumentMetadata {
+        let (
+            id_raw,
+            session_id_raw,
+            original_filename,
+            stored_filename,
+            mime_type,
+            format_raw,
+            file_size,
+            file_hash,
+            page_count_raw,
+            created_at_raw,
+        ) = raw;
+
+        let doc_id = Uuid::parse_str(&id_raw)
+            .ok()
+            .or(fallback_id)
+            .unwrap_or_else(Uuid::new_v4);
+        let session_id = session_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
+        let format = match format_raw.as_str() {
+            "pdf" => DocumentFormat::Pdf,
+            "docx" => DocumentFormat::Docx,
+            "txt" => DocumentFormat::Txt,
+            _ => DocumentFormat::Unknown,
+        };
+        let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        DocumentMetadata {
+            id: doc_id,
+            session_id,
+            original_filename,
+            stored_filename,
+            mime_type,
+            format,
+            file_size_bytes: file_size as u64,
+            file_hash,
+            page_count: page_count_raw.map(|c| c as usize),
+            created_at,
+        }
+    }
+
+    fn parse_job_row(
+        raw: RawJobRow,
+        fallback_id: Option<Uuid>,
+    ) -> Result<TranscriptionJob, StorageError> {
+        let (
+            id_raw,
+            session_id_raw,
+            audio_path,
+            model,
+            state_json,
+            progress_json,
+            created_at_raw,
+            finished_at_raw,
+        ) = raw;
+
+        let job_id = Uuid::parse_str(&id_raw)
+            .ok()
+            .or(fallback_id)
+            .unwrap_or_else(Uuid::new_v4);
+        let session_id = session_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
+        let state = serde_json::from_str(&state_json)?;
+        let progress = serde_json::from_str(&progress_json)?;
+        let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let finished_at = finished_at_raw.and_then(|s| {
+            DateTime::parse_from_rfc3339(&s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .ok()
+        });
+
+        Ok(TranscriptionJob {
+            id: job_id,
+            session_id,
+            audio_path,
+            model,
+            state,
+            progress,
+            created_at,
+            finished_at,
+        })
     }
 
     /// Access the underlying connection mutex guard.
@@ -103,9 +379,6 @@ impl Database {
 
     /// Saves or updates a learning session and its associated document references transactionally.
     pub fn save_session(&self, session: &LearningSession) -> Result<(), StorageError> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
-
         let status_str = match session.status {
             SessionStatus::Created => "created",
             SessionStatus::Transcribing => "transcribing",
@@ -119,6 +392,10 @@ impl Database {
         let transcript_id_str = session.transcript_id.map(|u| u.to_string());
         let created_at_str = session.created_at.to_rfc3339();
         let updated_at_str = session.updated_at.to_rfc3339();
+        let now_str = Utc::now().to_rfc3339();
+
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
 
         tx.execute(
             r#"
@@ -153,7 +430,6 @@ impl Database {
             params![session_id_str],
         )?;
 
-        let now_str = Utc::now().to_rfc3339();
         for doc_id in &session.document_ids {
             tx.execute(
                 r#"
@@ -171,40 +447,7 @@ impl Database {
 
     /// Retrieves a learning session by UUID, including its associated document IDs.
     pub fn get_session(&self, id: Uuid) -> Result<LearningSession, StorageError> {
-        let conn = self.conn()?;
         let id_str = id.to_string();
-
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, title, audio_file_path, audio_hash, transcript_id, status, metadata, created_at, updated_at
-            FROM learning_sessions
-            WHERE id = ?1
-            "#,
-        )?;
-
-        let session_res = stmt.query_row(params![id_str], |row| {
-            let id_raw: String = row.get(0)?;
-            let title: String = row.get(1)?;
-            let audio_file_path: Option<String> = row.get(2)?;
-            let audio_hash: Option<String> = row.get(3)?;
-            let transcript_id_raw: Option<String> = row.get(4)?;
-            let status_raw: String = row.get(5)?;
-            let metadata_raw: String = row.get(6)?;
-            let created_at_raw: String = row.get(7)?;
-            let updated_at_raw: String = row.get(8)?;
-
-            Ok((
-                id_raw,
-                title,
-                audio_file_path,
-                audio_hash,
-                transcript_id_raw,
-                status_raw,
-                metadata_raw,
-                created_at_raw,
-                updated_at_raw,
-            ))
-        });
 
         let (
             id_raw,
@@ -216,31 +459,75 @@ impl Database {
             metadata_raw,
             created_at_raw,
             updated_at_raw,
-        ) = match session_res {
-            Ok(tuple) => tuple,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(StorageError::NotFound(format!("Session {} not found", id)))
-            }
-            Err(e) => return Err(StorageError::DatabaseError(e)),
-        };
+            document_ids,
+        ) = {
+            let conn = self.conn()?;
 
-        // Query associated document IDs
-        let mut doc_stmt = conn.prepare(
-            "SELECT document_id FROM session_documents WHERE session_id = ?1 ORDER BY created_at ASC",
-        )?;
-        let doc_rows = doc_stmt.query_map(params![id_str], |row| {
-            let doc_id_str: String = row.get(0)?;
-            Ok(doc_id_str)
-        })?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, title, audio_file_path, audio_hash, transcript_id, status, metadata, created_at, updated_at
+                FROM learning_sessions
+                WHERE id = ?1
+                "#,
+            )?;
 
-        let mut document_ids = Vec::new();
-        for doc_res in doc_rows {
-            if let Ok(doc_str) = doc_res {
+            let session_res = stmt.query_row(params![id_str], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            });
+
+            let (
+                id_raw,
+                title,
+                audio_file_path,
+                audio_hash,
+                transcript_id_raw,
+                status_raw,
+                metadata_raw,
+                created_at_raw,
+                updated_at_raw,
+            ) = match session_res {
+                Ok(tuple) => tuple,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(StorageError::NotFound(format!("Session {} not found", id)))
+                }
+                Err(e) => return Err(StorageError::DatabaseError(e)),
+            };
+
+            let mut doc_stmt = conn.prepare(
+                "SELECT document_id FROM session_documents WHERE session_id = ?1 ORDER BY created_at ASC",
+            )?;
+            let doc_rows = doc_stmt.query_map(params![id_str], |row| row.get::<_, String>(0))?;
+
+            let mut document_ids = Vec::new();
+            for doc_str in doc_rows.flatten() {
                 if let Ok(doc_uuid) = Uuid::parse_str(&doc_str) {
                     document_ids.push(doc_uuid);
                 }
             }
-        }
+
+            (
+                id_raw,
+                title,
+                audio_file_path,
+                audio_hash,
+                transcript_id_raw,
+                status_raw,
+                metadata_raw,
+                created_at_raw,
+                updated_at_raw,
+                document_ids,
+            )
+        };
 
         let session_id = Uuid::parse_str(&id_raw).unwrap_or(id);
         let transcript_id = transcript_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
@@ -275,37 +562,105 @@ impl Database {
         })
     }
 
-    /// Lists all learning sessions, sorted with newest update first.
+    /// Lists all learning sessions, sorted with newest update first, without N+1 queries.
     pub fn list_sessions(&self) -> Result<Vec<LearningSession>, StorageError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT id FROM learning_sessions ORDER BY updated_at DESC")?;
-        let rows = stmt.query_map([], |row| {
-            let id_str: String = row.get(0)?;
-            Ok(id_str)
-        })?;
+        let (raw_sessions, mut doc_map) = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, title, audio_file_path, audio_hash, transcript_id, status, metadata, created_at, updated_at
+                FROM learning_sessions
+                ORDER BY updated_at DESC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            })?;
 
-        let mut ids = Vec::new();
-        for row in rows {
-            if let Ok(id_str) = row {
-                if let Ok(uuid) = Uuid::parse_str(&id_str) {
-                    ids.push(uuid);
+            let mut raw_sessions = Vec::new();
+            for row in rows.flatten() {
+                raw_sessions.push(row);
+            }
+
+            let mut doc_stmt = conn.prepare(
+                "SELECT session_id, document_id FROM session_documents ORDER BY created_at ASC",
+            )?;
+            let doc_rows = doc_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+
+            let mut doc_map: HashMap<String, Vec<Uuid>> = HashMap::new();
+            for (sid, doc_str) in doc_rows.flatten() {
+                if let Ok(doc_uuid) = Uuid::parse_str(&doc_str) {
+                    doc_map.entry(sid).or_default().push(doc_uuid);
                 }
             }
-        }
-        drop(stmt);
-        drop(conn);
 
-        let mut sessions = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Ok(session) = self.get_session(id) {
-                sessions.push(session);
-            }
+            (raw_sessions, doc_map)
+        };
+
+        let mut sessions = Vec::with_capacity(raw_sessions.len());
+        for (
+            id_raw,
+            title,
+            audio_file_path,
+            audio_hash,
+            transcript_id_raw,
+            status_raw,
+            metadata_raw,
+            created_at_raw,
+            updated_at_raw,
+        ) in raw_sessions
+        {
+            let Ok(session_id) = Uuid::parse_str(&id_raw) else {
+                continue;
+            };
+            let document_ids = doc_map.remove(&id_raw).unwrap_or_default();
+            let transcript_id = transcript_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
+            let status = match status_raw.as_str() {
+                "transcribing" => SessionStatus::Transcribing,
+                "transcribed" => SessionStatus::Transcribed,
+                "completed" => SessionStatus::Completed,
+                "archived" => SessionStatus::Archived,
+                _ => SessionStatus::Created,
+            };
+            let metadata: serde_json::Value =
+                serde_json::from_str(&metadata_raw).unwrap_or_else(|_| serde_json::json!({}));
+            let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+
+            sessions.push(LearningSession {
+                id: session_id,
+                title,
+                audio_file_path,
+                audio_hash,
+                document_ids,
+                transcript_id,
+                status,
+                created_at,
+                updated_at,
+                metadata,
+            });
         }
 
         Ok(sessions)
     }
 
-    /// Deletes a learning session and its document links and transcripts transactionally.
+    /// Deletes a learning session and cleans up all dependent session records transactionally.
     pub fn delete_session(&self, id: Uuid) -> Result<(), StorageError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
@@ -317,6 +672,22 @@ impl Database {
         )?;
         tx.execute(
             "DELETE FROM transcripts WHERE session_id = ?1",
+            params![id_str],
+        )?;
+        tx.execute(
+            "DELETE FROM transcript_translations WHERE session_id = ?1",
+            params![id_str],
+        )?;
+        tx.execute(
+            "DELETE FROM cue_card_prompts WHERE session_id = ?1",
+            params![id_str],
+        )?;
+        tx.execute(
+            "DELETE FROM jobs WHERE session_id = ?1",
+            params![id_str],
+        )?;
+        tx.execute(
+            "UPDATE documents SET session_id = NULL WHERE session_id = ?1",
             params![id_str],
         )?;
         let rows_affected = tx.execute(
@@ -336,11 +707,8 @@ impl Database {
     // TRANSCRIPT PERSISTENCE
     // =========================================================================
 
-    /// Saves or updates a transcript record transactionally.
+    /// Saves or updates a transcript record transactionally, serializing JSON outside the DB lock.
     pub fn save_transcript(&self, transcript: &Transcript) -> Result<(), StorageError> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
-
         let mode_str = match transcript.mode {
             TranscriptMode::RawAsr => "raw_asr",
             TranscriptMode::UserCorrected => "user_corrected",
@@ -352,6 +720,9 @@ impl Database {
         let id_str = transcript.id.to_string();
         let created_at_str = transcript.created_at.to_rfc3339();
         let updated_at_str = transcript.updated_at.to_rfc3339();
+
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
 
         tx.execute(
             r#"
@@ -396,147 +767,124 @@ impl Database {
         Ok(())
     }
 
-    /// Retrieves a transcript by its unique UUID.
+    /// Retrieves a transcript by its unique UUID, releasing the DB lock before JSON parsing.
     pub fn get_transcript(&self, id: Uuid) -> Result<Transcript, StorageError> {
-        let conn = self.conn()?;
         let id_str = id.to_string();
 
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, session_id, audio_hash, mode, language, full_text, words_json, sentences_json, version, created_at, updated_at
-            FROM transcripts
-            WHERE id = ?1
-            "#,
-        )?;
+        let raw: RawTranscriptRow = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, session_id, audio_hash, mode, language, full_text, words_json, sentences_json, version, created_at, updated_at
+                FROM transcripts
+                WHERE id = ?1
+                "#,
+            )?;
 
-        let row_res = stmt.query_row(params![id_str], |row| {
-            let id_raw: String = row.get(0)?;
-            let session_id_raw: Option<String> = row.get(1)?;
-            let audio_hash: String = row.get(2)?;
-            let mode_raw: String = row.get(3)?;
-            let language: String = row.get(4)?;
-            let full_text: String = row.get(5)?;
-            let words_json: String = row.get(6)?;
-            let sentences_json: String = row.get(7)?;
-            let version: u32 = row.get(8)?;
-            let created_at_raw: String = row.get(9)?;
-            let updated_at_raw: String = row.get(10)?;
+            let row_res = stmt.query_row(params![id_str], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            });
 
-            Ok((
-                id_raw,
-                session_id_raw,
-                audio_hash,
-                mode_raw,
-                language,
-                full_text,
-                words_json,
-                sentences_json,
-                version,
-                created_at_raw,
-                updated_at_raw,
-            ))
-        });
-
-        let (
-            id_raw,
-            session_id_raw,
-            audio_hash,
-            mode_raw,
-            language,
-            full_text,
-            words_json,
-            sentences_json,
-            version,
-            created_at_raw,
-            updated_at_raw,
-        ) = match row_res {
-            Ok(tuple) => tuple,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(StorageError::NotFound(format!("Transcript {} not found", id)))
+            match row_res {
+                Ok(tuple) => tuple,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(StorageError::NotFound(format!("Transcript {} not found", id)))
+                }
+                Err(e) => return Err(StorageError::DatabaseError(e)),
             }
-            Err(e) => return Err(StorageError::DatabaseError(e)),
         };
 
-        let transcript_id = Uuid::parse_str(&id_raw).unwrap_or(id);
-        let session_id = session_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
-        let mode = if mode_raw == "user_corrected" {
-            TranscriptMode::UserCorrected
-        } else {
-            TranscriptMode::RawAsr
-        };
-
-        let words: Vec<Word> = serde_json::from_str(&words_json)?;
-        let sentences: Vec<Sentence> = serde_json::from_str(&sentences_json)?;
-
-        let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
-        let updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
-
-        Ok(Transcript {
-            id: transcript_id,
-            session_id,
-            audio_hash,
-            mode,
-            language,
-            full_text,
-            words,
-            sentences,
-            version,
-            created_at,
-            updated_at,
-        })
+        Self::parse_transcript_row(raw, Some(id))
     }
 
-    /// Finds a transcript associated with a given learning session.
+    /// Finds the latest transcript associated with a given learning session in a single query.
     pub fn get_transcript_by_session(&self, session_id: Uuid) -> Result<Option<Transcript>, StorageError> {
-        let conn = self.conn()?;
         let sid_str = session_id.to_string();
 
-        let id_res: rusqlite::Result<String> = conn.query_row(
-            "SELECT id FROM transcripts WHERE session_id = ?1 ORDER BY updated_at DESC LIMIT 1",
-            params![sid_str],
-            |row| row.get(0),
-        );
+        let raw_opt: Option<RawTranscriptRow> = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, session_id, audio_hash, mode, language, full_text, words_json, sentences_json, version, created_at, updated_at
+                FROM transcripts
+                WHERE session_id = ?1
+                ORDER BY updated_at DESC
+                LIMIT 1
+                "#,
+            )?;
 
-        match id_res {
-            Ok(id_str) => {
-                drop(conn);
-                let id = Uuid::parse_str(&id_str).map_err(|e| {
-                    StorageError::NotFound(format!("Invalid UUID in transcripts: {}", e))
-                })?;
-                self.get_transcript(id).map(Some)
+            match stmt.query_row(params![sid_str], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            }) {
+                Ok(tuple) => Some(tuple),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(StorageError::DatabaseError(e)),
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(StorageError::DatabaseError(e)),
+        };
+
+        match raw_opt {
+            Some(raw) => Self::parse_transcript_row(raw, None).map(Some),
+            None => Ok(None),
         }
     }
 
-    /// Lists all stored transcripts.
+    /// Lists all stored transcripts in a single query, deserializing outside the DB lock.
     pub fn list_transcripts(&self) -> Result<Vec<Transcript>, StorageError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT id FROM transcripts ORDER BY updated_at DESC")?;
-        let rows = stmt.query_map([], |row| {
-            let id_str: String = row.get(0)?;
-            Ok(id_str)
-        })?;
+        let raw_rows: Vec<RawTranscriptRow> = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, session_id, audio_hash, mode, language, full_text, words_json, sentences_json, version, created_at, updated_at
+                FROM transcripts
+                ORDER BY updated_at DESC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            })?;
 
-        let mut ids = Vec::new();
-        for r in rows {
-            if let Ok(id_str) = r {
-                if let Ok(uuid) = Uuid::parse_str(&id_str) {
-                    ids.push(uuid);
-                }
-            }
-        }
-        drop(stmt);
-        drop(conn);
+            rows.flatten().collect()
+        };
 
-        let mut list = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Ok(t) = self.get_transcript(id) {
+        let mut list = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            if let Ok(t) = Self::parse_transcript_row(raw, None) {
                 list.push(t);
             }
         }
@@ -557,24 +905,30 @@ impl Database {
     // AUDIO & TRANSCRIPT CACHING
     // =========================================================================
 
-    /// Retrieves a cached transcript corresponding to the audio hash, model, and settings.
+    /// Retrieves a cached transcript corresponding to the audio hash, model, and settings,
+    /// releasing the DB lock before JSON deserialization.
     pub fn get_cached_transcript(&self, key: &CacheKey) -> Result<Option<Transcript>, StorageError> {
-        let conn = self.conn()?;
         let cache_key_str = key.to_key_string();
 
-        let json_res: rusqlite::Result<String> = conn.query_row(
-            "SELECT transcript_json FROM transcript_cache WHERE cache_key = ?1",
-            params![cache_key_str],
-            |row| row.get(0),
-        );
+        let json_opt: Option<String> = {
+            let conn = self.conn()?;
+            match conn.query_row(
+                "SELECT transcript_json FROM transcript_cache WHERE cache_key = ?1",
+                params![cache_key_str],
+                |row| row.get(0),
+            ) {
+                Ok(json_str) => Some(json_str),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(StorageError::DatabaseError(e)),
+            }
+        };
 
-        match json_res {
-            Ok(json_str) => {
+        match json_opt {
+            Some(json_str) => {
                 let transcript: Transcript = serde_json::from_str(&json_str)?;
                 Ok(Some(transcript))
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(StorageError::DatabaseError(e)),
+            None => Ok(None),
         }
     }
 
@@ -748,156 +1102,116 @@ impl Database {
 
     /// Retrieves document metadata by UUID.
     pub fn get_document_metadata(&self, id: Uuid) -> Result<DocumentMetadata, StorageError> {
-        let conn = self.conn()?;
         let id_str = id.to_string();
 
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, session_id, original_filename, stored_filename, mime_type, format, file_size_bytes, file_hash, page_count, created_at
-            FROM documents
-            WHERE id = ?1
-            "#,
-        )?;
+        let raw: RawDocumentRow = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, session_id, original_filename, stored_filename, mime_type, format, file_size_bytes, file_hash, page_count, created_at
+                FROM documents
+                WHERE id = ?1
+                "#,
+            )?;
 
-        let row_res = stmt.query_row(params![id_str], |row| {
-            let id_raw: String = row.get(0)?;
-            let session_id_raw: Option<String> = row.get(1)?;
-            let original_filename: String = row.get(2)?;
-            let stored_filename: String = row.get(3)?;
-            let mime_type: String = row.get(4)?;
-            let format_raw: String = row.get(5)?;
-            let file_size: i64 = row.get(6)?;
-            let file_hash: String = row.get(7)?;
-            let page_count_raw: Option<i64> = row.get(8)?;
-            let created_at_raw: String = row.get(9)?;
-
-            Ok((
-                id_raw,
-                session_id_raw,
-                original_filename,
-                stored_filename,
-                mime_type,
-                format_raw,
-                file_size,
-                file_hash,
-                page_count_raw,
-                created_at_raw,
-            ))
-        });
-
-        let (
-            id_raw,
-            session_id_raw,
-            original_filename,
-            stored_filename,
-            mime_type,
-            format_raw,
-            file_size,
-            file_hash,
-            page_count_raw,
-            created_at_raw,
-        ) = match row_res {
-            Ok(tuple) => tuple,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(StorageError::NotFound(format!("Document {} not found", id)))
-            }
-            Err(e) => return Err(StorageError::DatabaseError(e)),
-        };
-
-        let doc_id = Uuid::parse_str(&id_raw).unwrap_or(id);
-        let session_id = session_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
-        let format = match format_raw.as_str() {
-            "pdf" => DocumentFormat::Pdf,
-            "docx" => DocumentFormat::Docx,
-            "txt" => DocumentFormat::Txt,
-            _ => DocumentFormat::Unknown,
-        };
-
-        let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
-
-        Ok(DocumentMetadata {
-            id: doc_id,
-            session_id,
-            original_filename,
-            stored_filename,
-            mime_type,
-            format,
-            file_size_bytes: file_size as u64,
-            file_hash,
-            page_count: page_count_raw.map(|c| c as usize),
-            created_at,
-        })
-    }
-
-    /// Lists all documents stored in the database.
-    pub fn list_documents(&self) -> Result<Vec<DocumentMetadata>, StorageError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT id FROM documents ORDER BY created_at DESC")?;
-        let rows = stmt.query_map([], |row| {
-            let id_str: String = row.get(0)?;
-            Ok(id_str)
-        })?;
-
-        let mut ids = Vec::new();
-        for r in rows {
-            if let Ok(id_str) = r {
-                if let Ok(uuid) = Uuid::parse_str(&id_str) {
-                    ids.push(uuid);
+            match stmt.query_row(params![id_str], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            }) {
+                Ok(tuple) => tuple,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(StorageError::NotFound(format!("Document {} not found", id)))
                 }
+                Err(e) => return Err(StorageError::DatabaseError(e)),
             }
-        }
-        drop(stmt);
-        drop(conn);
+        };
 
-        let mut list = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Ok(doc) = self.get_document_metadata(id) {
-                list.push(doc);
-            }
-        }
-        Ok(list)
+        Ok(Self::parse_document_row(raw, Some(id)))
     }
 
-    /// Lists documents associated with a specific learning session.
+    /// Lists all documents stored in the database in a single query.
+    pub fn list_documents(&self) -> Result<Vec<DocumentMetadata>, StorageError> {
+        let raw_rows: Vec<RawDocumentRow> = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, session_id, original_filename, stored_filename, mime_type, format, file_size_bytes, file_hash, page_count, created_at
+                FROM documents
+                ORDER BY created_at DESC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            })?;
+            rows.flatten().collect()
+        };
+
+        Ok(raw_rows
+            .into_iter()
+            .map(|raw| Self::parse_document_row(raw, None))
+            .collect())
+    }
+
+    /// Lists documents associated with a specific learning session in a single query.
     pub fn list_documents_for_session(&self, session_id: Uuid) -> Result<Vec<DocumentMetadata>, StorageError> {
-        let conn = self.conn()?;
         let sid_str = session_id.to_string();
 
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT DISTINCT d.id
-            FROM documents d
-            LEFT JOIN session_documents sd ON d.id = sd.document_id
-            WHERE d.session_id = ?1 OR sd.session_id = ?1
-            ORDER BY d.created_at DESC
-            "#,
-        )?;
+        let raw_rows: Vec<RawDocumentRow> = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT DISTINCT
+                    d.id, d.session_id, d.original_filename, d.stored_filename,
+                    d.mime_type, d.format, d.file_size_bytes, d.file_hash,
+                    d.page_count, d.created_at
+                FROM documents d
+                LEFT JOIN session_documents sd ON d.id = sd.document_id
+                WHERE d.session_id = ?1 OR sd.session_id = ?1
+                ORDER BY d.created_at DESC
+                "#,
+            )?;
+            let rows = stmt.query_map(params![sid_str], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            })?;
+            rows.flatten().collect()
+        };
 
-        let rows = stmt.query_map(params![sid_str], |row| {
-            let id_str: String = row.get(0)?;
-            Ok(id_str)
-        })?;
-
-        let mut ids = Vec::new();
-        for r in rows {
-            if let Ok(id_str) = r {
-                if let Ok(uuid) = Uuid::parse_str(&id_str) {
-                    ids.push(uuid);
-                }
-            }
-        }
-        drop(stmt);
-        drop(conn);
-
-        let mut list = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Ok(doc) = self.get_document_metadata(id) {
-                list.push(doc);
-            }
-        }
-        Ok(list)
+        Ok(raw_rows
+            .into_iter()
+            .map(|raw| Self::parse_document_row(raw, None))
+            .collect())
     }
 
     /// Deletes document metadata and session associations.
@@ -1403,106 +1717,72 @@ impl Database {
         Ok(())
     }
 
-    /// Retrieves a background transcription job by UUID.
+    /// Retrieves a background transcription job by UUID, releasing the DB lock before JSON parsing.
     pub fn get_job(&self, id: Uuid) -> Result<TranscriptionJob, StorageError> {
-        let conn = self.conn()?;
         let id_str = id.to_string();
 
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, session_id, audio_path, model, state_json, progress_json, created_at, finished_at
-            FROM jobs
-            WHERE id = ?1
-            "#,
-        )?;
+        let raw: RawJobRow = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, session_id, audio_path, model, state_json, progress_json, created_at, finished_at
+                FROM jobs
+                WHERE id = ?1
+                "#,
+            )?;
 
-        let row_res = stmt.query_row(params![id_str], |row| {
-            let id_raw: String = row.get(0)?;
-            let session_id_raw: Option<String> = row.get(1)?;
-            let audio_path: String = row.get(2)?;
-            let model: String = row.get(3)?;
-            let state_json: String = row.get(4)?;
-            let progress_json: String = row.get(5)?;
-            let created_at_raw: String = row.get(6)?;
-            let finished_at_raw: Option<String> = row.get(7)?;
-
-            Ok((
-                id_raw,
-                session_id_raw,
-                audio_path,
-                model,
-                state_json,
-                progress_json,
-                created_at_raw,
-                finished_at_raw,
-            ))
-        });
-
-        let (
-            id_raw,
-            session_id_raw,
-            audio_path,
-            model,
-            state_json,
-            progress_json,
-            created_at_raw,
-            finished_at_raw,
-        ) = match row_res {
-            Ok(t) => t,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(StorageError::NotFound(format!("Job {} not found", id)))
+            match stmt.query_row(params![id_str], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            }) {
+                Ok(t) => t,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(StorageError::NotFound(format!("Job {} not found", id)))
+                }
+                Err(e) => return Err(StorageError::DatabaseError(e)),
             }
-            Err(e) => return Err(StorageError::DatabaseError(e)),
         };
 
-        let job_id = Uuid::parse_str(&id_raw).unwrap_or(id);
-        let session_id = session_id_raw.and_then(|s| Uuid::parse_str(&s).ok());
-        let state = serde_json::from_str(&state_json)?;
-        let progress = serde_json::from_str(&progress_json)?;
-        let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
-        let finished_at = finished_at_raw.and_then(|s| {
-            DateTime::parse_from_rfc3339(&s)
-                .map(|dt| dt.with_timezone(&Utc))
-                .ok()
-        });
-
-        Ok(TranscriptionJob {
-            id: job_id,
-            session_id,
-            audio_path,
-            model,
-            state,
-            progress,
-            created_at,
-            finished_at,
-        })
+        Self::parse_job_row(raw, Some(id))
     }
 
-    /// Lists all transcription jobs.
+    /// Lists all transcription jobs in a single query, deserializing outside the DB lock.
     pub fn list_jobs(&self) -> Result<Vec<TranscriptionJob>, StorageError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT id FROM jobs ORDER BY created_at DESC")?;
-        let rows = stmt.query_map([], |row| {
-            let id_str: String = row.get(0)?;
-            Ok(id_str)
-        })?;
+        let raw_rows: Vec<RawJobRow> = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, session_id, audio_path, model, state_json, progress_json, created_at, finished_at
+                FROM jobs
+                ORDER BY created_at DESC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })?;
+            rows.flatten().collect()
+        };
 
-        let mut ids = Vec::new();
-        for r in rows {
-            if let Ok(id_str) = r {
-                if let Ok(uuid) = Uuid::parse_str(&id_str) {
-                    ids.push(uuid);
-                }
-            }
-        }
-        drop(stmt);
-        drop(conn);
-
-        let mut list = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Ok(job) = self.get_job(id) {
+        let mut list = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            if let Ok(job) = Self::parse_job_row(raw, None) {
                 list.push(job);
             }
         }

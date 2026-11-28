@@ -2,6 +2,22 @@ import { useEffect, useRef } from 'react';
 
 type TextSelectionHandler = (text: string, range: Range) => void;
 
+/**
+ * Returns true only when the active browser text selection is non-empty and
+ * intersects the provided container element (so selections inside adjacent
+ * panels such as Question Paper never suppress transcript click-to-seek).
+ */
+export function hasTextSelectionInside(container: Element | null): boolean {
+  if (!container || typeof window === 'undefined') return false;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0 || sel.toString().trim().length === 0) {
+    return false;
+  }
+  const anchorInside = sel.anchorNode !== null && container.contains(sel.anchorNode);
+  const focusInside = sel.focusNode !== null && container.contains(sel.focusNode);
+  return anchorInside || focusInside;
+}
+
 export function useTranscriptTextSelection(onSelect?: TextSelectionHandler) {
   const viewRef = useRef<HTMLDivElement>(null);
 

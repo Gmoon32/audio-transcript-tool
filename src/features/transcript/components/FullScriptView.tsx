@@ -197,6 +197,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
   return (
     <div
       ref={viewRef}
+      data-transcript-content="true"
       className="max-w-[70ch] mx-auto space-y-6 font-sans text-[16px] leading-[1.8] text-[var(--text-primary)] select-text py-2"
     >
       {paragraphs.map((para, paraIdx) => (

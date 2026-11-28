@@ -1137,3 +1137,304 @@ async fn test_get_timeline_and_word_at_time_preserve_punctuated_text() {
     assert_eq!(current.punctuated_text.as_deref(), Some("Hello,"));
 }
 
+#[tokio::test]
+async fn test_model_dir_priority_promotes_app_dir_and_refreshes_late_opus_weights() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let expected_app_models = state.app_dir.join("models");
+    let whisper_dirs = state.resolve_model_search_dirs();
+    assert_eq!(
+        whisper_dirs.first(),
+        Some(&expected_app_models),
+        "app_dir/models must be the highest priority Whisper model search dir"
+    );
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let exe_models = exe_dir.join("models");
+            let app_pos = whisper_dirs.iter().position(|d| d == &expected_app_models);
+            let exe_pos = whisper_dirs.iter().position(|d| d == &exe_models);
+            if let (Some(a), Some(e)) = (app_pos, exe_pos) {
+                assert!(
+                    a < e,
+                    "app_dir/models (idx {}) must precede exe_dir/models (idx {})",
+                    a,
+                    e
+                );
+            }
+        }
+    }
+
+    let expected_app_opus = state.app_dir.join("models").join("opus-mt-en-vi");
+    let opus_candidates = AppState::resolve_opus_model_candidates(&state.app_dir);
+    assert_eq!(
+        opus_candidates.first(),
+        Some(&expected_app_opus),
+        "app_dir/models/opus-mt-en-vi must be the highest priority OPUS-MT candidate"
+    );
+
+    // Late-added weights dropped into <app_dir>/models/opus-mt-en-vi after AppState startup
+    // must be picked up without restarting the app.
+    fs::create_dir_all(&expected_app_opus).expect("create late opus dir");
+    for file in [
+        "encoder_model_quantized.onnx",
+        "decoder_model_quantized.onnx",
+        "decoder_with_past_model_quantized.onnx",
+        "tokenizer.json",
+    ] {
+        fs::write(expected_app_opus.join(file), b"stub").expect("write stub opus weight");
+    }
+
+    state.refresh_translation_engine_if_needed();
+    assert_eq!(
+        state.translation_engine.current_models_dir(),
+        expected_app_opus,
+        "refresh_translation_engine_if_needed must switch engine to newly populated app_dir weights"
+    );
+}
+
+#[tokio::test]
+async fn test_is_updating_flag_rejects_mutating_commands_and_transcription() {
+    use std::sync::atomic::Ordering;
+
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let doc = import_document_bytes_inner("notes.txt".to_string(), b"initial text", None, &state)
+        .await
+        .expect("import before update should succeed");
+
+    state.is_updating.store(true, Ordering::SeqCst);
+
+    let wav_bytes = build_minimal_wav(16_000, 200);
+    let audio_err = import_audio_bytes_inner("clip.wav".to_string(), &wav_bytes, &state)
+        .await
+        .expect_err("import_audio_bytes must reject during update");
+    assert_eq!(audio_err.error.code, "APP_UPDATING");
+
+    let doc_err = import_document_bytes_inner("new.txt".to_string(), b"hello", None, &state)
+        .await
+        .expect_err("import_document_bytes must reject during update");
+    assert_eq!(doc_err.error.code, "APP_UPDATING");
+
+    let save_err = ielts_speaking_studio_lib::commands::save_document_bytes_inner(
+        doc.id,
+        b"modified".to_vec(),
+        Some("edit".to_string()),
+        &state,
+    )
+    .await
+    .expect_err("save_document_bytes must reject during update");
+    assert_eq!(save_err.error.code, "APP_UPDATING");
+
+    let tx_err = start_transcription_with_model_dirs(
+        Some("dummy.wav".to_string()),
+        None,
+        None,
+        Some("base.en".to_string()),
+        None,
+        None,
+        &state,
+        vec![],
+    )
+    .await
+    .expect_err("start_transcription must reject during update");
+    assert_eq!(tx_err.error.code, "APP_UPDATING");
+}
+
+#[tokio::test]
+async fn test_binary_document_read_and_save_roundtrip_and_structured_errors() {
+    use ielts_speaking_studio_lib::commands::{
+        read_document_content_inner, save_document_bytes_inner,
+    };
+
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let original = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+    let imported = import_document_bytes_inner("ielts_q.pdf".to_string(), original, None, &state)
+        .await
+        .expect("import pdf bytes");
+
+    let fetched = read_document_content_inner(imported.id, &state)
+        .await
+        .expect("read_document_content_inner should return raw bytes");
+    assert_eq!(fetched.as_slice(), original);
+
+    let updated = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n%%EOF\n";
+    let updated_meta = save_document_bytes_inner(
+        imported.id,
+        updated.to_vec(),
+        Some("Added highlights".to_string()),
+        &state,
+    )
+    .await
+    .expect("save_document_bytes_inner should update stored bytes");
+    assert_eq!(updated_meta.file_size_bytes, updated.len() as u64);
+
+    let re_read = read_document_content_inner(imported.id, &state)
+        .await
+        .expect("re-read updated pdf bytes");
+    assert_eq!(re_read.as_slice(), updated);
+
+    // Missing document returns structured CommandError (NOT_FOUND), not raw String
+    let missing = read_document_content_inner(Uuid::new_v4(), &state)
+        .await
+        .expect_err("missing document should return CommandError");
+    assert_eq!(missing.error.code, "NOT_FOUND");
+}
+
+#[tokio::test]
+async fn test_get_word_at_time_uses_exact_indices_and_hydrates_translation_timestamps() {
+    use ielts_speaking_studio_lib::commands::get_transcript_translation_inner;
+
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    let session_id = Uuid::new_v4();
+    let (transcript, _, _) = create_sample_transcript(session_id);
+    state
+        .database
+        .save_transcript(&transcript)
+        .expect("save transcript");
+
+    // Word 3 ("is") is at 1450..1600ms, inside sentence index 1 (1200..2100ms), next word at 1650ms
+    let lookup = get_word_at_time_inner(Some(session_id), None, 1500, &state)
+        .await
+        .expect("lookup word at 1500ms");
+    assert!(!lookup.is_silence);
+    let cw = lookup.current_word.expect("current_word");
+    assert_eq!(cw.index, 3);
+    assert_eq!(cw.text, "is");
+    assert_eq!(lookup.current_segment_index, Some(1));
+    let cs = lookup.current_sentence.expect("current_sentence");
+    assert_eq!(cs.index, 1);
+    assert_eq!(lookup.next_word_start_ms, Some(1650));
+
+    // Hydrate sentence start_time / end_time from session Transcript in get_transcript_translation
+    let rows = vec![
+        (0, "Hello world.".to_string(), "Chào thế giới.".to_string()),
+        (1, "this is IELTS.".to_string(), "đây là IELTS.".to_string()),
+    ];
+    state
+        .database
+        .save_transcript_translations(&session_id.to_string(), &rows)
+        .expect("save translations");
+
+    let hydrated = get_transcript_translation_inner(session_id, &state)
+        .await
+        .expect("get_transcript_translation_inner")
+        .expect("translation response must be present");
+    assert_eq!(hydrated.sentences.len(), 2);
+    assert!((hydrated.sentences[0].start_time - 0.1).abs() < 1e-6);
+    assert!((hydrated.sentences[0].end_time - 0.8).abs() < 1e-6);
+    assert!((hydrated.sentences[1].start_time - 1.2).abs() < 1e-6);
+    assert!((hydrated.sentences[1].end_time - 2.1).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn test_unload_transcription_model_guarded_during_active_job_and_job_runtime_bounded() {
+    use ielts_speaking_studio_lib::commands::unload_transcription_model_inner;
+    use ielts_speaking_studio_lib::state::{JobRuntimeMeta, MAX_RETAINED_JOB_RUNTIME};
+
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 2)
+        .expect("AppState should initialize");
+
+    // Simulate active transcription job running with whisper marked loaded
+    state.resource_manager.on_whisper_loaded("base.en").await;
+    let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notify_worker = notify.clone();
+    let job_id = state
+        .job_manager
+        .submit_custom_job("active.wav".to_string(), move |cancel, _, _| {
+            Box::pin(async move {
+                tokio::select! {
+                    _ = notify_worker.notified() => Ok(()),
+                    _ = async {
+                        while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    } => Ok(()),
+                }
+            })
+        })
+        .await
+        .expect("submit active job");
+
+    // While active job runs, unload_transcription_model_inner must NOT desync whisper_loaded
+    let unloaded_while_busy = unload_transcription_model_inner(&state)
+        .await
+        .expect("guarded unload should not panic");
+    assert!(!unloaded_while_busy);
+    assert!(
+        state.resource_manager.is_whisper_loaded(),
+        "whisper_loaded must stay true while an active transcription job is running"
+    );
+
+    // Finish job and confirm unload succeeds when idle
+    notify.notify_one();
+    for _ in 0..40 {
+        if state.job_manager.active_job_count().await == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let _ = state.job_manager.get_job_status(job_id).await;
+
+    let unloaded_when_idle = unload_transcription_model_inner(&state)
+        .await
+        .expect("unload when idle");
+    assert!(unloaded_when_idle);
+    assert!(!state.resource_manager.is_whisper_loaded());
+
+    // Bounded pruning of finished entries in state.job_runtime
+    {
+        let mut guard = state.job_runtime.write().await;
+        for i in 0..(MAX_RETAINED_JOB_RUNTIME + 20) {
+            let meta = JobRuntimeMeta {
+                finished: true,
+                updated_at: Utc::now() + chrono::Duration::seconds(i as i64),
+                ..Default::default()
+            };
+            guard.insert(Uuid::new_v4(), meta);
+        }
+        let active_id = Uuid::new_v4();
+        let active_meta = JobRuntimeMeta {
+            finished: false,
+            ..Default::default()
+        };
+        guard.insert(active_id, active_meta);
+
+        AppState::prune_finished_job_runtime(&mut guard, MAX_RETAINED_JOB_RUNTIME);
+        assert!(guard.contains_key(&active_id), "active job_runtime entry must never be evicted");
+        let finished_count = guard.values().filter(|m| m.finished).count();
+        assert_eq!(finished_count, MAX_RETAINED_JOB_RUNTIME);
+    }
+}
+
+#[test]
+fn test_whisper_cache_model_key_uses_resolved_kind_not_requested_fallback() {
+    use ielts_speaking_studio_lib::commands::resolve_effective_cache_model_key;
+    use speaking_core::models::transcription::ModelKind;
+
+    // Fallback from requested "small.en" to actually loaded TinyEn MUST key under "tiny.en"
+    assert_eq!(
+        resolve_effective_cache_model_key(&ModelKind::TinyEn),
+        "tiny.en"
+    );
+    assert_eq!(
+        resolve_effective_cache_model_key(&ModelKind::SmallEn),
+        "small.en"
+    );
+    assert_eq!(
+        resolve_effective_cache_model_key(&ModelKind::BaseEn),
+        "base.en"
+    );
+}
+

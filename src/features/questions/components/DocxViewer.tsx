@@ -12,8 +12,8 @@ const DOCX_FLOW_STYLES = `
 .docx-flow-root {
   font-size: 14px;
   line-height: 1.65;
-  color: #1D1C1A;
-  font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif !important;
+  color: var(--text-primary);
+  font-family: var(--font-sans) !important;
 }
 .docx-flow-root section.docx {
   width: 100% !important;
@@ -23,7 +23,7 @@ const DOCX_FLOW_STYLES = `
   margin: 0 !important;
   box-shadow: none !important;
   background: transparent !important;
-  font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif !important;
+  font-family: var(--font-sans) !important;
 }
 .docx-flow-root header,
 .docx-flow-root footer {
@@ -40,7 +40,7 @@ const DOCX_FLOW_STYLES = `
 .docx-flow-root td,
 .docx-flow-root th,
 .docx-flow-root span {
-  font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif !important;
+  font-family: var(--font-sans) !important;
   overflow-wrap: break-word !important;
   word-break: normal !important;
   white-space: normal !important;
@@ -97,7 +97,7 @@ const DOCX_FLOW_STYLES = `
   display: block;
   margin: 14px auto !important;
   border-radius: 8px;
-  border: 1px solid #E4E0D8;
+  border: 1px solid var(--border-subtle);
 }
 `;
 
@@ -113,17 +113,20 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
 
     const renderDocx = async () => {
       if (!containerRef.current) return;
-      containerRef.current.innerHTML = '';
 
       if (!data || data.byteLength === 0) {
-        setError('DOCX file is empty (0 bytes) or unreadable.');
-        setLoading(false);
+        if (!isCancelled) {
+          containerRef.current.replaceChildren();
+          setError('DOCX file is empty (0 bytes) or unreadable.');
+          setLoading(false);
+        }
         return;
       }
 
       try {
         const bufferCopy = data.slice().buffer;
-        await renderAsync(bufferCopy, containerRef.current, undefined, {
+        const staging = document.createElement('div');
+        await renderAsync(bufferCopy, staging, undefined, {
           inWrapper: false,
           ignoreWidth: true,
           ignoreHeight: true,
@@ -132,7 +135,8 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
           renderFooters: true,
         });
 
-        if (!isCancelled) {
+        if (!isCancelled && containerRef.current) {
+          containerRef.current.replaceChildren(...Array.from(staging.childNodes));
           setLoading(false);
         }
       } catch (err: unknown) {
@@ -168,7 +172,7 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
       {error && (
         <div className="flex h-full items-center justify-center p-4">
           <div className="max-w-md rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-5 text-center">
-            <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-lg border border-[#FECACA] bg-[#FFFFFF] text-[#C93B2B]">
+            <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-lg border border-[#FECACA] bg-[var(--bg-surface)] text-[#C93B2B]">
               <AlertTriangle className="h-4 w-4" strokeWidth={1.75} />
             </div>
             <p className="text-[14px] font-semibold text-[var(--text-primary)]">Unable to display DOCX</p>
@@ -179,7 +183,7 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
 
       {!error && (
         <div
-          className={`document-sheet mx-auto w-full max-w-[760px] overflow-hidden border border-[var(--border-subtle)] bg-white p-5 sm:p-7 ${
+          className={`document-sheet mx-auto w-full max-w-[760px] overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-7 ${
             loading ? 'hidden' : 'block'
           }`}
         >

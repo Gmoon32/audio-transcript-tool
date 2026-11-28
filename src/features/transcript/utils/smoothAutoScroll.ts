@@ -14,10 +14,22 @@ export interface EnsureVisibleOptions {
   force?: boolean;
 }
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 /**
  * Provides dead-zoned, rAF-eased auto-scrolling that gently keeps the active
  * karaoke word/block in a comfortable reading zone without fighting rapid word
  * transitions or blocking manual user scrolling.
+ *
+ * Honors `prefers-reduced-motion: reduce` by snapping directly to the target
+ * position and runs a 1-frame settle verification on forced seeks so
+ * `content-visibility: auto` paragraphs resolve their actual heights cleanly.
  */
 export function useSmoothAutoScroll({
   containerRef,
@@ -25,6 +37,7 @@ export function useSmoothAutoScroll({
   manualCooldownMs = 2800,
 }: SmoothAutoScrollOptions) {
   const rafIdRef = useRef<number | null>(null);
+  const settleRafIdRef = useRef<number | null>(null);
   const targetScrollTopRef = useRef<number>(0);
   const lastFrameTimeRef = useRef<number>(0);
   const expectedScrollTopRef = useRef<number>(-1);
@@ -35,6 +48,10 @@ export function useSmoothAutoScroll({
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
+    }
+    if (settleRafIdRef.current !== null) {
+      cancelAnimationFrame(settleRafIdRef.current);
+      settleRafIdRef.current = null;
     }
   }, []);
 
@@ -63,7 +80,7 @@ export function useSmoothAutoScroll({
 
     const onScroll = () => {
       const now = performance.now();
-      // Ignore scroll events produced by our own rAF step
+      // Ignore scroll events produced by our own rAF step or snap
       if (
         now <= programmaticScrollUntilRef.current &&
         Math.abs(container.scrollTop - expectedScrollTopRef.current) <= 2.5
@@ -85,6 +102,39 @@ export function useSmoothAutoScroll({
     };
   }, [containerRef, pauseForManualScroll, stopAnimation]);
 
+  const computeClampedTarget = useCallback(
+    (container: HTMLDivElement, el: HTMLElement, force: boolean): number | null => {
+      const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+      if (maxScroll <= 0) return null;
+
+      const cRect = container.getBoundingClientRect();
+      const eRect = el.getBoundingClientRect();
+      if (cRect.height <= 0) return null;
+
+      const relTop = eRect.top - cRect.top;
+      const relBottom = eRect.bottom - cRect.top;
+
+      // Comfortable dead-zone: top 22% to bottom 68% of the transcript viewport
+      const topDeadZone = cRect.height * 0.22;
+      const bottomDeadZone = cRect.height * 0.68;
+
+      if (!force && relTop >= topDeadZone && relBottom <= bottomDeadZone) {
+        return null;
+      }
+
+      const anchorRatio = relTop < topDeadZone ? 0.30 : 0.36;
+      const desiredTop = container.scrollTop + relTop - cRect.height * anchorRatio;
+      return Math.max(0, Math.min(maxScroll, desiredTop));
+    },
+    [],
+  );
+
+  const snapContainerTo = useCallback((container: HTMLDivElement, target: number) => {
+    programmaticScrollUntilRef.current = performance.now() + 90;
+    container.scrollTop = target;
+    expectedScrollTopRef.current = container.scrollTop;
+  }, []);
+
   const startScrollAnimation = useCallback(() => {
     if (rafIdRef.current !== null) return;
     lastFrameTimeRef.current = performance.now();
@@ -105,9 +155,7 @@ export function useSmoothAutoScroll({
       const diff = target - current;
 
       if (Math.abs(diff) <= 0.75) {
-        programmaticScrollUntilRef.current = performance.now() + 90;
-        container.scrollTop = target;
-        expectedScrollTopRef.current = container.scrollTop;
+        snapContainerTo(container, target);
         rafIdRef.current = null;
         return;
       }
@@ -117,15 +165,13 @@ export function useSmoothAutoScroll({
       const alpha = 1 - Math.exp(-dt * rate);
       const nextTop = current + diff * alpha;
 
-      programmaticScrollUntilRef.current = performance.now() + 90;
-      container.scrollTop = nextTop;
-      expectedScrollTopRef.current = container.scrollTop;
+      snapContainerTo(container, nextTop);
 
       rafIdRef.current = requestAnimationFrame(step);
     };
 
     rafIdRef.current = requestAnimationFrame(step);
-  }, [containerRef, enabled]);
+  }, [containerRef, enabled, snapContainerTo]);
 
   const ensureElementVisible = useCallback(
     (el: HTMLElement | null, options?: EnsureVisibleOptions) => {
@@ -133,42 +179,59 @@ export function useSmoothAutoScroll({
       const container = containerRef.current;
       if (!container) return;
 
-      if (options?.force) {
+      const force = Boolean(options?.force);
+      if (force) {
         manualPauseUntilRef.current = 0;
       } else if (performance.now() < manualPauseUntilRef.current) {
         return;
       }
 
-      const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
-      if (maxScroll <= 0) return;
+      const clampedTarget = computeClampedTarget(container, el, force);
+      if (clampedTarget === null) return;
 
-      const cRect = container.getBoundingClientRect();
-      const eRect = el.getBoundingClientRect();
-      if (cRect.height <= 0) return;
+      const reducedMotion = prefersReducedMotion();
 
-      const relTop = eRect.top - cRect.top;
-      const relBottom = eRect.bottom - cRect.top;
-
-      // Comfortable dead-zone: top 22% to bottom 68% of the transcript viewport
-      const topDeadZone = cRect.height * 0.22;
-      const bottomDeadZone = cRect.height * 0.68;
-
-      if (!options?.force && relTop >= topDeadZone && relBottom <= bottomDeadZone) {
-        return;
+      if (Math.abs(clampedTarget - container.scrollTop) >= 2) {
+        targetScrollTopRef.current = clampedTarget;
+        if (reducedMotion) {
+          stopAnimation();
+          snapContainerTo(container, clampedTarget);
+        } else {
+          startScrollAnimation();
+        }
       }
 
-      const anchorRatio = relTop < topDeadZone ? 0.30 : 0.36;
-      const desiredTop = container.scrollTop + relTop - cRect.height * anchorRatio;
-      const clampedTarget = Math.max(0, Math.min(maxScroll, desiredTop));
-
-      if (Math.abs(clampedTarget - container.scrollTop) < 2) {
-        return;
+      // After a forced jump (e.g. scrubber seek), offscreen `content-visibility: auto`
+      // blocks near the target may expand once scrolled into view. Re-check one frame
+      // later so the final scroll position settles accurately on the target element.
+      if (force) {
+        if (settleRafIdRef.current !== null) {
+          cancelAnimationFrame(settleRafIdRef.current);
+        }
+        settleRafIdRef.current = requestAnimationFrame(() => {
+          settleRafIdRef.current = null;
+          const liveContainer = containerRef.current;
+          if (!liveContainer || !enabled || !el.isConnected) return;
+          const settledTarget = computeClampedTarget(liveContainer, el, true);
+          if (settledTarget === null) return;
+          if (Math.abs(settledTarget - targetScrollTopRef.current) < 4) return;
+          targetScrollTopRef.current = settledTarget;
+          if (prefersReducedMotion()) {
+            snapContainerTo(liveContainer, settledTarget);
+          } else {
+            startScrollAnimation();
+          }
+        });
       }
-
-      targetScrollTopRef.current = clampedTarget;
-      startScrollAnimation();
     },
-    [containerRef, enabled, startScrollAnimation],
+    [
+      computeClampedTarget,
+      containerRef,
+      enabled,
+      snapContainerTo,
+      startScrollAnimation,
+      stopAnimation,
+    ],
   );
 
   const resetManualPause = useCallback(() => {

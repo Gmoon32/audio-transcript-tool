@@ -28,6 +28,9 @@ pub type CustomWorkerFn = Box<
         + Send,
 >;
 
+/// Maximum number of finished jobs retained in memory before older finished records are auto-pruned.
+pub const MAX_RETAINED_FINISHED_JOBS: usize = 64;
+
 /// Asynchronous background job manager.
 #[derive(Clone)]
 pub struct JobManager {
@@ -74,10 +77,94 @@ impl JobManager {
         before - guard.len()
     }
 
+    /// Evicts oldest finished jobs beyond `max_retained` while never removing active jobs.
+    fn prune_excess_finished_jobs(jobs: &mut HashMap<Uuid, JobRecord>, max_retained: usize) {
+        let mut finished: Vec<(Uuid, chrono::DateTime<Utc>)> = jobs
+            .iter()
+            .filter(|(_, record)| {
+                !matches!(record.job.state, JobState::Queued | JobState::Running { .. })
+            })
+            .map(|(id, record)| (*id, record.job.finished_at.unwrap_or(record.job.created_at)))
+            .collect();
+
+        if finished.len() <= max_retained {
+            return;
+        }
+
+        finished.sort_by_key(|(_, ts)| *ts);
+        let to_remove = finished.len() - max_retained;
+        for (id, _) in finished.into_iter().take(to_remove) {
+            jobs.remove(&id);
+        }
+    }
+
     /// Returns the total number of jobs currently tracked in memory.
     pub async fn job_count(&self) -> usize {
         let guard = self.jobs.read().await;
         guard.len()
+    }
+
+    /// Returns the number of currently active (`Queued` or `Running`) jobs.
+    pub async fn active_job_count(&self) -> usize {
+        let guard = self.jobs.read().await;
+        guard
+            .values()
+            .filter(|r| matches!(r.job.state, JobState::Queued | JobState::Running { .. }))
+            .count()
+    }
+
+    /// Cooperatively cancels all active (`Queued` and `Running`) jobs.
+    /// Returns the list of job IDs that were signalled for cancellation.
+    pub async fn cancel_all_active(&self) -> Vec<Uuid> {
+        let now = Utc::now();
+        let mut cancelled_ids = Vec::new();
+        let mut notifications = Vec::new();
+
+        {
+            let mut jobs_guard = self.jobs.write().await;
+            for (&job_id, record) in jobs_guard.iter_mut() {
+                match &record.job.state {
+                    JobState::Queued => {
+                        record.cancel_flag.store(true, Ordering::SeqCst);
+                        record.job.state = JobState::Cancelled;
+                        record.job.finished_at = Some(now);
+                        let progress = JobProgress {
+                            job_id,
+                            progress: 0.0,
+                            stage: "Cancelled".to_string(),
+                            message: Some("Job cancelled before shutdown/update".to_string()),
+                            updated_at: now,
+                        };
+                        record.job.progress = progress.clone();
+                        if let Some(ref db) = self.db {
+                            let _ = db.save_job(&record.job);
+                        }
+                        cancelled_ids.push(job_id);
+                        notifications.push(progress);
+                    }
+                    JobState::Running { .. } => {
+                        record.cancel_flag.store(true, Ordering::SeqCst);
+                        let progress = JobProgress {
+                            job_id,
+                            progress: record.job.progress.progress,
+                            stage: "Cancelling".to_string(),
+                            message: Some("Cancellation requested before shutdown/update".to_string()),
+                            updated_at: now,
+                        };
+                        record.job.progress = progress.clone();
+                        cancelled_ids.push(job_id);
+                        notifications.push(progress);
+                    }
+                    JobState::Completed | JobState::Failed { .. } | JobState::Cancelled => {}
+                }
+            }
+        }
+
+        for progress in notifications {
+            let _ = self.progress_tx.send(progress);
+        }
+
+        cancelled_ids
     }
 
     /// Subscribes to the real-time progress broadcast channel.
@@ -127,6 +214,7 @@ impl JobManager {
 
         {
             let mut jobs_guard = self.jobs.write().await;
+            Self::prune_excess_finished_jobs(&mut jobs_guard, MAX_RETAINED_FINISHED_JOBS);
             jobs_guard.insert(
                 job_id,
                 JobRecord {
@@ -266,6 +354,7 @@ impl JobManager {
 
         {
             let mut jobs_guard = self.jobs.write().await;
+            Self::prune_excess_finished_jobs(&mut jobs_guard, MAX_RETAINED_FINISHED_JOBS);
             jobs_guard.insert(
                 job_id,
                 JobRecord {
@@ -750,5 +839,86 @@ mod tests {
             .submit_transcription_job("valid.wav".to_string(), "".to_string(), None)
             .await;
         assert!(matches!(err_empty_model, Err(JobError::Internal(_))));
+    }
+
+    #[tokio::test]
+    async fn test_cancel_all_active_cancels_running_and_queued_only() {
+        let manager = JobManager::new(1);
+
+        let completed_id = manager
+            .submit_custom_job("already_done".to_string(), |_flag, _tx, _id| {
+                Box::pin(async move { Ok(()) })
+            })
+            .await
+            .expect("submit completed");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(manager.get_job_status(completed_id).await.unwrap(), JobState::Completed);
+
+        let running_id = manager
+            .submit_custom_job("running_worker".to_string(), |flag, _tx, _id| {
+                Box::pin(async move {
+                    for _ in 0..40 {
+                        if flag.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .expect("submit running");
+
+        let queued_id = manager
+            .submit_transcription_job("queued.wav".to_string(), "base.en".to_string(), None)
+            .await
+            .expect("submit queued");
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(manager.active_job_count().await, 2);
+
+        let cancelled = manager.cancel_all_active().await;
+        assert_eq!(cancelled.len(), 2);
+        assert!(cancelled.contains(&running_id));
+        assert!(cancelled.contains(&queued_id));
+        assert!(!cancelled.contains(&completed_id));
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(manager.active_job_count().await, 0);
+        assert_eq!(manager.get_job_status(queued_id).await.unwrap(), JobState::Cancelled);
+        assert_eq!(manager.get_job_status(running_id).await.unwrap(), JobState::Cancelled);
+        assert_eq!(manager.get_job_status(completed_id).await.unwrap(), JobState::Completed);
+    }
+
+    #[tokio::test]
+    async fn test_submit_auto_prunes_excess_finished_jobs() {
+        let manager = JobManager::new(4);
+        let total = MAX_RETAINED_FINISHED_JOBS + 10;
+
+        for i in 0..total {
+            manager
+                .submit_custom_job(format!("fast-{}", i), |_flag, _tx, _id| {
+                    Box::pin(async move { Ok(()) })
+                })
+                .await
+                .expect("submit");
+        }
+
+        // Wait for all fast jobs to finish, then submit one more to trigger auto-pruning
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        manager
+            .submit_custom_job("trigger-prune".to_string(), |_flag, _tx, _id| {
+                Box::pin(async move { Ok(()) })
+            })
+            .await
+            .expect("submit trigger");
+
+        let count = manager.job_count().await;
+        assert!(
+            count <= MAX_RETAINED_FINISHED_JOBS + 1,
+            "job_count {} should stay bounded at <= {}",
+            count,
+            MAX_RETAINED_FINISHED_JOBS + 1
+        );
     }
 }

@@ -257,7 +257,7 @@ export async function extractWebAudioMetadata(
   if (!isAudioExtensionAllowed(fileName)) {
     const ext = fileName.split('.').pop()?.toLowerCase() || 'unknown';
     throw new Error(
-      `Unsupported audio format (.${ext}). Supported formats: MP3, WAV, M4A, OGG, FLAC.`,
+      `Unsupported audio format (.${ext}). Supported formats: MP3, WAV, M4A, OGG, FLAC, AAC.`,
     );
   }
 
@@ -439,7 +439,7 @@ export async function importAudioBytes(
   if (!isAudioExtensionAllowed(file.name)) {
     const ext = file.name.split('.').pop()?.toLowerCase() || 'unknown';
     throw new Error(
-      `Unsupported audio format (.${ext}). Supported formats: MP3, WAV, M4A, OGG, FLAC.`,
+      `Unsupported audio format (.${ext}). Supported formats: MP3, WAV, M4A, OGG, FLAC, AAC.`,
     );
   }
 
