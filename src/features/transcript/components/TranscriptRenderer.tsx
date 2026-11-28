@@ -794,7 +794,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
             onTranslateWord={handleWordTranslate}
             onTextSelection={handleTextSelection}
             autoScroll={autoScroll}
-            searchQuery={searchQuery}
             searchMatches={searchMatches}
             activeSearchMatchId={activeMatchId}
           />
@@ -811,7 +810,6 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
             onTranslateWord={handleWordTranslate}
             onTextSelection={handleTextSelection}
             autoScroll={autoScroll}
-            searchQuery={searchQuery}
             searchMatches={searchMatches}
             activeSearchMatchId={activeMatchId}
           />

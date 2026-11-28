@@ -37,7 +37,6 @@ export interface FullScriptViewProps {
   onTranslateWord?: (word: Word | TimelineWordPayload) => void;
   onTextSelection?: (selectedText: string, range: Range) => void;
   autoScroll?: boolean;
-  searchQuery?: string;
   searchMatches?: SearchMatch[];
   activeSearchMatchId?: string | null;
 }
@@ -101,7 +100,6 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
     });
     return map;
   }, [searchMatches, activeSearchMatchId]);
-
   // Group sentences into natural reading paragraphs (~4 sentences or >1500ms acoustic pause)
   // and build a 1:1 flat word/fallback timeline aligned with DOM refs.
   const { paragraphs, flatItems } = useMemo<{

@@ -42,7 +42,6 @@ export interface TimelineViewProps {
   onTranslateWord?: (word: TimelineWordPayload) => void;
   onTextSelection?: (selectedText: string, range: Range) => void;
   autoScroll?: boolean;
-  searchQuery?: string;
   searchMatches?: SearchMatch[];
   activeSearchMatchId?: string | null;
 }
@@ -98,7 +97,6 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
     });
     return map;
   }, [searchMatches, activeSearchMatchId]);
-
   const registerWordRef = useCallback((idx: number, el: HTMLSpanElement | null) => {
     wordDomRefs.current[idx] = el;
   }, []);

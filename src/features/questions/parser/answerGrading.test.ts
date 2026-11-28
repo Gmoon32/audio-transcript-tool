@@ -10,6 +10,21 @@ import {
 import type { WordLimitRule } from './types.ts';
 
 describe('parseAnswerKey', () => {
+  it('normalizes accepted answers by question type while keeping the imported text', async () => {
+    const test = await analyzeDocument({
+      format: 'txt',
+      text: 'Questions 1–2\nComplete the notes below.\nDate: [ 1 ]\nGroup: [ 2 ]\n\nQuestions 3–4\nChoose TWO letters, A–D.\nWhich TWO books do they choose?\nA. Maths\nB. History\nC. Chemistry\nD. Biology',
+    });
+    const raw = '1. NOVEMBER / November\n2. A-Team\n3. b\n4. D';
+    const key = parseAnswerKey(raw, test);
+    assert.equal(key.rawInput, raw);
+    assert.deepEqual(key.entries[1].acceptedVariants, ['november']);
+    assert.deepEqual(key.entries[2].acceptedVariants, ['a-team']);
+    assert.deepEqual(key.entries[3].acceptedVariants, ['B']);
+    assert.deepEqual(key.entries[4].acceptedVariants, ['D']);
+    assert.deepEqual(parseAnswerKey('3. b').entries[3].acceptedVariants, ['B']);
+  });
+
   it('parses standard user format (1. ans / 2. ans), Markdown prefixes, Q/Câu prefixes, multi-column lines, optional parens, slash variants, and letter explanations', () => {
     const raw = `
 ANSWER KEY — TEST 11
@@ -125,6 +140,60 @@ describe('checkWordLimit (Official IELTS rules)', () => {
 });
 
 describe('gradeTest (Official IELTS equivalences, strict rules, near-miss hints & Band Score)', () => {
+  it('treats thousands separators as formatting for numbers inside a phrase', async () => {
+    const test = await analyzeDocument({
+      format: 'txt',
+      text: 'Questions 1–2\nComplete the notes below.\nWrite ONE WORD AND/OR A NUMBER for each answer.\nCount: [ 1 ]\nDuration: [ 2 ]',
+    });
+    const key = parseAnswerKey('1. 1,120\n2. one thousand one hundred twenty days', test);
+    const result = gradeTest(test, key, { 1: 'one thousand one hundred and twenty', 2: '1,120 days' });
+    assert.equal(result.correctCount, 2);
+    assert.equal(gradeTest(test, key, { 2: '1,121 days' }).resultsByQuestion[2].status, 'incorrect');
+  });
+
+  it('accepts case and number spellings while preserving the quantity, wording, and word limit', async () => {
+    const test = await analyzeDocument({
+      format: 'txt',
+      text: 'Questions 1–5\nComplete the notes below.\nWrite ONE WORD AND/OR A NUMBER for each answer.\nStart: [ 1 ]\nWait: [ 2 ]\nStay: [ 3 ]\nTrip: [ 4 ]\nTotal: [ 5 ]',
+    });
+    const key = parseAnswerKey(
+      '1. november\n2. one month\n3. 2 weeks\n4. twenty-one days\n5. 150 people',
+      test,
+    );
+    const correct = gradeTest(test, key, {
+      1: ' NOVEMBER ',
+      2: '1 month',
+      3: 'TWO WEEKS',
+      4: '21 days',
+      5: 'one hundred and fifty people',
+    });
+    assert.equal(correct.correctCount, 5);
+    assert.equal(correct.resultsByQuestion[2].hint, 'number_date_time_equivalent');
+    assert.equal(correct.resultsByQuestion[3].wordCount, 1);
+
+    const mistakes = gradeTest(test, key, {
+      1: 'novmber',
+      2: '1 week',
+      3: 'two days',
+      4: '22 days',
+      5: '150 extra people',
+    });
+    assert.equal(mistakes.correctCount, 0);
+    assert.equal(mistakes.resultsByQuestion[5].hint, 'word_limit_exceeded');
+    assert.equal(
+      gradeTest(test, key, { 3: 'one one weeks' }).resultsByQuestion[3].status,
+      'incorrect',
+    );
+    assert.equal(gradeTest(test, key, { 3: '-2 weeks' }).resultsByQuestion[3].status, 'incorrect');
+
+    const keyWithQualifier = parseAnswerKey('2. at least one month', test);
+    assert.equal(
+      gradeTest(test, keyWithQualifier, { 2: 'at least 1 month' }, { enforceWordLimit: false })
+        .resultsByQuestion[2].status,
+      'correct',
+    );
+  });
+
   it('grades completion ranges in order, honors overrides, and enforces the word limit', async () => {
     const test = await analyzeDocument({
       format: 'txt',
