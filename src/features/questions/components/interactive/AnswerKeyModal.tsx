@@ -370,7 +370,9 @@ export const AnswerKeyModal: React.FC<AnswerKeyModalProps> = ({
                               {entry.questionNumber}
                             </td>
                             <td className="px-3 py-1.5 text-studio-ink">
-                              <span className="font-medium">{entry.rawText}</span>
+                              <span className="font-medium">
+                                {entry.acceptedVariants.join(' / ') || entry.rawText}
+                              </span>
                               {entry.acceptedVariants.length > 1 && (
                                 <span className="ml-1.5 rounded bg-studio-canvas px-1.5 py-0.5 text-[10px] text-studio-secondary">
                                   {entry.acceptedVariants.length} variants

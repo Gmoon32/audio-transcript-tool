@@ -140,7 +140,7 @@ function getLetterQuestionSet(parsedTest?: ParsedTest): Set<number> {
 
 function parseValueWithOptionalExplanation(
   rawValue: string,
-  isLetterQuestion: boolean,
+  isLetterQuestion: boolean | undefined,
 ): { acceptedVariants: string[]; explanation?: string } {
   const trimmed = rawValue.replace(IN_EITHER_ORDER_RE, '').trim();
 
@@ -149,7 +149,7 @@ function parseValueWithOptionalExplanation(
   if (letterExplMatch) {
     const letter = letterExplMatch[1].toUpperCase();
     const expl = (letterExplMatch[2] ?? letterExplMatch[3] ?? '').trim();
-    if (isLetterQuestion || /^[A-J]$/.test(letterExplMatch[1])) {
+    if (isLetterQuestion ?? /^[A-J]$/.test(letterExplMatch[1])) {
       return {
         acceptedVariants: [letter],
         explanation: expl || undefined,
@@ -158,7 +158,12 @@ function parseValueWithOptionalExplanation(
   }
 
   return {
-    acceptedVariants: splitAnswerAlternatives(trimmed),
+    acceptedVariants: splitAnswerAlternatives(trimmed).map((variant) => {
+      const isOptionLetter = /^[A-J]$/i.test(variant);
+      return isLetterQuestion || (isLetterQuestion === undefined && isOptionLetter)
+        ? variant.toUpperCase()
+        : variant.toLowerCase();
+    }),
   };
 }
 
@@ -169,6 +174,7 @@ export function parseAnswerKey(input: string, parsedTest?: ParsedTest): ParsedAn
   const unparsedLines: { lineNumber: number; text: string }[] = [];
 
   const letterQuestions = getLetterQuestionSet(parsedTest);
+  const isLetterQuestion = (n: number) => parsedTest ? letterQuestions.has(n) : undefined;
   const lines = normalizeTextRaw(input).split(/\r?\n/);
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
@@ -215,7 +221,7 @@ export function parseAnswerKey(input: string, parsedTest?: ParsedTest): ParsedAn
             ? `group-${start}-${end}`
             : undefined;
           const parsedValues = qNums.map((n, i) =>
-            parseValueWithOptionalExplanation(tokens[i], letterQuestions.has(n)),
+            parseValueWithOptionalExplanation(tokens[i], isLetterQuestion(n)),
           );
           if (groupId && parsedValues.every((value) => value.acceptedVariants.length > 0)) {
             rangeGroups.set(groupId, {
@@ -246,7 +252,7 @@ export function parseAnswerKey(input: string, parsedTest?: ParsedTest): ParsedAn
         if (qNum >= 1 && qNum <= 60 && rawVal) {
           const { acceptedVariants, explanation } = parseValueWithOptionalExplanation(
             rawVal,
-            letterQuestions.has(qNum),
+            isLetterQuestion(qNum),
           );
           if (entries[qNum]) {
             parseWarnings.push(`Line ${lineNumber}: Duplicate answer key entry for Q${qNum} (overwritten)`);
@@ -269,7 +275,7 @@ export function parseAnswerKey(input: string, parsedTest?: ParsedTest): ParsedAn
         if (qNum >= 1 && qNum <= 40 && rawVal) {
           const { acceptedVariants, explanation } = parseValueWithOptionalExplanation(
             rawVal,
-            letterQuestions.has(qNum),
+            isLetterQuestion(qNum),
           );
           entries[qNum] = {
             questionNumber: qNum,

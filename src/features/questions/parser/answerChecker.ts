@@ -255,7 +255,10 @@ export function countIeltsTokens(answer: string): { wordCount: number; numberCou
 }
 
 export function checkWordLimit(answer: string, rule?: WordLimitRule): WordLimitCheckResult {
-  const { wordCount, numberCount } = countIeltsTokens(answer);
+  const countableAnswer = rule?.allowNumber || rule?.numberOnly
+    ? normalizeSpokenNumbers(baseNormalize(answer))
+    : answer;
+  const { wordCount, numberCount } = countIeltsTokens(countableAnswer);
   if (!rule || (wordCount === 0 && numberCount === 0)) {
     return { valid: true, wordCount, numberCount };
   }
@@ -407,6 +410,24 @@ const TENS_NUMBERS: Record<string, number> = {
   ninety: 90,
 };
 
+const UNIT_WORDS = Object.keys(SMALL_NUMBERS).filter((word) =>
+  SMALL_NUMBERS[word] >= 1 && SMALL_NUMBERS[word] <= 9,
+).join('|');
+const SMALL_CARDINALS = Object.keys(SMALL_NUMBERS).filter((word) => word !== 'oh').join('|');
+const UNDER_HUNDRED = `(?:(?:${Object.keys(TENS_NUMBERS).join('|')})(?:[ -](?:${UNIT_WORDS}))?|${SMALL_CARDINALS})`;
+const UNDER_THOUSAND = `(?:(?:${UNIT_WORDS}) hundred(?: (?:and )?${UNDER_HUNDRED})?|${UNDER_HUNDRED})`;
+const SPOKEN_NUMBER_RE = new RegExp(
+  `(^| )(${UNDER_THOUSAND} thousand(?: (?:and )?${UNDER_THOUSAND})?|${UNDER_THOUSAND})(?= |$)`,
+  'g',
+);
+
+function normalizeSpokenNumbers(text: string): string {
+  return text.replace(SPOKEN_NUMBER_RE, (match, prefix: string, phrase: string) => {
+    const value = parseEnglishNumberPhrase(phrase);
+    return value === null ? match : prefix + value;
+  });
+}
+
 const ORDINAL_WORDS: Record<string, number> = {
   first: 1,
   second: 2,
@@ -497,14 +518,14 @@ function normalizeTfngAnswer(raw: string): string {
 }
 
 function parseEnglishNumberPhrase(phrase: string): number | null {
-  const cleaned = phrase.replace(/-/g, ' ').replace(/\band\b/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!cleaned) return null;
-
   // Numeric with optional thousands commas
-  const numeric = cleaned.replace(/,/g, '');
-  if (/^\d+(?:\.\d+)?$/.test(numeric)) {
+  const numeric = phrase.trim().replace(/,/g, '');
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(numeric)) {
     return Number(numeric);
   }
+
+  const cleaned = phrase.replace(/-/g, ' ').replace(/\band\b/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
 
   // Ordinal digit like `14th`
   const ordDigit = cleaned.match(/^(\d+)(?:st|nd|rd|th)$/);
@@ -642,11 +663,18 @@ function getEquivalentCanonical(raw: string): string | null {
   const d = parseDateCanonical(norm);
   if (d) return d;
 
-  const c = parseCurrencyOrUnitCanonical(norm);
+  const quantity = normalizeSpokenNumbers(norm).replace(
+    /(?<!\S)[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?= |$)/g,
+    (number) => number.replace(/,/g, ''),
+  );
+  const c = parseCurrencyOrUnitCanonical(quantity);
   if (c) return c;
 
-  const n = parseEnglishNumberPhrase(norm);
+  const n = parseEnglishNumberPhrase(quantity);
   if (n !== null) return `num:${n}`;
+
+  // Quantities compare the entire phrase, including qualifiers and units.
+  if (/(?:^| )[+-]?\d+(?:[.,]\d+)*(?= |$)/.test(quantity)) return `quantity:${quantity}`;
 
   return null;
 }
@@ -666,6 +694,11 @@ function stripPrintedHints(text: string, prefixHint?: string, suffixHint?: strin
 
 function stripLeadingArticle(text: string): string {
   return text.replace(/^(?:the|an|a)\s+/i, '').trim();
+}
+
+function normalizeHyphenSpacing(text: string): string {
+  // Keep a leading minus sign while allowing spellings such as part-time / part time.
+  return text.replace(/(?<=\S)-/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 function isPluralMismatch(a: string, b: string): boolean {
@@ -737,7 +770,7 @@ function evaluateSingleAnswerAgainstVariants(
   }
 
   const userNorm = baseNormalize(rawUserAnswer);
-  const userHyphenSpace = userNorm.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+  const userHyphenSpace = normalizeHyphenSpacing(userNorm);
   const userUkUs = canonicalizeUkUs(userHyphenSpace);
   const userStripped = baseNormalize(
     stripPrintedHints(rawUserAnswer, questionMeta.prefixHint, questionMeta.suffixHint),
@@ -755,7 +788,7 @@ function evaluateSingleAnswerAgainstVariants(
     }
 
     // 1b. Hyphen / space equivalence (`part-time` == `part time`)
-    const vHyphenSpace = vNorm.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+    const vHyphenSpace = normalizeHyphenSpacing(vNorm);
     if (userHyphenSpace === vHyphenSpace) {
       return { matched: true, hint: i === 0 ? 'exact_match' : 'variant_match' };
     }
@@ -802,7 +835,7 @@ function evaluateSingleAnswerAgainstVariants(
 
   // Pass 2: Strict 0-mark educational near-miss diagnostics
   for (const v of variants) {
-    const vUkUs = canonicalizeUkUs(baseNormalize(v).replace(/-/g, ' ').replace(/\s+/g, ' ').trim());
+    const vUkUs = canonicalizeUkUs(normalizeHyphenSpacing(baseNormalize(v)));
     if (!vUkUs) continue;
 
     if (stripLeadingArticle(userUkUs) === stripLeadingArticle(vUkUs)) {
@@ -973,7 +1006,7 @@ export function gradeTest(
       if (!meta) continue;
       handledByUnorderedGroup.add(qNum);
       const userAnswer = (userAnswers[qNum] ?? '').trim();
-      const { wordCount } = countIeltsTokens(userAnswer);
+      const { wordCount } = checkWordLimit(userAnswer, meta.wordLimit);
 
       if (!userAnswer) {
         resultsByQuestion[qNum] = {
@@ -1024,7 +1057,8 @@ export function gradeTest(
     const entry = answerKey.entries[qNum];
     const meta = questionMetaMap.get(qNum);
     const userAnswer = (userAnswers[qNum] ?? '').trim();
-    const { wordCount } = countIeltsTokens(userAnswer);
+    const limitCheck = checkWordLimit(userAnswer, meta?.wordLimit);
+    const { wordCount } = limitCheck;
 
     if (!entry || entry.acceptedVariants.length === 0) {
       resultsByQuestion[qNum] = {
@@ -1039,7 +1073,7 @@ export function gradeTest(
       continue;
     }
 
-    const expectedDisplay = entry.rawText || entry.acceptedVariants.join(' / ');
+    const expectedDisplay = entry.acceptedVariants.join(' / ');
 
     if (!userAnswer) {
       resultsByQuestion[qNum] = {
@@ -1055,21 +1089,18 @@ export function gradeTest(
     }
 
     // Strict word limit check (for text completion / short answer questions)
-    if (enforceWordLimit && meta?.wordLimit) {
-      const limitCheck = checkWordLimit(userAnswer, meta.wordLimit);
-      if (!limitCheck.valid) {
-        resultsByQuestion[qNum] = {
-          questionNumber: qNum,
-          userAnswer,
-          expectedDisplay,
-          status: 'incorrect',
-          score: 0,
-          hint: 'word_limit_exceeded',
-          wordCount: limitCheck.wordCount,
-          wordLimit: meta.wordLimit,
-        };
-        continue;
-      }
+    if (enforceWordLimit && !limitCheck.valid) {
+      resultsByQuestion[qNum] = {
+        questionNumber: qNum,
+        userAnswer,
+        expectedDisplay,
+        status: 'incorrect',
+        score: 0,
+        hint: 'word_limit_exceeded',
+        wordCount,
+        wordLimit: meta?.wordLimit,
+      };
+      continue;
     }
 
     const evalRes = evaluateSingleAnswerAgainstVariants(
