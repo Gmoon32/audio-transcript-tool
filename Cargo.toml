@@ -35,6 +35,51 @@ opt-level = 3
 [profile.dev.package.rubato]
 opt-level = 3
 
+[profile.dev.package.rustfft]
+opt-level = 3
+
+[profile.dev.package.realfft]
+opt-level = 3
+
+[profile.dev.package.num-complex]
+opt-level = 3
+
+[profile.dev.package.num-integer]
+opt-level = 3
+
+[profile.dev.package.num-traits]
+opt-level = 3
+
+[profile.dev.package.strength_reduce]
+opt-level = 3
+
+[profile.dev.package.transpose]
+opt-level = 3
+
+[profile.dev.package.audioadapter]
+opt-level = 3
+
+[profile.dev.package.audioadapter-buffers]
+opt-level = 3
+
+[profile.dev.package.audioadapter-sample]
+opt-level = 3
+
+[profile.dev.package.windowfunctions]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.whisper-rs]
+opt-level = 3
+
+[profile.dev.package.ndarray]
+opt-level = 3
+
+[profile.dev.package.ort]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 lto = true

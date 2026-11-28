@@ -563,3 +563,248 @@ fn diag_real_test11_dtw_alignment() {
         durs.last().unwrap()
     );
 }
+
+#[test]
+fn test_transcribe_with_progress_cancellation_and_monotonic_updates() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    let mock = MockTranscriptionEngine::new("First sentence. Second sentence.");
+    let samples = vec![0.0f32; 16_000 * 2];
+    let options = TranscriptionOptions::default();
+
+    // 1. Pre-cancelled flag returns TranscriptionError::Cancelled without invoking progress to 1.0
+    let cancel = Arc::new(AtomicBool::new(true));
+    let seen_cancelled = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let seen_clone = Arc::clone(&seen_cancelled);
+    let cb: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(move |p| {
+        seen_clone.lock().unwrap().push(p);
+    });
+    let err = mock
+        .transcribe_with_progress(&samples, &options, Some(cancel), Some(cb))
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::errors::TranscriptionError::Cancelled),
+        "Expected Cancelled error, got {:?}",
+        err
+    );
+    assert!(seen_cancelled.lock().unwrap().is_empty());
+
+    // 2. Active run emits monotonic progress in 0.0..=1.0 ending at 1.0
+    let active_flag = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let seen_clone = Arc::clone(&seen);
+    let cb: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(move |p| {
+        seen_clone.lock().unwrap().push(p);
+    });
+    let res = mock
+        .transcribe_with_progress(&samples, &options, Some(active_flag), Some(cb))
+        .expect("Active transcription should succeed");
+    assert_eq!(res.text, "First sentence. Second sentence.");
+
+    let updates = seen.lock().unwrap();
+    assert!(!updates.is_empty(), "Expected at least one progress update");
+    assert_eq!(*updates.last().unwrap(), 1.0);
+    for w in updates.windows(2) {
+        assert!(w[1] >= w[0], "Progress must be monotonic: {:?}", *updates);
+    }
+    assert!(updates.iter().all(|&p| (0.0..=1.0).contains(&p)));
+}
+
+#[test]
+fn test_model_manager_load_with_dtw_flag_missing_file() {
+    let temp = tempdir().unwrap();
+    let manager = ModelManager::new(temp.path());
+    let missing = temp.path().join("missing-tiny.bin");
+
+    let err_dtw = manager
+        .load_model_from_file_with_dtw(&missing, Some(ModelKind::TinyEn), true)
+        .err()
+        .expect("Missing model must fail");
+    let err_no_dtw = manager
+        .load_model_from_file_with_dtw(&missing, Some(ModelKind::TinyEn), false)
+        .err()
+        .expect("Missing model must fail");
+    assert!(matches!(err_dtw, crate::errors::TranscriptionError::ModelNotFound(_)));
+    assert!(matches!(err_no_dtw, crate::errors::TranscriptionError::ModelNotFound(_)));
+}
+
+#[test]
+fn test_plan_audio_chunks_skips_long_silence_and_splits_at_natural_pause() {
+    use crate::transcription::engine::{plan_audio_chunks, SpeechEnergyEnvelope};
+
+    // Build 62s of 16kHz PCM:
+    // - 0..2s: silence
+    // - 2..8s: speech island A (6s)
+    // - 8..20s: 12s dead silence (should be skipped!)
+    // - 20..44s: speech island B1 (24s)
+    // - 44.0..44.45s: 450ms natural pause inside long speech
+    // - 44.45..60s: speech island B2 (15.55s) -> B1+B2 = 40s > 28.5s, must split at 44.0..44.45s pause!
+    // - 60..62s: trailing silence
+    let total_samples = 16_000 * 62;
+    let mut pcm = vec![0.0f32; total_samples];
+    for (i, sample) in pcm.iter_mut().enumerate() {
+        let ms = (i as u64 * 1000) / 16_000;
+        let is_speech = (2_000..8_000).contains(&ms)
+            || (20_000..44_000).contains(&ms)
+            || (44_450..60_000).contains(&ms);
+        if is_speech {
+            *sample = 0.25 * ((i as f32) * 0.13).sin();
+        }
+    }
+
+    let env = SpeechEnergyEnvelope::from_pcm_16k(&pcm).expect("Envelope should detect speech");
+    let chunks = plan_audio_chunks(&pcm, Some(&env));
+
+    // Expect 3 chunks: [~1.75s..8.35s], [~19.75s..~44.22s], [~44.22s..~60.35s]
+    assert_eq!(chunks.len(), 3, "Expected 3 chunks, got {:?}", chunks);
+
+    // Chunks must be strictly ordered, non-overlapping, and <= 29s each
+    for (idx, c) in chunks.iter().enumerate() {
+        assert_eq!(c.index, idx);
+        let dur_ms = ((c.end_sample - c.start_sample) as u64 * 1000) / 16_000;
+        assert!(
+            dur_ms <= 29_000,
+            "Chunk {} duration {}ms exceeds Whisper 30s window",
+            idx,
+            dur_ms
+        );
+        if idx > 0 {
+            assert!(
+                c.start_sample >= chunks[idx - 1].end_sample,
+                "Chunks overlap: {:?} vs {:?}",
+                chunks[idx - 1],
+                c
+            );
+        }
+    }
+
+    // Dead 12s silence (8.35s..19.75s) must be skipped between chunk 0 and chunk 1
+    let gap_0_1_ms = ((chunks[1].start_sample - chunks[0].end_sample) as u64 * 1000) / 16_000;
+    assert!(
+        gap_0_1_ms >= 9_000,
+        "Expected >=9s silence skipped between chunk 0 and 1, got {}ms",
+        gap_0_1_ms
+    );
+
+    // Chunk 1..2 split must land inside the 44.0s..44.45s pause (not mid-speech!)
+    let split_ms = (chunks[1].end_sample as u64 * 1000) / 16_000;
+    assert!(
+        (44_000..=44_450).contains(&split_ms),
+        "Expected split inside 44.0..44.45s pause, got {}ms",
+        split_ms
+    );
+}
+
+#[test]
+fn test_plan_audio_chunks_packs_short_pauses_and_handles_synthetic_zero_buffer() {
+    use crate::transcription::engine::{plan_audio_chunks, SpeechEnergyEnvelope};
+
+    // Two 4s speech islands separated by a short 700ms pause should pack into 1 chunk.
+    let mut pcm = vec![0.0f32; 16_000 * 12];
+    for (i, sample) in pcm.iter_mut().enumerate() {
+        let ms = (i as u64 * 1000) / 16_000;
+        if (1_000..5_000).contains(&ms) || (5_700..9_700).contains(&ms) {
+            *sample = 0.20 * ((i as f32) * 0.11).sin();
+        }
+    }
+    let env = SpeechEnergyEnvelope::from_pcm_16k(&pcm).unwrap();
+    let chunks = plan_audio_chunks(&pcm, Some(&env));
+    assert_eq!(chunks.len(), 1, "Short 700ms pause should stay packed in 1 chunk");
+
+    // Synthetic zero buffer <= 30s should produce 1 fallback chunk so existing callers work.
+    let zeros = vec![0.0f32; 16_000 * 2];
+    assert!(SpeechEnergyEnvelope::from_pcm_16k(&zeros).is_none());
+    let zero_chunks = plan_audio_chunks(&zeros, None);
+    assert_eq!(zero_chunks.len(), 1);
+    assert_eq!(zero_chunks[0].start_sample, 0);
+    assert_eq!(zero_chunks[0].end_sample, zeros.len());
+}
+
+#[test]
+fn test_shift_and_merge_chunk_segments_preserves_monotonic_global_timestamps() {
+    use crate::models::transcription::{RawSegment, RawToken};
+    use crate::transcription::engine::merge_chunk_segments;
+
+    let chunk0 = vec![RawSegment {
+        id: 0,
+        seek: 0,
+        start_ms: 250,
+        end_ms: 1_500,
+        text: "Hello world.".to_string(),
+        tokens: vec![
+            RawToken {
+                id: 1,
+                text: " Hello".to_string(),
+                start_ms: 250,
+                end_ms: 800,
+                probability: 0.95,
+            },
+            RawToken {
+                id: 2,
+                text: " world".to_string(),
+                start_ms: 800,
+                end_ms: 1_500,
+                probability: 0.96,
+            },
+        ],
+        avg_logprob: -0.1,
+        no_speech_prob: 0.01,
+    }];
+
+    let chunk1 = vec![RawSegment {
+        id: 0,
+        seek: 0,
+        start_ms: 250,
+        end_ms: 1_200,
+        text: "Next part.".to_string(),
+        tokens: vec![
+            RawToken {
+                id: 3,
+                text: " Next".to_string(),
+                start_ms: 250,
+                end_ms: 700,
+                probability: 0.94,
+            },
+            RawToken {
+                id: 4,
+                text: " part".to_string(),
+                start_ms: 700,
+                end_ms: 1_200,
+                probability: 0.93,
+            },
+        ],
+        avg_logprob: -0.1,
+        no_speech_prob: 0.01,
+    }];
+
+    // Simulate chunk0 at offset 1_750ms, chunk1 at offset 20_000ms (after 18s silence gap)
+    let merged = merge_chunk_segments(vec![(1_750, chunk0), (20_000, chunk1)]);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].id, 0);
+    assert_eq!(merged[1].id, 1);
+    assert_eq!(merged[0].start_ms, 2_000);
+    assert_eq!(merged[0].end_ms, 3_250);
+    assert_eq!(merged[1].start_ms, 20_250);
+    assert_eq!(merged[1].end_ms, 21_200);
+    assert_eq!(merged[1].tokens[0].start_ms, 20_250);
+    assert_eq!(merged[1].tokens[1].end_ms, 21_200);
+}
+
+#[test]
+fn test_compute_worker_layout_scales_beyond_four_threads_and_respects_model_ram() {
+    use crate::transcription::engine::compute_worker_layout;
+
+    // Single chunk on 16-core machine removes old .min(4) cap
+    let (w1, t1) = compute_worker_layout(1, &ModelKind::TinyEn, 16);
+    assert_eq!(w1, 1);
+    assert!(t1 > 4, "Expected >4 threads for single chunk on 16 CPUs, got {}", t1);
+
+    // Multi-chunk TinyEn on 48-core machine fans out workers x threads
+    let (w48, t48) = compute_worker_layout(40, &ModelKind::TinyEn, 48);
+    assert!(w48 >= 6 && t48 >= 2, "Expected >=6 workers x >=2 threads, got {}x{}", w48, t48);
+
+    // MediumEn stays RAM-safe on 4-core/8-thread laptop
+    let (wm, tm) = compute_worker_layout(10, &ModelKind::MediumEn, 8);
+    assert!(wm <= 2 && tm >= 2, "Expected <=2 workers for MediumEn on 8 CPUs, got {}x{}", wm, tm);
+}

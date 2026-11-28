@@ -19,7 +19,7 @@ use speaking_core::transcript::{
 };
 use speaking_core::transcription::ModelManager;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tauri::State;
 use uuid::Uuid;
@@ -696,6 +696,15 @@ pub fn compute_transcription_settings_hash(
     .unwrap_or_default()
 }
 
+/// Maps Whisper inference progress `0.0..=1.0` into the job pipeline's `0.25..=0.90` window.
+#[inline]
+fn map_inference_progress(raw_progress: f32) -> f32 {
+    if !raw_progress.is_finite() {
+        return 0.25;
+    }
+    (0.25 + raw_progress.clamp(0.0, 1.0) * 0.65).clamp(0.25, 0.90)
+}
+
 /// Core testable implementation of `start_transcription` with explicit Whisper model search directories.
 pub async fn start_transcription_with_model_dirs(
     audio_path: Option<String>,
@@ -737,10 +746,18 @@ pub async fn start_transcription_with_model_dirs(
 
     let settings_hash = compute_transcription_settings_hash(&options);
 
+    let hash_path = target_path.clone();
+    let precomputed_audio_hash = tokio::task::spawn_blocking(move || {
+        speaking_core::storage::cache::compute_file_sha256(&hash_path).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
     // Deterministic caching check: sha256 + model + settings
-    if let Ok(audio_hash) = speaking_core::storage::cache::compute_file_sha256(&target_path) {
+    if let Some(ref audio_hash) = precomputed_audio_hash {
         let cache_key = speaking_core::models::storage::CacheKey::new(
-            &audio_hash,
+            audio_hash,
             &model_name,
             &settings_hash,
         );
@@ -776,6 +793,7 @@ pub async fn start_transcription_with_model_dirs(
     let worker_model_name = model_name.clone();
     let worker_options = options.clone();
     let worker_settings_hash = settings_hash.clone();
+    let worker_audio_hash = precomputed_audio_hash;
 
     let job_id = state
         .job_manager
@@ -833,51 +851,72 @@ pub async fn start_transcription_with_model_dirs(
                     return Ok(());
                 }
 
-                // 2. Decode & resample audio to 16kHz mono f32 PCM
+                // 2. Overlap audio decode+resample with Whisper model loading
+                let loaded_model_label = resolved_kind.to_string();
+                let enable_dtw = worker_options
+                    .as_ref()
+                    .and_then(|o| o.enable_dtw)
+                    .unwrap_or(true);
+
                 record_progress(
                     &job_runtime,
                     &progress_tx,
                     0.15,
                     "Decoding audio",
-                    "Decoding and resampling audio to 16kHz mono PCM".to_string(),
+                    format!(
+                        "Decoding audio and loading Whisper model ({})",
+                        loaded_model_label
+                    ),
                 )
                 .await;
 
                 let decode_path = PathBuf::from(&worker_audio_path);
-                let (pcm, audio_hash) = tokio::task::spawn_blocking(move || {
-                    let hash = speaking_core::storage::cache::compute_file_sha256(&decode_path)
-                        .unwrap_or_default();
+                let decode_handle = tokio::task::spawn_blocking(move || {
+                    let hash = match worker_audio_hash {
+                        Some(h) if !h.is_empty() => h,
+                        _ => speaking_core::storage::cache::compute_file_sha256(&decode_path)
+                            .unwrap_or_default(),
+                    };
                     let pcm = decode_and_resample(&decode_path)?;
                     Ok::<_, speaking_core::errors::AudioError>((pcm, hash))
-                })
-                .await
-                .map_err(|e| format!("Audio decoding task failed: {}", e))?
-                .map_err(|e| format!("Failed to decode audio file: {}", e))?;
-
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-
-                // 3. Load Whisper model context on blocking worker thread
-                let loaded_model_label = resolved_kind.to_string();
-                record_progress(
-                    &job_runtime,
-                    &progress_tx,
-                    0.35,
-                    "Loading Whisper model",
-                    format!("Loading offline Whisper model ({})", loaded_model_label),
-                )
-                .await;
+                });
 
                 let model_path_clone = resolved_model_path.clone();
                 let model_kind_clone = resolved_kind.clone();
-                let engine = tokio::task::spawn_blocking(move || {
+                let model_handle = tokio::task::spawn_blocking(move || {
                     let manager = ModelManager::new(&resolved_dir);
-                    manager.load_model_from_file(&model_path_clone, Some(model_kind_clone))
-                })
-                .await
-                .map_err(|e| format!("Whisper model loading task failed: {}", e))?
-                .map_err(|e| format!("Failed to load Whisper model: {}", e))?;
+                    manager.load_model_from_file_with_dtw(
+                        &model_path_clone,
+                        Some(model_kind_clone),
+                        enable_dtw,
+                    )
+                });
+
+                let (decode_join, model_join) = tokio::join!(decode_handle, model_handle);
+
+                let decode_res = decode_join
+                    .map_err(|e| format!("Audio decoding task failed: {}", e))?;
+                let model_res = model_join
+                    .map_err(|e| format!("Whisper model loading task failed: {}", e))?;
+
+                let (pcm, audio_hash, engine) = match (decode_res, model_res) {
+                    (Ok(decoded), Ok(engine)) => (decoded.0, decoded.1, engine),
+                    (Err(audio_err), Ok(engine)) => {
+                        drop(engine);
+                        return Err(format!("Failed to decode audio file: {}", audio_err));
+                    }
+                    (Ok(_), Err(model_err)) => {
+                        return Err(format!("Failed to load Whisper model: {}", model_err));
+                    }
+                    (Err(audio_err), Err(_)) => {
+                        return Err(format!("Failed to decode audio file: {}", audio_err));
+                    }
+                };
+
+                if cancel_flag.load(Ordering::SeqCst) {
+                    drop(engine);
+                    return Ok(());
+                }
 
                 resource_manager.on_whisper_loaded(&loaded_model_label).await;
 
@@ -887,11 +926,11 @@ pub async fn start_transcription_with_model_dirs(
                     return Ok(());
                 }
 
-                // 4. Execute real offline Whisper speech-to-text inference
+                // 3. Execute real offline Whisper speech-to-text inference with streaming progress & cancel
                 record_progress(
                     &job_runtime,
                     &progress_tx,
-                    0.55,
+                    0.25,
                     "Transcribing speech",
                     format!("Running offline Whisper inference ({})", loaded_model_label),
                 )
@@ -912,9 +951,51 @@ pub async fn start_transcription_with_model_dirs(
                     speed_up: false,
                 };
 
+                let last_pct = Arc::new(AtomicU32::new(25));
+                let cb_runtime = job_runtime.clone();
+                let cb_tx = progress_tx.clone();
+                let cb_cancel = cancel_flag.clone();
+                let cb_model_label = loaded_model_label.clone();
+                let progress_cb: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(move |raw_p: f32| {
+                    if cb_cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let mapped = map_inference_progress(raw_p);
+                    let pct = (mapped * 100.0).round() as u32;
+                    let prev = last_pct.fetch_max(pct, Ordering::SeqCst);
+                    if pct <= prev {
+                        return;
+                    }
+
+                    let progress_evt = JobProgress {
+                        job_id,
+                        progress: mapped,
+                        stage: "Transcribing speech".to_string(),
+                        message: Some(format!(
+                            "Running offline Whisper inference ({}, {}%)",
+                            cb_model_label, pct
+                        )),
+                        updated_at: Utc::now(),
+                    };
+
+                    {
+                        let mut guard = cb_runtime.blocking_write();
+                        let entry = guard.entry(job_id).or_default();
+                        entry.session_id = session_id;
+                        entry.latest_progress = Some(progress_evt.clone());
+                    }
+                    let _ = cb_tx.send(progress_evt);
+                });
+
                 let samples = pcm.samples;
+                let cancel_flag_infer = cancel_flag.clone();
                 let inference_res = tokio::task::spawn_blocking(move || {
-                    let res = engine.transcribe(&samples, &tx_options);
+                    let res = engine.transcribe_with_progress(
+                        &samples,
+                        &tx_options,
+                        Some(cancel_flag_infer),
+                        Some(progress_cb),
+                    );
                     drop(engine);
                     res
                 })
@@ -922,19 +1003,31 @@ pub async fn start_transcription_with_model_dirs(
 
                 resource_manager.on_whisper_unloaded().await;
 
-                let transcription_result = inference_res
-                    .map_err(|e| format!("Whisper inference task failed: {}", e))?
-                    .map_err(|e| format!("Whisper transcription failed: {}", e))?;
+                let transcription_result = match inference_res {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(speaking_core::errors::TranscriptionError::Cancelled)) => {
+                        return Ok(());
+                    }
+                    Ok(Err(e)) => {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
+                        return Err(format!("Whisper transcription failed: {}", e));
+                    }
+                    Err(e) => {
+                        return Err(format!("Whisper inference task failed: {}", e));
+                    }
+                };
 
                 if cancel_flag.load(Ordering::SeqCst) {
                     return Ok(());
                 }
 
-                // 5. Align word timestamps and build natural sentence segments
+                // 4. Align word timestamps and build natural sentence segments
                 record_progress(
                     &job_runtime,
                     &progress_tx,
-                    0.85,
+                    0.92,
                     "Aligning timestamps",
                     "Aligning word timestamps and segmenting sentences".to_string(),
                 )
@@ -1984,6 +2077,43 @@ pub async fn preload_translation_model(
     res.map_err(CommandError::from)?;
     state.resource_manager.on_translation_loaded("opus-mt-en-vi-int8").await;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_map_inference_progress_bounds_and_monotonicity() {
+        assert!((map_inference_progress(-0.5) - 0.25).abs() < 1e-6);
+        assert!((map_inference_progress(0.0) - 0.25).abs() < 1e-6);
+        assert!((map_inference_progress(0.5) - 0.575).abs() < 1e-6);
+        assert!((map_inference_progress(1.0) - 0.90).abs() < 1e-6);
+        assert!((map_inference_progress(1.5) - 0.90).abs() < 1e-6);
+        assert!((map_inference_progress(f32::NAN) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_enable_dtw_options_produce_distinct_cache_hashes() {
+        let opts_default = Some(StartTranscriptionOptions::default());
+        let opts_dtw_false = Some(StartTranscriptionOptions {
+            enable_dtw: Some(false),
+            ..Default::default()
+        });
+        let opts_dtw_true = Some(StartTranscriptionOptions {
+            enable_dtw: Some(true),
+            ..Default::default()
+        });
+
+        assert_ne!(
+            compute_transcription_settings_hash(&opts_default),
+            compute_transcription_settings_hash(&opts_dtw_false)
+        );
+        assert_ne!(
+            compute_transcription_settings_hash(&opts_dtw_true),
+            compute_transcription_settings_hash(&opts_dtw_false)
+        );
+    }
 }
 
 
