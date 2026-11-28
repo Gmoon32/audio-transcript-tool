@@ -1,6 +1,17 @@
 import React, { memo, useRef, useEffect, useMemo, useCallback } from 'react';
 import type { FullScriptSentencePayload, Sentence, TimelineWordPayload, Word } from '../types';
-import { WordSpan } from './WordSpan';
+import {
+  buildItemWordHighlightMap,
+  type SearchMatch,
+  type WordHighlightRange,
+} from '../utils/searchMatches';
+import {
+  buildFallbackHighlightRanges,
+  groupSearchMatchesByItem,
+  HighlightedText,
+  WordSpan,
+  type HighlightRangeInput,
+} from './WordSpan';
 import {
   applyWordHighlightRange,
   findWordHighlightState,
@@ -26,7 +37,8 @@ export interface FullScriptViewProps {
   onTranslateWord?: (word: Word | TimelineWordPayload) => void;
   onTextSelection?: (selectedText: string, range: Range) => void;
   autoScroll?: boolean;
-  searchQuery?: string;
+  searchMatches?: SearchMatch[];
+  activeSearchMatchId?: string | null;
 }
 
 interface SentenceEntry {
@@ -51,7 +63,8 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
   onTranslateWord,
   onTextSelection,
   autoScroll = true,
-  searchQuery = '',
+  searchMatches = [],
+  activeSearchMatchId = null,
 }) => {
   const wordDomRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const prevActiveIdxRef = useRef<number>(-1);
@@ -59,6 +72,25 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
   const lastTimeRef = useRef<number>(-1);
   const viewRef = useTranscriptTextSelection(onTextSelection);
   const effectiveScrollRef = scrollContainerRef ?? viewRef;
+
+  // Pre-group search highlights by sentence index for O(1) lookup per sentence/word
+  const highlightsBySentence = useMemo(() => {
+    const grouped = groupSearchMatchesByItem(searchMatches);
+    const map = new Map<
+      number,
+      {
+        wordMap: Map<number, WordHighlightRange[]>;
+        textRanges: HighlightRangeInput[];
+      }
+    >();
+    grouped.forEach((itemMatches, itemIndex) => {
+      map.set(itemIndex, {
+        wordMap: buildItemWordHighlightMap(itemMatches, activeSearchMatchId),
+        textRanges: buildFallbackHighlightRanges(itemMatches, activeSearchMatchId),
+      });
+    });
+    return map;
+  }, [searchMatches, activeSearchMatchId]);
 
   const { ensureElementVisible, resetManualPause } = useSmoothAutoScroll({
     containerRef: effectiveScrollRef,
@@ -192,8 +224,6 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
     }
   }, [autoScroll, ensureElementVisible]);
 
-  const normalizedQuery = searchQuery.toLowerCase().trim();
-
   return (
     <div
       ref={viewRef}
@@ -205,9 +235,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
           className="transcript-paragraph text-justify [text-align-last:left]"
         >
           {para.entries.map(({ sent, sentIdx, sentenceWords, flatStartIndex }) => {
-            const matchesSearch =
-              normalizedQuery.length > 0 &&
-              sent.text.toLowerCase().includes(normalizedQuery);
+            const sentHighlights = highlightsBySentence.get(sentIdx);
 
             return (
               <span
@@ -217,9 +245,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
                 onClick={() => {
                   if (onSentenceClick) onSentenceClick(sent);
                 }}
-                className={`transition-colors duration-100 ${
-                  matchesSearch ? 'bg-[var(--selection-bg)] text-[var(--selection-text)] rounded px-0.5' : ''
-                }`}
+                className="transition-colors duration-100"
               >
                 {sentenceWords.length > 0 ? (
                   sentenceWords.map((word, wIdx) => (
@@ -231,6 +257,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
                       onSeek={onSeek}
                       onWordClick={onWordClick}
                       onTranslateWord={onTranslateWord}
+                      searchHighlights={sentHighlights?.wordMap.get(wIdx)}
                     />
                   ))
                 ) : (
@@ -246,7 +273,7 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
                     }}
                     className="karaoke-word cursor-pointer px-1 py-0.5 rounded-[3px]"
                   >
-                    {sent.text}{' '}
+                    <HighlightedText text={sent.text} highlights={sentHighlights?.textRanges} />{' '}
                   </span>
                 )}
               </span>

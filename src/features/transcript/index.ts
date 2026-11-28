@@ -1,6 +1,7 @@
 export * from './types';
 export * from './api';
 export * from './utils/binarySearch';
+export * from './utils/searchMatches';
 export * from './components/WordSpan';
 export * from './components/FullScriptView';
 export * from './components/TimelineView';

@@ -1,5 +1,23 @@
 @import "tailwindcss";
 
+@theme inline {
+  --color-studio-canvas: var(--bg-canvas);
+  --color-studio-paper: var(--bg-surface);
+  --color-studio-subtle: var(--bg-subtle);
+  --color-studio-tray: var(--bg-tray);
+  --color-studio-hover: var(--bg-hover);
+  --color-studio-line: var(--border-subtle);
+  --color-studio-edge: var(--border-strong);
+  --color-studio-ink: var(--text-primary);
+  --color-studio-secondary: var(--text-secondary);
+  --color-studio-muted: var(--text-muted);
+  --color-studio-accent: var(--accent-primary);
+  --color-studio-accent-hover: var(--accent-hover);
+  --color-studio-accent-soft: var(--accent-soft);
+  --color-studio-accent-border: var(--accent-border);
+  --font-studio-heading: var(--font-heading);
+}
+
 @property --split-preview-position {
   syntax: "<length-percentage>";
   inherits: false;
