@@ -4,19 +4,19 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "predev": "node scripts/prepare-desktop-dev.mjs",
-    "dev": "tauri dev",
+    "dev": "node scripts/desktop-dev.mjs",
     "dev:desktop-assets": "vite --mode desktop --logLevel warn",
     "dev:web": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "node --test src/features/updater/*.test.ts",
+    "test": "node --test src/features/updater/*.test.ts src/features/questions/parser/*.test.ts",
     "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.8.4",
     "docx-preview": "^0.4.1",
+    "jszip": "^3.10.2",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

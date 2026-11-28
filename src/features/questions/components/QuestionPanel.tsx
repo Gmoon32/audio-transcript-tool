@@ -21,6 +21,11 @@ const LazyPdfViewer = React.lazy(() =>
 const LazyDocxViewer = React.lazy(() =>
   import('./DocxViewer').then((mod) => ({ default: mod.DocxViewer })),
 );
+const LazyAnswerView = React.lazy(() =>
+  import('./interactive/InteractiveQuestionView').then((mod) => ({
+    default: mod.InteractiveQuestionView,
+  })),
+);
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.text', '.md'];
 const BLOCKED_EXTENSIONS = [
@@ -65,6 +70,18 @@ const EMPTY_LOADED_CONTENT: LoadedDocContent = {
 
 const TAURI_DOC_CACHE_MAX = 2;
 
+// Keep the same browser storage key when reopening an existing practice document.
+function computeLocalFileHash(filename: string, bytes: Uint8Array): string {
+  let hash = 0x811c9dc5;
+  const step = Math.max(1, Math.floor(bytes.length / 4096));
+  for (let i = 0; i < bytes.length; i += step) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 0x01000193);
+  }
+  const name = filename.normalize('NFC').replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `local-${name}-${bytes.length}-${(hash >>> 0).toString(16)}`;
+}
+
 export interface QuestionPanelProps {
   sessionId?: string | null;
   onDocumentImported?: (doc: DocumentMetadata) => void;
@@ -104,6 +121,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
   const loadSeqRef = useRef<number>(0);
 
   // Viewer Navigation & Zoom
+  const [answerView, setAnswerView] = useState(false);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [numPages, setNumPages] = useState<number>(1);
   const [zoom, setZoom] = useState<number>(1.0);
@@ -470,7 +488,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
             mimeType: file.type || 'application/octet-stream',
             format,
             fileSizeBytes: file.size,
-            fileHash: `local-${file.size}-${file.lastModified}`,
+            fileHash: computeLocalFileHash(filename, bytes),
             pageCount: 1,
             createdAt: new Date().toISOString(),
           };
@@ -669,6 +687,8 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
         <QuestionToolbar
           documents={documents}
           activeDoc={activeDoc}
+          answerView={answerView}
+          onAnswerViewChange={setAnswerView}
           onSelectDoc={setActiveDocId}
           currentPage={currentPage}
           numPages={numPages}
@@ -681,7 +701,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
       )}
 
       {/* Main Content Area */}
-      <div className="relative min-h-0 flex-1 overflow-hidden bg-[var(--bg-subtle)]">
+      <div className={`relative min-h-0 flex-1 bg-[var(--bg-subtle)] ${answerView ? 'overflow-clip' : 'overflow-hidden'}`}>
         {!activeDoc && !loadingDocs ? (
           /* Clean Empty State */
           <div className="question-empty flex overflow-y-auto">
@@ -713,6 +733,19 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
               <p className="mt-1 text-[13px] leading-relaxed text-[#C93B2B]">{contentError}</p>
             </div>
           </div>
+        ) : activeDoc && answerView ? (
+          <Suspense fallback={<ViewerFallback label="Loading Answer View..." />}>
+            <LazyAnswerView
+              key={activeDoc.id}
+              documentId={activeDoc.id}
+              fileHash={activeDoc.fileHash}
+              filename={activeDoc.originalFilename}
+              format={activeDoc.format}
+              bytes={loadedContent.bytes}
+              text={loadedContent.text}
+              onSwitchToDocument={() => setAnswerView(false)}
+            />
+          </Suspense>
         ) : activeDoc && activeDoc.format.toLowerCase() === 'pdf' && loadedContent.bytes ? (
           <Suspense fallback={<ViewerFallback label="Loading PDF engine..." />}>
             <LazyPdfViewer
