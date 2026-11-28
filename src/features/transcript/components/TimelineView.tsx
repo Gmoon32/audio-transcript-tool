@@ -1,7 +1,18 @@
 import React, { memo, useRef, useEffect, useMemo, useCallback } from 'react';
 import { Play, VolumeX, Timer, AlertTriangle, Clock, Languages } from '../../../ui/icons';
 import type { TimelineBlockPayload, TimelineWordPayload } from '../types';
-import { WordSpan } from './WordSpan';
+import {
+  buildItemWordHighlightMap,
+  type SearchMatch,
+  type WordHighlightRange,
+} from '../utils/searchMatches';
+import {
+  buildFallbackHighlightRanges,
+  groupSearchMatchesByItem,
+  HighlightedText,
+  WordSpan,
+  type HighlightRangeInput,
+} from './WordSpan';
 import {
   analyzePause,
   applyWordHighlightRange,
@@ -32,6 +43,8 @@ export interface TimelineViewProps {
   onTextSelection?: (selectedText: string, range: Range) => void;
   autoScroll?: boolean;
   searchQuery?: string;
+  searchMatches?: SearchMatch[];
+  activeSearchMatchId?: string | null;
 }
 
 export const TimelineView: React.FC<TimelineViewProps> = memo(({
@@ -46,7 +59,8 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
   onTranslateWord,
   onTextSelection,
   autoScroll = true,
-  searchQuery = '',
+  searchMatches = [],
+  activeSearchMatchId = null,
 }) => {
   const blockRefs = useRef<(HTMLDivElement | null)[]>([]);
   const wordDomRefs = useRef<(HTMLSpanElement | null)[]>([]);
@@ -61,6 +75,29 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
     containerRef: effectiveScrollRef,
     enabled: autoScroll,
   });
+
+  // Pre-group search highlights by block index for O(1) lookup per block/word
+  const highlightsByBlock = useMemo(() => {
+    const grouped = groupSearchMatchesByItem(searchMatches);
+    const map = new Map<
+      number,
+      {
+        wordMap: Map<number, WordHighlightRange[]>;
+        textRanges: HighlightRangeInput[];
+        hasActiveMatch: boolean;
+      }
+    >();
+    grouped.forEach((itemMatches, itemIndex) => {
+      map.set(itemIndex, {
+        wordMap: buildItemWordHighlightMap(itemMatches, activeSearchMatchId),
+        textRanges: buildFallbackHighlightRanges(itemMatches, activeSearchMatchId),
+        hasActiveMatch: Boolean(
+          activeSearchMatchId && itemMatches.some((m) => m.id === activeSearchMatchId),
+        ),
+      });
+    });
+    return map;
+  }, [searchMatches, activeSearchMatchId]);
 
   const registerWordRef = useCallback((idx: number, el: HTMLSpanElement | null) => {
     wordDomRefs.current[idx] = el;
@@ -211,8 +248,6 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
     return `${formatTimeMs(startMs, true)}–${formatTimeMs(endMs, true)}`;
   };
 
-  const normalizedQuery = searchQuery.toLowerCase().trim();
-
   return (
     <div
       ref={viewRef}
@@ -222,10 +257,8 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
       {blocks.map((block, idx) => {
         const durationMs = block.endMs - block.startMs;
         const durationSec = (durationMs / 1000).toFixed(1);
-        const matchesSearch =
-          normalizedQuery.length > 0 &&
-          block.text.toLowerCase().includes(normalizedQuery);
         const wordBaseIdx = blockWordStartIndices[idx] ?? 0;
+        const blockHighlights = highlightsByBlock.get(idx);
 
         if (block.isSilence) {
           const pauseInfo = analyzePause(durationMs);
@@ -283,7 +316,7 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
               if (onBlockClick) onBlockClick(block);
             }}
             className={`transcript-timeline-block timeline-block group rounded-lg border p-3 cursor-pointer ${
-              matchesSearch ? 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/70' : ''
+              blockHighlights?.hasActiveMatch ? 'border-[var(--accent-border)]' : ''
             }`}
           >
             {/* Header bar: time range, block index, play seek, translate */}
@@ -346,6 +379,7 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
                     onSeek={onSeek}
                     onWordClick={onWordClick}
                     onTranslateWord={onTranslateWord}
+                    searchHighlights={blockHighlights?.wordMap.get(wIdx)}
                   />
                 ))
               ) : (
@@ -360,7 +394,7 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
                   }}
                   className="karaoke-word cursor-pointer px-1 py-0.5 rounded-[3px]"
                 >
-                  {block.text}
+                  <HighlightedText text={block.text} highlights={blockHighlights?.textRanges} />
                 </span>
               )}
             </div>

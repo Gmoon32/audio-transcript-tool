@@ -42,6 +42,7 @@ export const CheckCircle2 = createIcon('circle-check');
 export const ChevronDown = createIcon('chevron-down');
 export const ChevronLeft = createIcon('chevron-left');
 export const ChevronRight = createIcon('chevron-right');
+export const ChevronUp = createIcon('chevron-up');
 export const Clock = createIcon('clock');
 export const Compass = createIcon('compass');
 export const Copy = createIcon('copy');
