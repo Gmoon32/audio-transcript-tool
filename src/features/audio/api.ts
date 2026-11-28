@@ -401,17 +401,19 @@ export async function importAudio(
     filePath,
   });
 
+  const resolvedPath = res.filePath || res.file_path || filePath;
+
   // Convert OS file path to Tauri streaming URL for <audio> element
   let sourceUrl = '';
   try {
-    sourceUrl = convertFileSrc(filePath);
+    sourceUrl = convertFileSrc(resolvedPath);
   } catch {
     sourceUrl = '';
   }
 
   const metadata: AudioMetadata = {
     id: res.id,
-    fileName: res.fileName || res.file_name || filePath.split(/[/\\]/).pop() || 'audio_track',
+    fileName: res.fileName || res.file_name || resolvedPath.split(/[/\\]/).pop() || 'audio_track',
     format: res.format,
     durationMs: res.durationMs ?? res.duration_ms ?? 0,
     sampleRate: res.sampleRate ?? res.sample_rate ?? 16000,
@@ -419,7 +421,7 @@ export async function importAudio(
     fileSizeBytes: res.fileSizeBytes ?? res.file_size_bytes ?? 0,
     sha256: res.sha256,
     createdAt: res.createdAt || res.created_at || new Date().toISOString(),
-    filePath,
+    filePath: resolvedPath,
     sourceUrl,
   };
 

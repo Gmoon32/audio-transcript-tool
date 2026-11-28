@@ -15,6 +15,15 @@ use symphonia::core::meta::MetadataOptions;
 /// using a single file handle.
 pub fn read_audio_metadata<P: AsRef<Path>>(path: P) -> Result<AudioMetadata, AudioError> {
     let path_ref = path.as_ref();
+    if let Ok(meta) = std::fs::metadata(path_ref) {
+        if meta.is_dir() || !meta.is_file() {
+            return Err(AudioError::UnsupportedFormat(format!(
+                "Path '{}' is a directory, not an audio file.",
+                path_ref.display()
+            )));
+        }
+    }
+
     let mut file = File::open(path_ref).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AudioError::FileNotFound(path_ref.display().to_string())
@@ -23,7 +32,14 @@ pub fn read_audio_metadata<P: AsRef<Path>>(path: P) -> Result<AudioMetadata, Aud
         }
     })?;
 
-    let file_size_bytes = file.metadata().map_err(AudioError::IoError)?.len();
+    let file_metadata = file.metadata().map_err(AudioError::IoError)?;
+    if file_metadata.is_dir() || !file_metadata.is_file() {
+        return Err(AudioError::UnsupportedFormat(format!(
+            "Path '{}' is a directory, not an audio file.",
+            path_ref.display()
+        )));
+    }
+    let file_size_bytes = file_metadata.len();
 
     let mut probe_buf = [0u8; 128];
     let bytes_read = file.read(&mut probe_buf).map_err(AudioError::IoError)?;

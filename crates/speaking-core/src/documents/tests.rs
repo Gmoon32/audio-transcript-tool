@@ -480,3 +480,32 @@ fn test_real_world_ielts_documents_if_available() {
     println!("Total real PDFs tested: {}", tested_count);
     assert!(tested_count > 0);
 }
+
+#[test]
+fn test_import_document_rejects_directory_path() {
+    let storage_dir = tempdir().expect("storage tempdir");
+    let manager = DocumentManager::new(storage_dir.path());
+
+    // Plain folder and folder masquerading with a .pdf suffix
+    let dropped_folder = storage_dir.path().join("dropped_folder");
+    std::fs::create_dir_all(&dropped_folder).expect("create folder");
+    let err = manager
+        .import_document(&dropped_folder, None)
+        .expect_err("directory must be rejected");
+    assert!(
+        matches!(err, crate::errors::StorageError::InvalidDocument(_)),
+        "expected StorageError::InvalidDocument for directory, got: {:?}",
+        err
+    );
+
+    let spoofed_folder = storage_dir.path().join("fake_exam.pdf");
+    std::fs::create_dir_all(&spoofed_folder).expect("create .pdf folder");
+    let err2 = manager
+        .import_document(&spoofed_folder, None)
+        .expect_err(".pdf directory must be rejected");
+    assert!(
+        matches!(err2, crate::errors::StorageError::InvalidDocument(_)),
+        "expected StorageError::InvalidDocument for .pdf directory, got: {:?}",
+        err2
+    );
+}

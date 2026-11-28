@@ -1,5 +1,23 @@
-import React, { Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import React, {
+  Suspense,
+  forwardRef,
+  useState,
+  useEffect,
+  useCallback,
+  useImperativeHandle,
+  useRef,
+} from 'react';
 import { AlertTriangle, Ban, FileText, Upload, X } from '../../../ui/icons';
+import {
+  BLOCKED_DROP_EXTENSIONS,
+  DOCUMENT_DROP_EXTENSIONS,
+  classifyHtml5DocumentHover,
+  getRelatedTargetPosition,
+  hasFileTransfer,
+  stepDragEnterCounter,
+  stepDragLeaveCounter,
+  type PanelDragState,
+} from '../../../app/fileDrop';
 import type { DocumentMetadata } from '../types';
 import {
   attachDocumentToSession,
@@ -27,29 +45,8 @@ const LazyAnswerView = React.lazy(() =>
   })),
 );
 
-const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.text', '.md'];
-const BLOCKED_EXTENSIONS = [
-  '.exe',
-  '.iso',
-  '.zip',
-  '.dll',
-  '.bin',
-  '.dmg',
-  '.tar',
-  '.gz',
-  '.7z',
-  '.rar',
-  '.sys',
-  '.bat',
-  '.cmd',
-  '.sh',
-  '.apk',
-  '.msi',
-  '.jar',
-  '.vbs',
-  '.ps1',
-  '.com',
-];
+const ALLOWED_EXTENSIONS = DOCUMENT_DROP_EXTENSIONS.map((ext) => `.${ext}`);
+const BLOCKED_EXTENSIONS = BLOCKED_DROP_EXTENSIONS.map((ext) => `.${ext}`);
 
 interface LocalDocContent {
   bytes: Uint8Array;
@@ -86,7 +83,13 @@ export interface QuestionPanelProps {
   sessionId?: string | null;
   onDocumentImported?: (doc: DocumentMetadata) => void;
   onDocumentRemoved?: (docId: string) => void;
+  externalDragState?: PanelDragState;
   className?: string;
+}
+
+export interface QuestionPanelHandle {
+  importPaths: (paths: string[]) => Promise<void>;
+  setExternalError: (message: string | null) => void;
 }
 
 const ViewerFallback: React.FC<{ label: string }> = ({ label }) => (
@@ -96,12 +99,16 @@ const ViewerFallback: React.FC<{ label: string }> = ({ label }) => (
   </div>
 );
 
-export const QuestionPanel: React.FC<QuestionPanelProps> = ({
-  sessionId = null,
-  onDocumentImported,
-  onDocumentRemoved,
-  className = '',
-}) => {
+export const QuestionPanel = forwardRef<QuestionPanelHandle, QuestionPanelProps>(function QuestionPanel(
+  {
+    sessionId = null,
+    onDocumentImported,
+    onDocumentRemoved,
+    externalDragState = 'none',
+    className = '',
+  },
+  ref,
+) {
   // Document List State (genuinely empty by default until imported or loaded from Tauri DB)
   const [documents, setDocuments] = useState<DocumentMetadata[]>([]);
   const [activeDocId, setActiveDocId] = useState<string>('');
@@ -136,6 +143,8 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
   onDocumentImportedRef.current = onDocumentImported;
   const onDocumentRemovedRef = useRef(onDocumentRemoved);
   onDocumentRemovedRef.current = onDocumentRemoved;
+  const sessionIdRef = useRef<string | null | undefined>(sessionId);
+  sessionIdRef.current = sessionId;
   const documentsRef = useRef<DocumentMetadata[]>(documents);
   documentsRef.current = documents;
   const activeDocIdRef = useRef<string>(activeDocId);
@@ -156,6 +165,20 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
         cache.delete(oldestKey);
       }
     }
+  }, []);
+
+  // Reset HTML5 drag overlay cleanly if drag ends or window loses focus
+  useEffect(() => {
+    const resetDragState = () => {
+      dragCounterRef.current = 0;
+      setDragState('none');
+    };
+    window.addEventListener('dragend', resetDragState);
+    window.addEventListener('blur', resetDragState);
+    return () => {
+      window.removeEventListener('dragend', resetDragState);
+      window.removeEventListener('blur', resetDragState);
+    };
   }, []);
 
   const activeDoc = documents.find((d) => d.id === activeDocId) || documents[0] || null;
@@ -452,16 +475,18 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
     fileInputRef.current?.click();
   };
 
-  const processImportFile = async (file: File) => {
+  const importSingleFile = async (
+    file: File,
+  ): Promise<{ doc?: DocumentMetadata; bytes?: Uint8Array; text?: string; error?: string }> => {
     const extCheck = validateFileExtension(file.name);
     if (!extCheck.valid) {
-      setDropError(extCheck.error || 'Invalid file type');
-      return;
+      return { error: extCheck.error || 'Invalid file type' };
     }
 
     if (file.size === 0) {
-      setDropError(`Document '${file.name}' is empty (0 bytes). Please select a valid file.`);
-      return;
+      return {
+        error: `Document '${file.name}' is empty (0 bytes). Please select a valid file.`,
+      };
     }
 
     try {
@@ -469,20 +494,20 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
       const bytes = new Uint8Array(buffer);
       const safetyCheck = validateBufferSafety(bytes, file.name);
       if (!safetyCheck.valid) {
-        setDropError(safetyCheck.error || 'Unsupported or unsafe file');
-        return;
+        return { error: safetyCheck.error || 'Unsupported or unsafe file' };
       }
 
       const filename = file.name;
       const ext = filename.toLowerCase().slice(filename.lastIndexOf('.'));
       const format = ext === '.pdf' ? 'Pdf' : ext === '.docx' ? 'Docx' : 'Txt';
       const decodedText = format === 'Txt' ? new TextDecoder('utf-8').decode(bytes) : undefined;
+      const currentSessionId = sessionIdRef.current;
 
       const newDoc: DocumentMetadata = isTauriEnvironment()
-        ? await importDocumentBytes(file, sessionId)
+        ? await importDocumentBytes(file, currentSessionId)
         : {
             id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            sessionId: sessionId || null,
+            sessionId: currentSessionId || null,
             originalFilename: filename,
             storedFilename: filename,
             mimeType: file.type || 'application/octet-stream',
@@ -495,78 +520,158 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
 
       // Cache bytes/text before triggering activeDocId change for instant zero-flicker display
       cacheLocalDocContent(newDoc.id, { bytes, text: decodedText });
-
-      setDocuments((prev) => [newDoc, ...prev.filter((d) => d.id !== newDoc.id)]);
-      setActiveDocId(newDoc.id);
-      setLoadedContent({
-        docId: newDoc.id,
-        bytes,
-        text: decodedText ?? '',
-      });
-      setContentError(null);
-      setDropError(null);
-      justImportedRef.current = true;
-      onDocumentImportedRef.current?.(newDoc);
+      return { doc: newDoc, bytes, text: decodedText };
     } catch (err) {
       console.error('[QuestionPanel] Failed to read or persist uploaded file:', err);
       const message =
         err instanceof Error && err.message
           ? err.message
           : 'Failed to read file content. The file may be corrupted or unreadable.';
-      setDropError(message);
+      return { error: message };
     }
   };
 
-  const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    await processImportFile(file);
-    e.target.value = '';
-  };
+  const processImportFiles = async (files: File[]) => {
+    if (files.length === 0) return;
 
-  // 4. Drag & Drop Event Handlers
-  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dragCounterRef.current += 1;
+    const importedItems: Array<{ doc: DocumentMetadata; bytes: Uint8Array; text?: string }> = [];
+    const errors: string[] = [];
 
-    let hasInvalid = false;
-    if (e.dataTransfer.items) {
-      for (let i = 0; i < e.dataTransfer.items.length; i++) {
-        const item = e.dataTransfer.items[i];
-        if (item.kind === 'file') {
-          const type = item.type.toLowerCase();
-          if (
-            type.includes('application/x-msdownload') ||
-            type.includes('application/x-dosexec') ||
-            type.includes('application/zip') ||
-            type.includes('application/x-iso9660-image')
-          ) {
-            hasInvalid = true;
-          }
-        }
+    for (const file of files) {
+      const result = await importSingleFile(file);
+      if (result.doc && result.bytes) {
+        importedItems.push({ doc: result.doc, bytes: result.bytes, text: result.text });
+      } else if (result.error) {
+        errors.push(result.error);
       }
     }
 
-    setDragState(hasInvalid ? 'invalid' : 'valid');
+    if (importedItems.length > 0) {
+      const newDocs = importedItems.map((item) => item.doc);
+      const newIds = new Set(newDocs.map((d) => d.id));
+      const primary = importedItems[0];
+      cacheLocalDocContent(primary.doc.id, { bytes: primary.bytes, text: primary.text });
+
+      setDocuments((prev) => [...newDocs, ...prev.filter((d) => !newIds.has(d.id))]);
+      setActiveDocId(primary.doc.id);
+      setLoadedContent({
+        docId: primary.doc.id,
+        bytes: primary.bytes,
+        text: primary.text ?? '',
+      });
+      setContentError(null);
+      justImportedRef.current = true;
+      for (const doc of newDocs) {
+        onDocumentImportedRef.current?.(doc);
+      }
+    }
+
+    if (errors.length > 0) {
+      setDropError(errors.join(' '));
+    } else if (importedItems.length > 0) {
+      setDropError(null);
+    }
+  };
+
+  // Path-based document import for Tauri native OS drag-and-drop (zero JS byte copy)
+  const importPaths = useCallback(async (paths: string[]) => {
+    if (paths.length === 0) return;
+
+    const importedDocs: DocumentMetadata[] = [];
+    const errors: string[] = [];
+
+    for (const filePath of paths) {
+      const check = validateFileExtension(filePath);
+      if (!check.valid) {
+        errors.push(check.error || 'Invalid file type');
+        continue;
+      }
+      try {
+        const imported = await importDocument(filePath, sessionIdRef.current);
+        importedDocs.push(imported);
+      } catch (err) {
+        console.error('[QuestionPanel] Failed to import dropped document path:', err);
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Failed to import dropped document.';
+        errors.push(msg);
+      }
+    }
+
+    if (importedDocs.length > 0) {
+      const importedIds = new Set(importedDocs.map((d) => d.id));
+      setDocuments((prev) => [...importedDocs, ...prev.filter((d) => !importedIds.has(d.id))]);
+      setActiveDocId(importedDocs[0].id);
+      setContentError(null);
+      justImportedRef.current = true;
+      for (const doc of importedDocs) {
+        onDocumentImportedRef.current?.(doc);
+      }
+    }
+
+    if (errors.length > 0) {
+      setDropError(errors.join(' '));
+    } else if (importedDocs.length > 0) {
+      setDropError(null);
+    }
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      importPaths,
+      setExternalError: (message: string | null) => {
+        setDropError(message);
+      },
+    }),
+    [importPaths],
+  );
+
+  const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    await processImportFiles(Array.from(fileList));
+    e.target.value = '';
+  };
+
+  // 4. Hardened HTML5 Drag & Drop Event Handlers
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const relatedPosition = getRelatedTargetPosition(e.currentTarget, e.relatedTarget);
+    dragCounterRef.current = stepDragEnterCounter(dragCounterRef.current, relatedPosition);
+    setDragState(classifyHtml5DocumentHover(e.dataTransfer));
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
+    const nextState = classifyHtml5DocumentHover(e.dataTransfer);
+    e.dataTransfer.dropEffect = nextState === 'invalid' ? 'none' : 'copy';
+    if (dragCounterRef.current === 0) {
+      dragCounterRef.current = 1;
+    }
+    if (dragState !== nextState) {
+      setDragState(nextState);
+    }
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
-    dragCounterRef.current -= 1;
-    if (dragCounterRef.current <= 0) {
-      dragCounterRef.current = 0;
+    const relatedPosition = getRelatedTargetPosition(e.currentTarget, e.relatedTarget);
+    dragCounterRef.current = stepDragLeaveCounter(dragCounterRef.current, relatedPosition);
+    if (dragCounterRef.current === 0) {
       setDragState('none');
     }
   };
 
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = 0;
@@ -575,7 +680,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
     const files = e.dataTransfer.files;
     if (!files || files.length === 0) return;
 
-    await processImportFile(files[0]);
+    await processImportFiles(Array.from(files));
   };
 
   // 5. Clean Remove Document Handler (returns cleanly to empty state when last doc removed)
@@ -606,6 +711,8 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
   };
 
   const isActiveContentReady = Boolean(activeDoc && loadedContent.docId === activeDoc.id);
+  const effectiveDragState: PanelDragState =
+    externalDragState !== 'none' ? externalDragState : dragState;
 
   return (
     <aside
@@ -650,16 +757,18 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
         </div>
       )}
 
-      {/* Drag & Drop Visual Overlay */}
-      {dragState !== 'none' && (
+      {/* Drag & Drop Visual Overlay (pointer-events-none prevents dragenter/dragleave churn) */}
+      {effectiveDragState !== 'none' && (
         <div
-          className={`absolute inset-0 z-40 flex flex-col items-center justify-center p-6  ${
-            dragState === 'invalid'
+          data-testid="question-drop-overlay"
+          data-drag-state={effectiveDragState}
+          className={`pointer-events-none absolute inset-0 z-40 flex flex-col items-center justify-center p-6 ${
+            effectiveDragState === 'invalid'
               ? 'border-2 border-dashed border-[#C93B2B] bg-[#FEF2F2]/95'
               : 'border-2 border-dashed border-[var(--accent-primary)] bg-[var(--accent-soft)]/92'
           }`}
         >
-          {dragState === 'invalid' ? (
+          {effectiveDragState === 'invalid' ? (
             <div className="max-w-xs space-y-2 text-center">
               <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[#FECACA] bg-[var(--bg-surface)] text-[#C93B2B] shadow-2xs">
                 <Ban className="h-5 w-5" strokeWidth={1.75} />
@@ -676,7 +785,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
                 <Upload className="h-5 w-5" strokeWidth={1.75} />
               </div>
               <p className="text-[15px] font-semibold text-[var(--text-primary)]">Drop document to open</p>
-              <p className="text-[13px] text-[var(--text-secondary)]">Supports PDF, DOCX and TXT</p>
+              <p className="text-[13px] text-[var(--text-secondary)]">Supports PDF, DOCX, TXT and MD</p>
             </div>
           )}
         </div>
@@ -777,4 +886,6 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
       </div>
     </aside>
   );
-};
+});
+
+QuestionPanel.displayName = 'QuestionPanel';

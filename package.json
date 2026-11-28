@@ -9,7 +9,7 @@
     "dev:web": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "node --test src/features/updater/*.test.ts src/features/questions/parser/*.test.ts",
+    "test": "node --test src/app/fileDrop.test.mjs src/features/updater/*.test.ts src/features/questions/parser/*.test.ts",
     "tauri": "tauri"
   },
   "dependencies": {
