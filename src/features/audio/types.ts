@@ -77,12 +77,18 @@ export interface AudioWorkspaceProps {
   onAudioImported: (metadata: AudioMetadata, sourceUrl: string) => void;
   onRemoveAudio: () => void;
   onTranscribeClick?: () => void;
+  externalDropError?: string | null;
+  onDismissExternalDropError?: () => void;
+  isExternalImporting?: boolean;
+  externalDragging?: boolean;
   className?: string;
 }
 
 export interface AudioDropzoneProps {
   onAudioImported: (metadata: AudioMetadata, sourceUrl: string) => void;
   onError?: (errorMessage: string) => void;
+  isExternalImporting?: boolean;
+  externalDragging?: boolean;
   className?: string;
   isReplacing?: boolean;
 }

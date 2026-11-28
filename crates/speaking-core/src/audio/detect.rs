@@ -15,6 +15,11 @@ pub fn detect_audio_format_from_bytes(bytes: &[u8]) -> AudioFormat {
             return AudioFormat::Flac;
         }
 
+        // OGG container (Vorbis/Opus): "OggS"
+        if bytes.starts_with(b"OggS") {
+            return AudioFormat::Ogg;
+        }
+
         // WAV / RF64: "RIFF....WAVE" or "RF64....WAVE"
         if (bytes.starts_with(b"RIFF") || bytes.starts_with(b"RF64")) && bytes.len() >= 12 {
             if &bytes[8..12] == b"WAVE" {
@@ -60,6 +65,7 @@ pub fn detect_audio_format_from_extension<P: AsRef<Path>>(path: P) -> AudioForma
         Some("wav") | Some("wave") => AudioFormat::Wav,
         Some("mp3") => AudioFormat::Mp3,
         Some("m4a") => AudioFormat::M4a,
+        Some("ogg") | Some("oga") => AudioFormat::Ogg,
         Some("aac") => AudioFormat::Aac,
         Some("flac") => AudioFormat::Flac,
         _ => AudioFormat::Unknown,

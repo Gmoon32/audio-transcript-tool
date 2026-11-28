@@ -5,7 +5,9 @@ use crate::state::{AppState, JobRuntimeMeta};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use speaking_core::alignment::{align_words_with_options, AlignmentOptions, SpokenEnglishMode};
-use speaking_core::audio::{decode_and_resample, detect_audio_format_from_bytes, read_audio_metadata};
+use speaking_core::audio::{
+    decode_and_resample, detect_audio_format, detect_audio_format_from_bytes, read_audio_metadata,
+};
 use speaking_core::models::audio::AudioFormat;
 use speaking_core::models::documents::{DocumentAnnotation, DocumentAnnotationInput, DocumentMetadata};
 use speaking_core::models::jobs::{JobProgress, JobState};
@@ -207,6 +209,7 @@ pub struct ImportAudioResponse {
     pub file_size_bytes: u64,
     pub sha256: String,
     pub created_at: DateTime<Utc>,
+    pub file_path: String,
 }
 
 /// Payload returned by `import_audio_bytes` command (persists browser/drag-drop bytes to local disk).
@@ -357,9 +360,15 @@ pub struct WordAtTimeResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ImportDocumentResponse {
     pub id: Uuid,
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
     pub file_name: String,
     pub file_type: String,
+    #[serde(default)]
+    pub mime_type: String,
     pub file_size_bytes: u64,
+    #[serde(default)]
+    pub file_hash: String,
     pub page_count: usize,
     pub paragraph_count: usize,
     pub storage_path: String,
@@ -448,6 +457,7 @@ fn sanitize_audio_file_name(raw_name: &str, bytes: &[u8]) -> Result<(String, Str
             AudioFormat::Wav => "wav".to_string(),
             AudioFormat::Mp3 => "mp3".to_string(),
             AudioFormat::M4a => "m4a".to_string(),
+            AudioFormat::Ogg => "ogg".to_string(),
             AudioFormat::Flac => "flac".to_string(),
             AudioFormat::Aac => "aac".to_string(),
             AudioFormat::Unknown => {
@@ -1023,7 +1033,94 @@ pub async fn start_transcription_with_model_dirs(
 // Tauri 2 IPC Command Implementations
 // ============================================================================
 
-/// 1. `import_audio`: Validates and decodes input audio, returning normalized metadata.
+/// Core testable implementation of path-based zero-copy `import_audio`.
+pub async fn import_audio_inner(raw_path: String) -> Result<ImportAudioResponse, CommandError> {
+    if raw_path.trim().is_empty() {
+        return Err(CommandError::new(
+            "AUDIO_INVALID_INPUT",
+            "Missing filePath parameter",
+            None,
+        ));
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let path_buf = PathBuf::from(&raw_path);
+        if !path_buf.exists() {
+            return Err(CommandError::from(speaking_core::errors::AudioError::FileNotFound(
+                path_buf.display().to_string(),
+            )));
+        }
+
+        let fs_meta = std::fs::metadata(&path_buf)?;
+        if fs_meta.is_dir() || !fs_meta.is_file() {
+            return Err(CommandError::new(
+                "AUDIO_UNSUPPORTED_FORMAT",
+                "Cannot import a folder as audio. Please drop an audio file (MP3, WAV, M4A, OGG, FLAC, AAC).",
+                None,
+            ));
+        }
+
+        if let Some(ext) = path_buf.extension().and_then(|s| s.to_str()) {
+            let ext_lower = ext.to_ascii_lowercase();
+            if !ALLOWED_AUDIO_EXTENSIONS.contains(&ext_lower.as_str()) {
+                return Err(CommandError::new(
+                    "AUDIO_UNSUPPORTED_FORMAT",
+                    format!(
+                        "Unsupported audio format '.{}'. Supported formats: MP3, WAV, M4A, OGG, FLAC, AAC.",
+                        ext_lower
+                    ),
+                    None,
+                ));
+            }
+        } else if detect_audio_format(&path_buf)? == AudioFormat::Unknown {
+            return Err(CommandError::new(
+                "AUDIO_UNSUPPORTED_FORMAT",
+                "Audio file is missing a supported extension (.mp3, .wav, .m4a, .ogg, .flac, .aac).",
+                None,
+            ));
+        }
+
+        if fs_meta.len() == 0 {
+            return Err(CommandError::new(
+                "AUDIO_EMPTY",
+                "Audio file is empty (0 bytes).",
+                None,
+            ));
+        }
+
+        let metadata = read_audio_metadata(&path_buf)?;
+
+        let file_name = path_buf
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "recording.wav".to_string());
+
+        let sha256 = speaking_core::storage::cache::compute_file_sha256(&path_buf).unwrap_or_default();
+        let duration_ms = if metadata.duration_secs.is_finite() && metadata.duration_secs > 0.0 {
+            (metadata.duration_secs * 1000.0).round() as u64
+        } else {
+            0
+        };
+
+        Ok(ImportAudioResponse {
+            id: Uuid::new_v4(),
+            file_name,
+            format: format!("{:?}", metadata.format),
+            duration_ms,
+            sample_rate: metadata.sample_rate,
+            channels: metadata.channels,
+            file_size_bytes: metadata.file_size_bytes,
+            sha256,
+            created_at: Utc::now(),
+            file_path: raw_path,
+        })
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", format!("Audio import task failed: {}", e), None))?
+}
+
+/// 1. `import_audio`: Validates and probes input audio on disk (zero-copy), returning normalized metadata + `filePath`.
 #[tauri::command]
 pub async fn import_audio(
     file_path: Option<String>,
@@ -1033,29 +1130,7 @@ pub async fn import_audio(
         .or(path)
         .ok_or_else(|| CommandError::new("AUDIO_INVALID_INPUT", "Missing filePath parameter", None))?;
 
-    let path_buf = PathBuf::from(&raw_path);
-    let metadata = read_audio_metadata(&path_buf)?;
-
-    let file_name = path_buf
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("recording.wav")
-        .to_string();
-
-    let sha256 = speaking_core::storage::cache::compute_file_sha256(&path_buf).unwrap_or_default();
-    let duration_ms = (metadata.duration_secs * 1000.0).round() as u64;
-
-    Ok(ImportAudioResponse {
-        id: Uuid::new_v4(),
-        file_name,
-        format: format!("{:?}", metadata.format),
-        duration_ms,
-        sample_rate: metadata.sample_rate,
-        channels: metadata.channels,
-        file_size_bytes: metadata.file_size_bytes,
-        sha256,
-        created_at: Utc::now(),
-    })
+    import_audio_inner(raw_path).await
 }
 
 /// 1b. `import_audio_bytes`: Accepts Tauri v2 raw binary `InvokeBody::Raw` bytes + `x-file-name` header
@@ -1406,6 +1481,47 @@ pub async fn seek_to_sentence(
     }
 }
 
+/// Core testable implementation of path-based `import_document`.
+pub async fn import_document_inner(
+    resolved_path: String,
+    session_id: Option<Uuid>,
+    state: &AppState,
+) -> Result<ImportDocumentResponse, CommandError> {
+    if resolved_path.trim().is_empty() {
+        return Err(CommandError::new(
+            "INVALID_ARGUMENT",
+            "Missing filePath parameter",
+            None,
+        ));
+    }
+
+    let document_manager = state.document_manager.clone();
+    let meta = tokio::task::spawn_blocking(move || {
+        document_manager
+            .import_document(&resolved_path, session_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", format!("Document import task failed: {}", e), None))??;
+
+    let page_count = meta.page_count.unwrap_or(1);
+    let paragraph_count = page_count.max(1) * 4;
+
+    Ok(ImportDocumentResponse {
+        id: meta.id,
+        session_id: meta.session_id,
+        file_name: meta.original_filename,
+        file_type: format!("{:?}", meta.format),
+        mime_type: meta.mime_type,
+        file_size_bytes: meta.file_size_bytes,
+        file_hash: meta.file_hash,
+        page_count,
+        paragraph_count,
+        storage_path: meta.stored_filename,
+        created_at: meta.created_at,
+    })
+}
+
 /// 11. `import_document`: Validates, stores, and registers an IELTS question document (PDF/DOCX/TXT).
 #[tauri::command]
 pub async fn import_document(
@@ -1418,24 +1534,7 @@ pub async fn import_document(
         .or(path)
         .ok_or_else(|| CommandError::new("INVALID_ARGUMENT", "Missing filePath parameter", None))?;
 
-    let meta = state
-        .document_manager
-        .import_document(&resolved_path, session_id)
-        .map_err(CommandError::from)?;
-
-    let page_count = meta.page_count.unwrap_or(1);
-    let paragraph_count = page_count.max(1) * 4;
-
-    Ok(ImportDocumentResponse {
-        id: meta.id,
-        file_name: meta.original_filename,
-        file_type: format!("{:?}", meta.format),
-        file_size_bytes: meta.file_size_bytes,
-        page_count,
-        paragraph_count,
-        storage_path: meta.stored_filename,
-        created_at: meta.created_at,
-    })
+    import_document_inner(resolved_path, session_id, &state).await
 }
 
 /// 11b. `import_document_bytes`: Accepts Tauri v2 raw binary `InvokeBody::Raw` bytes +
@@ -1519,9 +1618,12 @@ pub async fn get_document_metadata(
 
     Ok(ImportDocumentResponse {
         id: meta.id,
+        session_id: meta.session_id,
         file_name: meta.original_filename,
         file_type: format!("{:?}", meta.format),
+        mime_type: meta.mime_type,
         file_size_bytes: meta.file_size_bytes,
+        file_hash: meta.file_hash,
         page_count,
         paragraph_count,
         storage_path: meta.stored_filename,

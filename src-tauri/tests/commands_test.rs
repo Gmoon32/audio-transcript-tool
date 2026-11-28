@@ -1,8 +1,9 @@
 use chrono::Utc;
 use ielts_speaking_studio_lib::commands::{
-    attach_document_to_session_inner, import_audio_bytes_inner, import_document_bytes_inner,
-    percent_decode_utf8, resolve_transcript_inner, start_transcription_with_model_dirs,
-    CommandError, ExportTranscriptResponse, FullScriptResponse, FullScriptSentencePayload,
+    attach_document_to_session_inner, import_audio_bytes_inner, import_audio_inner,
+    import_document_bytes_inner, import_document_inner, percent_decode_utf8,
+    resolve_transcript_inner, start_transcription_with_model_dirs, CommandError,
+    ExportTranscriptResponse, FullScriptResponse, FullScriptSentencePayload,
     ImportAudioBytesResponse, ImportAudioResponse, ImportDocumentResponse,
     StartTranscriptionResponse, TimelineBlockPayload, TimelineResponse, TimelineWordPayload,
     TranscriptionStatusResponse, WordAtTimeResponse,
@@ -274,9 +275,11 @@ async fn test_ipc_payload_serialization_matches_api_contract() {
         file_size_bytes: 400000,
         sha256: "abc123hash".to_string(),
         created_at: now,
+        file_path: "C:/Audio/test.wav".to_string(),
     };
     let json_str = serde_json::to_string(&audio_resp).unwrap();
     assert!(json_str.contains("\"fileName\""));
+    assert!(json_str.contains("\"filePath\""));
     assert!(json_str.contains("\"durationMs\""));
     assert!(json_str.contains("\"sampleRate\""));
     assert!(json_str.contains("\"fileSizeBytes\""));
@@ -368,9 +371,12 @@ async fn test_ipc_payload_serialization_matches_api_contract() {
     // 9. ImportDocumentResponse
     let doc_resp = ImportDocumentResponse {
         id: Uuid::new_v4(),
+        session_id: None,
         file_name: "cuecard.pdf".to_string(),
         file_type: "Pdf".to_string(),
+        mime_type: "application/pdf".to_string(),
         file_size_bytes: 12000,
+        file_hash: "deadbeef".to_string(),
         page_count: 2,
         paragraph_count: 8,
         storage_path: "documents/cuecard.pdf".to_string(),
@@ -378,6 +384,9 @@ async fn test_ipc_payload_serialization_matches_api_contract() {
     };
     let json_str = serde_json::to_string(&doc_resp).unwrap();
     assert!(json_str.contains("\"fileName\""));
+    assert!(json_str.contains("\"sessionId\""));
+    assert!(json_str.contains("\"mimeType\""));
+    assert!(json_str.contains("\"fileHash\""));
     assert!(json_str.contains("\"pageCount\""));
     assert!(json_str.contains("\"storagePath\""));
 
@@ -815,5 +824,160 @@ async fn test_percent_decode_utf8_and_import_document_bytes_and_attach_session()
         .await
         .expect_err("missing doc must return error");
     assert_eq!(missing_err.error.code, "NOT_FOUND");
+}
+
+#[tokio::test]
+async fn test_import_audio_path_zero_copy_unicode_and_validation() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let wav_bytes = build_minimal_wav(16_000, 400);
+
+    // 1. Valid WAV with Vietnamese NFD Unicode filename on disk (zero-copy path reference)
+    let nfd_path = temp_dir
+        .path()
+        .join("IELTS LISTENING QUY\u{0301} IV 2026 TEST 11.wav");
+    fs::write(&nfd_path, &wav_bytes).expect("write unicode wav");
+    let nfd_path_str = nfd_path.to_string_lossy().to_string();
+
+    let resp = import_audio_inner(nfd_path_str.clone())
+        .await
+        .expect("import_audio_inner should succeed for valid Unicode WAV");
+    assert_eq!(resp.file_path, nfd_path_str);
+    assert_eq!(resp.file_name, "IELTS LISTENING QUY\u{0301} IV 2026 TEST 11.wav");
+    assert_eq!(resp.format, "Wav");
+    assert_eq!(resp.sample_rate, 16_000);
+    assert_eq!(resp.channels, 1);
+    assert!((350..=450).contains(&resp.duration_ms), "duration_ms={}", resp.duration_ms);
+    assert_eq!(resp.file_size_bytes, wav_bytes.len() as u64);
+    assert_eq!(resp.sha256.len(), 64);
+
+    let json = serde_json::to_string(&resp).expect("serialize ImportAudioResponse");
+    assert!(json.contains("\"filePath\""));
+
+    // 2. Dropped directory rejected cleanly
+    let dropped_dir = temp_dir.path().join("folder_drop");
+    fs::create_dir_all(&dropped_dir).expect("create dir");
+    let dir_err = import_audio_inner(dropped_dir.to_string_lossy().to_string())
+        .await
+        .expect_err("directory drop must fail");
+    assert_eq!(dir_err.error.code, "AUDIO_UNSUPPORTED_FORMAT");
+
+    // 3. Non-existent path rejected cleanly
+    let missing_err = import_audio_inner(
+        temp_dir.path().join("does_not_exist.mp3").to_string_lossy().to_string(),
+    )
+    .await
+    .expect_err("missing audio file must fail");
+    assert_eq!(missing_err.error.code, "AUDIO_NOT_FOUND");
+
+    // 4. Unsupported/prohibited extensions rejected cleanly
+    let exe_path = temp_dir.path().join("installer.exe");
+    fs::write(&exe_path, b"MZ\x90\x00").expect("write fake exe");
+    let exe_err = import_audio_inner(exe_path.to_string_lossy().to_string())
+        .await
+        .expect_err("exe must fail audio import");
+    assert_eq!(exe_err.error.code, "AUDIO_UNSUPPORTED_FORMAT");
+
+    let doc_path = temp_dir.path().join("questions.docx");
+    fs::write(&doc_path, b"PK\x03\x04[Content_Types].xml").expect("write fake docx");
+    let doc_err = import_audio_inner(doc_path.to_string_lossy().to_string())
+        .await
+        .expect_err("docx must fail audio import");
+    assert_eq!(doc_err.error.code, "AUDIO_UNSUPPORTED_FORMAT");
+
+    // 5. Empty 0-byte audio file rejected cleanly
+    let empty_wav = temp_dir.path().join("empty.wav");
+    fs::write(&empty_wav, &[]).expect("write empty wav");
+    let empty_err = import_audio_inner(empty_wav.to_string_lossy().to_string())
+        .await
+        .expect_err("empty wav must fail");
+    assert_eq!(empty_err.error.code, "AUDIO_EMPTY");
+
+    // 6. Blank path rejected cleanly
+    let blank_err = import_audio_inner("   ".to_string())
+        .await
+        .expect_err("blank path must fail");
+    assert_eq!(blank_err.error.code, "AUDIO_INVALID_INPUT");
+}
+
+#[tokio::test]
+async fn test_import_document_path_unicode_draft_attach_and_rejection() {
+    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path().join("storage"), 2)
+        .expect("AppState should initialize");
+
+    // 1. Valid DOCX with Vietnamese NFD filename dropped BEFORE any session exists (`session_id: None`)
+    let mut docx_bytes = Vec::new();
+    docx_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+    docx_bytes.extend_from_slice(b"synthetic_ooxml_[Content_Types].xml_word/document.xml");
+
+    let nfd_doc_path = temp_dir
+        .path()
+        .join("IELTS LISTENING QUY\u{0301} IV 2026 TEST 11.docx");
+    fs::write(&nfd_doc_path, &docx_bytes).expect("write unicode docx");
+
+    let resp = import_document_inner(nfd_doc_path.to_string_lossy().to_string(), None, &state)
+        .await
+        .expect("import_document_inner should succeed with session_id=None");
+
+    assert_eq!(resp.session_id, None);
+    assert_eq!(resp.file_name, "IELTS LISTENING QUY\u{0301} IV 2026 TEST 11.docx");
+    assert_eq!(resp.file_type, "Docx");
+    assert_eq!(
+        resp.mime_type,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+    assert_eq!(resp.file_size_bytes, docx_bytes.len() as u64);
+    assert_eq!(resp.file_hash.len(), 64);
+
+    // Promote draft document to newly created session via attach_document_to_session_inner
+    let session_id = Uuid::new_v4();
+    let attached = attach_document_to_session_inner(resp.id, session_id, &state)
+        .await
+        .expect("attach draft path-imported document to session");
+    assert_eq!(attached.session_id, Some(session_id));
+
+    let session_docs = state
+        .document_manager
+        .list_documents_for_session(session_id)
+        .expect("list session docs");
+    assert_eq!(session_docs.len(), 1);
+    assert_eq!(session_docs[0].id, resp.id);
+
+    // 2. Dropped folder rejected cleanly
+    let dropped_folder = temp_dir.path().join("questions_folder");
+    fs::create_dir_all(&dropped_folder).expect("create folder");
+    let dir_err = import_document_inner(dropped_folder.to_string_lossy().to_string(), None, &state)
+        .await
+        .expect_err("dropped folder must fail");
+    assert_eq!(dir_err.error.code, "DOCUMENT_INVALID_FORMAT");
+
+    // 3. Prohibited .exe rejected cleanly
+    let exe_path = temp_dir.path().join("payload.exe");
+    fs::write(&exe_path, b"MZ\x90\x00").expect("write exe");
+    let exe_err = import_document_inner(exe_path.to_string_lossy().to_string(), None, &state)
+        .await
+        .expect_err("exe must fail");
+    assert_eq!(exe_err.error.code, "DOCUMENT_INVALID_FORMAT");
+
+    // 4. Spoofed .pdf with MZ header rejected cleanly
+    let spoofed_pdf = temp_dir.path().join("spoofed.pdf");
+    fs::write(&spoofed_pdf, b"MZ\x90\x00fake_pe").expect("write spoofed pdf");
+    let spoof_err = import_document_inner(spoofed_pdf.to_string_lossy().to_string(), None, &state)
+        .await
+        .expect_err("spoofed pdf must fail");
+    assert_eq!(spoof_err.error.code, "DOCUMENT_INVALID_FORMAT");
+}
+
+#[test]
+fn test_tauri_conf_explicitly_enables_native_drag_drop() {
+    let conf_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    let conf_text = fs::read_to_string(&conf_path).expect("read tauri.conf.json");
+    let conf: serde_json::Value = serde_json::from_str(&conf_text).expect("parse tauri.conf.json");
+    let main_window = &conf["app"]["windows"][0];
+    assert_eq!(
+        main_window.get("dragDropEnabled"),
+        Some(&serde_json::Value::Bool(true)),
+        "tauri.conf.json main window must explicitly set dragDropEnabled: true for native Tauri v2 file drops"
+    );
 }
 

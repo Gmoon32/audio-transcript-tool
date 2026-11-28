@@ -252,4 +252,20 @@ fn test_detect_m4a_aac_and_flac_formats() {
 
     let flac_bytes = b"fLaC\x00\x00\x00\x22\x10\x00\x10\x00";
     assert_eq!(detect_audio_format_from_bytes(flac_bytes), AudioFormat::Flac);
+
+    let ogg_bytes = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00";
+    assert_eq!(detect_audio_format_from_bytes(ogg_bytes), AudioFormat::Ogg);
+    assert_eq!(detect_audio_format_from_extension("sample.ogg"), AudioFormat::Ogg);
+    assert_eq!(detect_audio_format_from_extension("SAMPLE.OGA"), AudioFormat::Ogg);
+}
+
+#[test]
+fn test_read_audio_metadata_rejects_directory_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err = read_audio_metadata(dir.path()).expect_err("directory must be rejected as audio");
+    assert!(
+        matches!(err, AudioError::UnsupportedFormat(_)),
+        "expected AudioError::UnsupportedFormat for directory, got: {:?}",
+        err
+    );
 }

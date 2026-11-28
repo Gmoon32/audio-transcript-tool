@@ -95,6 +95,20 @@ impl DocumentManager {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "document".to_string());
 
+        let file_meta = fs::metadata(path_ref).map_err(|e| {
+            StorageError::DocumentIo(std::io::Error::new(
+                e.kind(),
+                format!("Failed to stat source document '{}': {}", path_ref.display(), e),
+            ))
+        })?;
+
+        if file_meta.is_dir() || !file_meta.is_file() {
+            return Err(StorageError::InvalidDocument(format!(
+                "Cannot import folder '{}'. Please drop a PDF (.pdf), Word (.docx), or plain text (.txt, .md) file.",
+                filename
+            )));
+        }
+
         let ext = path_ref
             .extension()
             .and_then(|s| s.to_str())
@@ -103,13 +117,6 @@ impl DocumentManager {
         if let Some(ref e) = ext {
             validator::validate_extension(e, &filename)?;
         }
-
-        let file_meta = fs::metadata(path_ref).map_err(|e| {
-            StorageError::DocumentIo(std::io::Error::new(
-                e.kind(),
-                format!("Failed to stat source document '{}': {}", path_ref.display(), e),
-            ))
-        })?;
 
         if file_meta.len() > validator::MAX_DOCUMENT_SIZE_BYTES as u64 {
             return Err(StorageError::InvalidDocument(format!(

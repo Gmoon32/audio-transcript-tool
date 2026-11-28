@@ -1,15 +1,29 @@
-import { useState, useCallback, useEffect, useRef, useMemo, type CSSProperties } from 'react';
+import {
+  useState,
+  useCallback,
+  useEffect,
+  useRef,
+  useMemo,
+  type CSSProperties,
+  type DragEvent as ReactDragEvent,
+} from 'react';
 import './App.css';
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
 import {
   ArrowLeftRight,
   AudioLines,
+  Ban,
   FileText,
   TextAlignStart,
+  Upload,
 } from '../ui/icons';
 import {
   AudioPlayer,
   AudioWorkspace,
+  extractWebAudioMetadata,
+  importAudio,
+  importAudioBytes,
+  isAudioExtensionAllowed,
   useAudioPlayback,
   type AudioMetadata,
   type TranscriptionActionState,
@@ -27,7 +41,23 @@ import {
   type FullScriptResponse,
   type TimelineResponse,
 } from '../features/transcript';
-import { QuestionPanel, type DocumentMetadata } from '../features/questions';
+import {
+  QuestionPanel,
+  type DocumentMetadata,
+  type QuestionPanelHandle,
+} from '../features/questions';
+import {
+  EMPTY_NATIVE_DRAG_VISUAL,
+  buildNativeDropPlan,
+  getRelatedTargetPosition,
+  hasFileTransfer,
+  resolveNativeHoverState,
+  stepDragEnterCounter,
+  stepDragLeaveCounter,
+  type NativeDragVisualState,
+  type PanelBounds,
+  type PanelDragState,
+} from './fileDrop';
 import {
   SessionSwitcher,
   ModelMonitorPopover,
@@ -182,6 +212,14 @@ export function App() {
   // Active Transcription Job Context
   const [activeJob, setActiveJob] = useState<ActiveJobContext | null>(null);
 
+  // Drag-and-drop state (native Tauri v2 webview events + full-panel HTML5 audio drops)
+  const [nativeDragVisual, setNativeDragVisual] = useState<NativeDragVisualState>(
+    EMPTY_NATIVE_DRAG_VISUAL,
+  );
+  const [html5AudioDragState, setHtml5AudioDragState] = useState<PanelDragState>('none');
+  const [audioDropError, setAudioDropError] = useState<string | null>(null);
+  const [isAudioDropImporting, setIsAudioDropImporting] = useState<boolean>(false);
+
   const activeRequestSeqRef = useRef<number>(0);
   const activeAudioIdRef = useRef<string | null>(null);
   const completedJobsRef = useRef<Set<string>>(new Set());
@@ -190,6 +228,13 @@ export function App() {
 
   const activeJobRef = useRef<ActiveJobContext | null>(activeJob);
   activeJobRef.current = activeJob;
+
+  const questionPanelSectionRef = useRef<HTMLElement | null>(null);
+  const transcriptPanelSectionRef = useRef<HTMLElement | null>(null);
+  const questionPanelRef = useRef<QuestionPanelHandle | null>(null);
+  const nativeDragPathsRef = useRef<string[]>([]);
+  const html5AudioDragCounterRef = useRef<number>(0);
+  const audioDropImportingRef = useRef<boolean>(false);
 
   const workspaceKey = currentSessionId ?? DRAFT_WORKSPACE_KEY;
 
@@ -461,6 +506,7 @@ export function App() {
       activeRequestSeqRef.current += 1;
       activeAudioIdRef.current = newMeta.id;
       abortRunningJobIfAny();
+      setAudioDropError(null);
 
       const targetKey = workspaceKey;
       const normalizedMeta: AudioMetadata = {
@@ -537,6 +583,7 @@ export function App() {
     activeRequestSeqRef.current += 1;
     activeAudioIdRef.current = null;
     abortRunningJobIfAny();
+    setAudioDropError(null);
     playback.reset();
 
     const targetKey = workspaceKey;
@@ -950,6 +997,283 @@ export function App() {
     handleTranscriptionError,
   ]);
 
+  const getPanelBounds = useCallback((): PanelBounds => {
+    const docRect = questionPanelSectionRef.current?.getBoundingClientRect() ?? null;
+    const audioRect = transcriptPanelSectionRef.current?.getBoundingClientRect() ?? null;
+    return {
+      document: docRect
+        ? {
+            left: docRect.left,
+            top: docRect.top,
+            right: docRect.right,
+            bottom: docRect.bottom,
+            width: docRect.width,
+            height: docRect.height,
+          }
+        : null,
+      audio: audioRect
+        ? {
+            left: audioRect.left,
+            top: audioRect.top,
+            right: audioRect.right,
+            bottom: audioRect.bottom,
+            width: audioRect.width,
+            height: audioRect.height,
+          }
+        : null,
+    };
+  }, []);
+
+  // Import an audio file dropped anywhere on #transcript-panel (HTML5 browser preview / fallback)
+  const handleHtml5AudioFileImport = useCallback(
+    async (file: File) => {
+      if (audioDropImportingRef.current) return;
+      audioDropImportingRef.current = true;
+      setIsAudioDropImporting(true);
+      setAudioDropError(null);
+      try {
+        if (!isAudioExtensionAllowed(file.name)) {
+          const ext = file.name.split('.').pop()?.toLowerCase() || 'unknown';
+          throw new Error(
+            `Unsupported audio format (.${ext}). Please drop an MP3, WAV, M4A, OGG, FLAC, or AAC file.`,
+          );
+        }
+
+        if (isTauri()) {
+          const { metadata, sourceUrl } = await importAudioBytes(file);
+          handleAudioImported(metadata, sourceUrl);
+        } else {
+          const { metadata, audioUrl } = await extractWebAudioMetadata(file);
+          handleAudioImported(metadata, audioUrl);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to decode dropped audio file';
+        setAudioDropError(msg);
+      } finally {
+        audioDropImportingRef.current = false;
+        setIsAudioDropImporting(false);
+      }
+    },
+    [handleAudioImported],
+  );
+
+  // Import an audio file by OS path from Tauri native onDragDropEvent (zero JS byte copy)
+  const handleNativeAudioPathImport = useCallback(
+    async (filePath: string): Promise<boolean> => {
+      if (audioDropImportingRef.current) return false;
+      audioDropImportingRef.current = true;
+      setIsAudioDropImporting(true);
+      setAudioDropError(null);
+      try {
+        const { metadata, sourceUrl } = await importAudio(filePath);
+        handleAudioImported(metadata, sourceUrl);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to import dropped audio file';
+        setAudioDropError(msg);
+        return false;
+      } finally {
+        audioDropImportingRef.current = false;
+        setIsAudioDropImporting(false);
+      }
+    },
+    [handleAudioImported],
+  );
+
+  const handleNativeDropRef = useRef<
+    (paths: string[], position: { x: number; y: number } | null) => Promise<void>
+  >(async () => {});
+
+  handleNativeDropRef.current = async (paths, position) => {
+    const plan = buildNativeDropPlan(
+      paths,
+      position,
+      window.devicePixelRatio || 1,
+      getPanelBounds(),
+    );
+
+    const tasks: Promise<unknown>[] = [];
+
+    if (plan.audioPath) {
+      tasks.push(handleNativeAudioPathImport(plan.audioPath));
+      if (plan.documentPaths.length === 0) {
+        setMobileTab('audio_transcript');
+      }
+    }
+
+    if (plan.documentPaths.length > 0 && questionPanelRef.current) {
+      tasks.push(questionPanelRef.current.importPaths(plan.documentPaths));
+      if (!plan.audioPath) {
+        setMobileTab('document');
+      }
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+
+    if (plan.errorMessage) {
+      if (plan.errorTarget === 'audio') {
+        setAudioDropError(plan.errorMessage);
+      } else {
+        questionPanelRef.current?.setExternalError(plan.errorMessage);
+      }
+    }
+  };
+
+  // Global window guard: prevents browser/WebView2 from navigating away when dropping outside zones
+  useEffect(() => {
+    const preventFileNavigation = (e: DragEvent) => {
+      if (!hasFileTransfer(e.dataTransfer)) return;
+      e.preventDefault();
+    };
+    const resetDragVisuals = () => {
+      nativeDragPathsRef.current = [];
+      html5AudioDragCounterRef.current = 0;
+      setNativeDragVisual(EMPTY_NATIVE_DRAG_VISUAL);
+      setHtml5AudioDragState('none');
+    };
+
+    window.addEventListener('dragover', preventFileNavigation);
+    window.addEventListener('drop', preventFileNavigation);
+    window.addEventListener('dragend', resetDragVisuals);
+    window.addEventListener('blur', resetDragVisuals);
+
+    return () => {
+      window.removeEventListener('dragover', preventFileNavigation);
+      window.removeEventListener('drop', preventFileNavigation);
+      window.removeEventListener('dragend', resetDragVisuals);
+      window.removeEventListener('blur', resetDragVisuals);
+    };
+  }, []);
+
+  // Native Tauri v2 OS file drag-and-drop listener (StrictMode-safe async cleanup)
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    import('@tauri-apps/api/webview')
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          if (cancelled) return;
+          const payload = event.payload;
+
+          if (payload.type === 'enter') {
+            nativeDragPathsRef.current = payload.paths || [];
+            const next = resolveNativeHoverState(
+              nativeDragPathsRef.current,
+              payload.position,
+              window.devicePixelRatio || 1,
+              getPanelBounds(),
+            );
+            setNativeDragVisual(next);
+          } else if (payload.type === 'over') {
+            // Tauri v2 'over' carries position only; reuse cached paths from 'enter'
+            const next = resolveNativeHoverState(
+              nativeDragPathsRef.current,
+              payload.position,
+              window.devicePixelRatio || 1,
+              getPanelBounds(),
+            );
+            setNativeDragVisual((prev) =>
+              prev.audio === next.audio &&
+              prev.document === next.document &&
+              prev.hoveredPane === next.hoveredPane
+                ? prev
+                : next,
+            );
+          } else if (payload.type === 'leave') {
+            nativeDragPathsRef.current = [];
+            setNativeDragVisual(EMPTY_NATIVE_DRAG_VISUAL);
+          } else if (payload.type === 'drop') {
+            const droppedPaths =
+              payload.paths && payload.paths.length > 0
+                ? payload.paths
+                : nativeDragPathsRef.current;
+            nativeDragPathsRef.current = [];
+            setNativeDragVisual(EMPTY_NATIVE_DRAG_VISUAL);
+            void handleNativeDropRef.current(droppedPaths, payload.position);
+          }
+        }),
+      )
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch((err) => {
+        console.warn('[App] Failed to attach Tauri drag-drop listener:', err);
+      });
+
+    return () => {
+      cancelled = true;
+      nativeDragPathsRef.current = [];
+      setNativeDragVisual(EMPTY_NATIVE_DRAG_VISUAL);
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [getPanelBounds]);
+
+  // Full-region HTML5 drag-and-drop handlers for #transcript-panel (covers empty + loaded AudioFileCard)
+  const handleTranscriptPanelDragEnter = (e: ReactDragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
+    e.preventDefault();
+    const relatedPosition = getRelatedTargetPosition(e.currentTarget, e.relatedTarget);
+    html5AudioDragCounterRef.current = stepDragEnterCounter(
+      html5AudioDragCounterRef.current,
+      relatedPosition,
+    );
+    setHtml5AudioDragState('valid');
+  };
+
+  const handleTranscriptPanelDragOver = (e: ReactDragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = audioDropImportingRef.current ? 'none' : 'copy';
+    if (html5AudioDragCounterRef.current === 0) {
+      html5AudioDragCounterRef.current = 1;
+    }
+    if (html5AudioDragState === 'none') {
+      setHtml5AudioDragState('valid');
+    }
+  };
+
+  const handleTranscriptPanelDragLeave = (e: ReactDragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
+    e.preventDefault();
+    const relatedPosition = getRelatedTargetPosition(e.currentTarget, e.relatedTarget);
+    html5AudioDragCounterRef.current = stepDragLeaveCounter(
+      html5AudioDragCounterRef.current,
+      relatedPosition,
+    );
+    if (html5AudioDragCounterRef.current === 0) {
+      setHtml5AudioDragState('none');
+    }
+  };
+
+  const handleTranscriptPanelDropCapture = () => {
+    html5AudioDragCounterRef.current = 0;
+    setHtml5AudioDragState('none');
+  };
+
+  const handleTranscriptPanelDrop = async (e: ReactDragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    html5AudioDragCounterRef.current = 0;
+    setHtml5AudioDragState('none');
+
+    const files = e.dataTransfer.files;
+    if (!files || files.length === 0) return;
+
+    await handleHtml5AudioFileImport(files[0]);
+  };
+
   const handleToggleSwap = () => {
     setIsSwapped((prev) => !prev);
   };
@@ -961,6 +1285,8 @@ export function App() {
   const isTranscribing =
     activeWorkspace.transcriptionState === 'transcribing' ||
     Boolean(activeJob);
+  const effectiveAudioDragState: PanelDragState =
+    nativeDragVisual.audio !== 'none' ? nativeDragVisual.audio : html5AudioDragState;
 
   return (
     <div className="studio-shell flex h-dvh w-full flex-col overflow-hidden">
@@ -1029,6 +1355,7 @@ export function App() {
         style={{ '--split-position': `${splitPercent}%` } as CSSProperties}
       >
         <section
+          ref={questionPanelSectionRef}
           data-testid="panel-document"
           id="question-panel"
           style={{ order: isSwapped ? 1 : 3 }}
@@ -1038,8 +1365,10 @@ export function App() {
           }`}
         >
           <QuestionPanel
+            ref={questionPanelRef}
             sessionId={currentSessionId}
             onDocumentImported={handleDocumentImported}
+            externalDragState={nativeDragVisual.document}
             className="h-full"
           />
         </section>
@@ -1047,16 +1376,60 @@ export function App() {
         <WorkspaceDivider percent={splitPercent} onResize={setSplitPercent} />
 
         <section
+          ref={transcriptPanelSectionRef}
           data-testid="panel-audio-transcript"
           id="transcript-panel"
+          onDragEnter={handleTranscriptPanelDragEnter}
+          onDragOver={handleTranscriptPanelDragOver}
+          onDragLeave={handleTranscriptPanelDragLeave}
+          onDropCapture={handleTranscriptPanelDropCapture}
+          onDrop={handleTranscriptPanelDrop}
           style={{ order: isSwapped ? 3 : 1 }}
           aria-label="Audio and transcript"
-          className={`studio-panel studio-panel--notebook flex-col min-w-0 min-h-0 overflow-hidden ${
+          className={`studio-panel studio-panel--notebook relative flex-col min-w-0 min-h-0 overflow-hidden ${
             mobileTab === 'audio_transcript'
               ? 'flex flex-1'
               : 'hidden md:flex'
           }`}
         >
+          {effectiveAudioDragState !== 'none' && (
+            <div
+              data-testid="audio-drop-overlay"
+              data-drag-state={effectiveAudioDragState}
+              className={`pointer-events-none absolute inset-0 z-40 flex flex-col items-center justify-center p-6 ${
+                effectiveAudioDragState === 'invalid'
+                  ? 'border-2 border-dashed border-[#C93B2B] bg-[#FEF2F2]/95'
+                  : 'border-2 border-dashed border-[var(--accent-primary)] bg-[var(--accent-soft)]/92'
+              }`}
+            >
+              {effectiveAudioDragState === 'invalid' ? (
+                <div className="max-w-xs space-y-2 text-center">
+                  <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[#FECACA] bg-[var(--bg-surface)] text-[#C93B2B] shadow-2xs">
+                    <Ban className="h-5 w-5" strokeWidth={1.75} />
+                  </div>
+                  <p className="text-[15px] font-semibold text-[var(--text-primary)]">
+                    Unsupported or unsafe file
+                  </p>
+                  <p className="text-[13px] text-[#C93B2B]">
+                    Drop an MP3, WAV, M4A, OGG, FLAC, or AAC audio file.
+                  </p>
+                </div>
+              ) : (
+                <div className="max-w-xs space-y-2 text-center">
+                  <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--accent-border)] bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs">
+                    <Upload className="h-5 w-5" strokeWidth={1.75} />
+                  </div>
+                  <p className="text-[15px] font-semibold text-[var(--text-primary)]">
+                    {hasAudio ? 'Drop audio to replace track' : 'Drop audio file to import'}
+                  </p>
+                  <p className="text-[13px] text-[var(--text-secondary)]">
+                    Supports MP3, WAV, M4A, OGG, FLAC and AAC
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Top Audio Workspace */}
           <div className="shrink-0">
             <div className="studio-panel-heading">
@@ -1073,6 +1446,10 @@ export function App() {
                 onAudioImported={handleAudioImported}
                 onRemoveAudio={handleRemoveAudio}
                 onTranscribeClick={isTauri() ? handleStartTranscription : undefined}
+                externalDropError={audioDropError}
+                onDismissExternalDropError={() => setAudioDropError(null)}
+                isExternalImporting={isAudioDropImporting}
+                externalDragging={effectiveAudioDragState === 'valid'}
               />
             </div>
           </div>

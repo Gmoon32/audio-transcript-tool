@@ -18,6 +18,12 @@ pub fn read_audio_metadata<P: AsRef<Path>>(path: P) -> Result<AudioMetadata, Aud
     }
 
     let file_metadata = std::fs::metadata(path_ref).map_err(AudioError::IoError)?;
+    if file_metadata.is_dir() || !file_metadata.is_file() {
+        return Err(AudioError::UnsupportedFormat(format!(
+            "Path '{}' is a directory, not an audio file.",
+            path_ref.display()
+        )));
+    }
     let file_size_bytes = file_metadata.len();
 
     let format = detect_audio_format(path_ref)?;
