@@ -322,6 +322,7 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  data-playback-shortcut
                   onClick={(e) => {
                     e.stopPropagation();
                     onSeek(block.startMs);
@@ -385,10 +386,14 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
                   ref={(el) => registerWordRef(wordBaseIdx, el)}
                   role="button"
                   tabIndex={0}
+                  data-playback-shortcut
                   data-word-state="upcoming"
                   onClick={(e) => {
                     e.stopPropagation();
                     onSeek(block.startMs);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.click();
                   }}
                   className="karaoke-word cursor-pointer px-1 py-0.5 rounded-[3px]"
                 >

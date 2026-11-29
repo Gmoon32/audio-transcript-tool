@@ -266,10 +266,14 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
                     ref={(el) => registerWordRef(flatStartIndex, el)}
                     role="button"
                     tabIndex={0}
+                    data-playback-shortcut
                     data-word-state="upcoming"
                     onClick={(e) => {
                       e.stopPropagation();
                       onSeek(sent.startMs);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.click();
                     }}
                     className="karaoke-word cursor-pointer px-1 py-0.5 rounded-[3px]"
                   >

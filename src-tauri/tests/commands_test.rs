@@ -9,7 +9,7 @@ use ielts_speaking_studio_lib::commands::{
     ImportAudioBytesResponse, ImportAudioResponse, ImportDocumentResponse,
     StartTranscriptionOptions, StartTranscriptionResponse, TimelineBlockPayload, TimelineResponse,
     TimelineWordPayload, TranscriptTranslationResponse, TranscriptionStatusResponse,
-    TranslationResponse, WordAtTimeResponse, TRANSCRIPT_ALIGNMENT_CACHE_VERSION,
+    TranslationResponse, WordAtTimeResponse,
 };
 use ielts_speaking_studio_lib::events::{
     TranscriptionProgressPayload, TranscriptionStateChangedPayload, EVENT_TRANSCRIPTION_PROGRESS,
@@ -1003,7 +1003,7 @@ async fn test_translate_text_inner_live_if_model_present() {
 }
 
 #[tokio::test]
-async fn test_transcript_cache_settings_hash_invalidates_pre_dtw_entries() {
+async fn test_retranscription_bypasses_cache_from_previous_alignment_version() {
     use speaking_core::models::storage::CacheKey;
     use speaking_core::storage::cache::{compute_file_sha256, compute_settings_hash};
 
@@ -1012,12 +1012,12 @@ async fn test_transcript_cache_settings_hash_invalidates_pre_dtw_entries() {
         .expect("AppState should initialize");
 
     let opts: Option<StartTranscriptionOptions> = None;
-    let legacy_hash = compute_settings_hash(&opts).expect("legacy settings hash");
-    let v2_hash = compute_transcription_settings_hash(&opts);
-    assert_eq!(TRANSCRIPT_ALIGNMENT_CACHE_VERSION, "align_v2_dtw");
+    let legacy_hash =
+        compute_settings_hash(&(&opts, "align_v3_spelled_names")).expect("legacy settings hash");
+    let current_hash = compute_transcription_settings_hash(&opts);
     assert_ne!(
-        v2_hash, legacy_hash,
-        "alignment/DTW cache version must invalidate legacy transcript_cache keys"
+        current_hash, legacy_hash,
+        "new name correction must invalidate old transcript cache keys"
     );
 
     let wav_bytes = build_minimal_wav(16_000, 300);
@@ -1044,7 +1044,7 @@ async fn test_transcript_cache_settings_hash_invalidates_pre_dtw_entries() {
     let empty_models_dir = temp_dir.path().join("empty_models");
     fs::create_dir_all(&empty_models_dir).expect("create empty models dir");
 
-    // Pre-DTW cache entry must be bypassed instead of returning stale timestamps
+    // The previous alignment version must be bypassed on re-transcription.
     let miss_resp = start_transcription_with_model_dirs(
         Some(imported.file_path.clone()),
         None,
@@ -1060,18 +1060,17 @@ async fn test_transcript_cache_settings_hash_invalidates_pre_dtw_entries() {
     assert!(!miss_resp.is_cached);
     assert_eq!(miss_resp.status, "Queued");
 
-    // Versioned align_v2_dtw cache entry must hit deterministically
-    let (mut v2_transcript, _, _) = create_sample_transcript(session_id);
-    v2_transcript.audio_hash = audio_hash.clone();
+    let (mut current_transcript, _, _) = create_sample_transcript(session_id);
+    current_transcript.audio_hash = audio_hash.clone();
     state
         .database
-        .save_transcript(&v2_transcript)
-        .expect("save v2 transcript");
+        .save_transcript(&current_transcript)
+        .expect("save current transcript");
     state
         .database
         .cache_transcript_direct(
-            &CacheKey::new(&audio_hash, "base.en", &v2_hash),
-            &v2_transcript,
+            &CacheKey::new(&audio_hash, "base.en", &current_hash),
+            &current_transcript,
         )
         .expect("cache v2 transcript");
 
@@ -1086,10 +1085,10 @@ async fn test_transcript_cache_settings_hash_invalidates_pre_dtw_entries() {
         vec![empty_models_dir],
     )
     .await
-    .expect("v2 cache lookup should succeed");
+    .expect("current cache lookup should succeed");
     assert!(hit_resp.is_cached);
     assert_eq!(hit_resp.status, "Completed");
-    assert_eq!(hit_resp.transcript_id, Some(v2_transcript.id));
+    assert_eq!(hit_resp.transcript_id, Some(current_transcript.id));
 }
 
 #[tokio::test]

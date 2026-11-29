@@ -488,7 +488,6 @@ fn sanitize_audio_file_name(raw_name: &str, bytes: &[u8]) -> Result<(String, Str
             AudioFormat::Ogg => "ogg".to_string(),
             AudioFormat::Flac => "flac".to_string(),
             AudioFormat::Aac => "aac".to_string(),
-            AudioFormat::Ogg => "ogg".to_string(),
             AudioFormat::Unknown => {
                 return Err(CommandError::new(
                     "AUDIO_UNSUPPORTED_FORMAT",
@@ -738,9 +737,8 @@ pub async fn attach_document_to_session_inner(
     .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }
 
-/// Alignment/DTW schema version mixed into `transcript_cache` settings hashes so pre-DTW
-/// cached transcripts are automatically invalidated on re-transcription.
-pub const TRANSCRIPT_ALIGNMENT_CACHE_VERSION: &str = "align_v2_dtw";
+/// Alignment version mixed into cache keys so re-transcription picks up new corrections.
+pub const TRANSCRIPT_ALIGNMENT_CACHE_VERSION: &str = "align_v4_spelling_confirmation";
 
 /// Computes a deterministic transcription settings hash including the alignment/DTW version.
 pub fn compute_transcription_settings_hash(
