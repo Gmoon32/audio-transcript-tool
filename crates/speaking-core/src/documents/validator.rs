@@ -2,6 +2,9 @@
 
 use crate::errors::StorageError;
 use crate::models::documents::DocumentFormat;
+use flate2::read::ZlibDecoder;
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 
 /// Magic bytes constants
@@ -233,21 +236,617 @@ fn is_valid_docx_archive(data: &[u8]) -> bool {
     find_subsequence(data, content_types).is_some() && find_subsequence(data, word_folder).is_some()
 }
 
-/// Estimates PDF page count by searching for `/Count` in `/Pages` or counting `/Type /Page` tokens.
+const MAX_PDF_PAGE_COUNT: usize = 100_000;
+const MAX_OBJSTM_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_OBJSTM_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct PdfPageIndex {
+    latest_root_obj: Option<u64>,
+    latest_catalog_obj: Option<u64>,
+    catalog_pages_ref: HashMap<u64, u64>,
+    pages_nodes: HashMap<u64, (Option<usize>, bool)>,
+    latest_root_pages_obj: Option<u64>,
+    is_page_object: HashMap<u64, bool>,
+    total_objstm_bytes: usize,
+}
+
+/// Estimates PDF page count by resolving `/Catalog` -> `/Pages` `/Count` (including inside
+/// `FlateDecode` `/Type /ObjStm` streams) and deduplicating `/Type /Page` objects across
+/// incremental revisions.
 fn estimate_pdf_page_count(data: &[u8]) -> Option<usize> {
-    // Search for "/Count N" in catalog
+    let mut index = PdfPageIndex::default();
+    scan_pdf_objects(data, &mut index);
+
+    // 1. Prefer the active `/Catalog`'s referenced `/Pages` tree root `/Count`.
+    if let Some(catalog_id) = index.latest_root_obj.or(index.latest_catalog_obj) {
+        if let Some(&pages_id) = index.catalog_pages_ref.get(&catalog_id) {
+            if let Some(&(Some(count), _)) = index.pages_nodes.get(&pages_id) {
+                if count > 0 && count < MAX_PDF_PAGE_COUNT {
+                    return Some(count);
+                }
+            }
+        }
+    }
+
+    // 2. Next, check any root `/Type /Pages` node (one without `/Parent`).
+    if let Some(root_pages_id) = index.latest_root_pages_obj {
+        if let Some(&(Some(count), false)) = index.pages_nodes.get(&root_pages_id) {
+            if count > 0 && count < MAX_PDF_PAGE_COUNT {
+                return Some(count);
+            }
+        }
+    }
+
+    // 3. Fallback: count unique `/Type /Page` object IDs across all revisions.
+    let unique_page_count = index.is_page_object.values().filter(|&&is_page| is_page).count();
+    if unique_page_count > 0 && unique_page_count < MAX_PDF_PAGE_COUNT {
+        return Some(unique_page_count);
+    }
+
+    // 4. Last-resort fallback for minimal synthetic PDFs lacking standard object structure.
     if let Some(count) = search_pdf_count_field(data) {
-        if count > 0 && count < 100_000 {
+        if count > 0 && count < MAX_PDF_PAGE_COUNT {
             return Some(count);
         }
     }
 
-    // Fallback: count occurrences of `/Type /Page` (excluding `/Type /Pages`)
-    let count = count_pdf_page_objects(data);
-    if count > 0 {
-        Some(count)
+    Some(1)
+}
+
+fn scan_pdf_objects(data: &[u8], index: &mut PdfPageIndex) {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        // Skip PDF comments
+        if data[pos] == b'%' {
+            while pos < data.len() && data[pos] != b'\r' && data[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+
+        // Check for `trailer << ... >>` outside indirect objects
+        if starts_with_keyword_at(data, pos, b"trailer") {
+            let after_kw = skip_pdf_ws_and_comments(data, pos + b"trailer".len());
+            if let Some((dict_end, dict_slice)) = parse_pdf_dict_slice(data, after_kw) {
+                record_trailer_dict(dict_slice, index);
+                pos = dict_end;
+                continue;
+            }
+        }
+
+        // Check for `<obj_num> <gen_num> obj`
+        if let Some((obj_num, after_obj_kw)) = parse_indirect_obj_header(data, pos) {
+            let val_pos = skip_pdf_ws_and_comments(data, after_obj_kw);
+            if let Some((dict_end, dict_slice)) = parse_pdf_dict_slice(data, val_pos) {
+                record_pdf_dict(obj_num, dict_slice, index);
+                let after_dict = skip_pdf_ws_and_comments(data, dict_end);
+                if starts_with_keyword_at(data, after_dict, b"stream") {
+                    if let Some((stream_body, after_endstream)) =
+                        extract_pdf_stream_body(data, after_dict, dict_slice)
+                    {
+                        maybe_scan_objstm(dict_slice, stream_body, index);
+                        pos = after_endstream;
+                        continue;
+                    }
+                }
+                pos = dict_end;
+                continue;
+            }
+            pos = after_obj_kw;
+            continue;
+        }
+
+        pos += 1;
+    }
+}
+
+fn starts_with_keyword_at(data: &[u8], pos: usize, kw: &[u8]) -> bool {
+    if pos + kw.len() > data.len() || &data[pos..pos + kw.len()] != kw {
+        return false;
+    }
+    let prev_ok = pos == 0 || is_pdf_delimiter_or_whitespace(data[pos - 1]);
+    let next_ok = pos + kw.len() == data.len() || is_pdf_delimiter_or_whitespace(data[pos + kw.len()]);
+    prev_ok && next_ok
+}
+
+fn parse_indirect_obj_header(data: &[u8], pos: usize) -> Option<(u64, usize)> {
+    if pos >= data.len() || !data[pos].is_ascii_digit() {
+        return None;
+    }
+    if pos > 0 && !is_pdf_delimiter_or_whitespace(data[pos - 1]) {
+        return None;
+    }
+
+    let (obj_num, mut idx) = parse_u64_at(data, pos)?;
+    if idx >= data.len() || !is_pdf_whitespace(data[idx]) {
+        return None;
+    }
+    while idx < data.len() && is_pdf_whitespace(data[idx]) {
+        idx += 1;
+    }
+
+    let (_gen_num, mut idx2) = parse_u64_at(data, idx)?;
+    if idx2 >= data.len() || !is_pdf_whitespace(data[idx2]) {
+        return None;
+    }
+    while idx2 < data.len() && is_pdf_whitespace(data[idx2]) {
+        idx2 += 1;
+    }
+
+    if idx2 + 3 <= data.len()
+        && &data[idx2..idx2 + 3] == b"obj"
+        && (idx2 + 3 == data.len() || is_pdf_delimiter_or_whitespace(data[idx2 + 3]))
+    {
+        Some((obj_num, idx2 + 3))
     } else {
-        Some(1)
+        None
+    }
+}
+
+fn parse_u64_at(data: &[u8], pos: usize) -> Option<(u64, usize)> {
+    let mut idx = pos;
+    if idx >= data.len() || !data[idx].is_ascii_digit() {
+        return None;
+    }
+    let mut val = 0u64;
+    while idx < data.len() && data[idx].is_ascii_digit() {
+        val = val
+            .checked_mul(10)?
+            .checked_add((data[idx] - b'0') as u64)?;
+        idx += 1;
+    }
+    Some((val, idx))
+}
+
+fn skip_pdf_ws_and_comments(data: &[u8], mut pos: usize) -> usize {
+    while pos < data.len() {
+        if is_pdf_whitespace(data[pos]) {
+            pos += 1;
+        } else if data[pos] == b'%' {
+            while pos < data.len() && data[pos] != b'\r' && data[pos] != b'\n' {
+                pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Parses a balanced `<< ... >>` PDF dictionary starting at `pos`, respecting nested dicts and `( ... )` strings.
+fn parse_pdf_dict_slice(data: &[u8], pos: usize) -> Option<(usize, &[u8])> {
+    if pos + 2 > data.len() || &data[pos..pos + 2] != b"<<" {
+        return None;
+    }
+    let mut idx = pos + 2;
+    let mut depth = 1usize;
+
+    while idx < data.len() && depth > 0 {
+        match data[idx] {
+            b'(' => {
+                idx = skip_pdf_literal_string(data, idx);
+            }
+            b'%' => {
+                while idx < data.len() && data[idx] != b'\r' && data[idx] != b'\n' {
+                    idx += 1;
+                }
+            }
+            b'<' if idx + 1 < data.len() && data[idx + 1] == b'<' => {
+                depth += 1;
+                idx += 2;
+            }
+            b'>' if idx + 1 < data.len() && data[idx + 1] == b'>' => {
+                depth -= 1;
+                idx += 2;
+                if depth == 0 {
+                    return Some((idx, &data[pos..idx]));
+                }
+            }
+            _ => idx += 1,
+        }
+    }
+
+    None
+}
+
+fn skip_pdf_literal_string(data: &[u8], mut idx: usize) -> usize {
+    // Assumes data[idx] == b'('
+    idx += 1;
+    let mut paren_depth = 1usize;
+    while idx < data.len() && paren_depth > 0 {
+        match data[idx] {
+            b'\\' => {
+                idx = (idx + 2).min(data.len());
+            }
+            b'(' => {
+                paren_depth += 1;
+                idx += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    idx
+}
+
+fn skip_pdf_array(data: &[u8], mut idx: usize) -> usize {
+    // Assumes data[idx] == b'['
+    idx += 1;
+    let mut depth = 1usize;
+    while idx < data.len() && depth > 0 {
+        match data[idx] {
+            b'(' => idx = skip_pdf_literal_string(data, idx),
+            b'[' => {
+                depth += 1;
+                idx += 1;
+            }
+            b']' => {
+                depth -= 1;
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    idx
+}
+
+fn skip_pdf_hex_string(data: &[u8], mut idx: usize) -> usize {
+    // Assumes data[idx] == b'<' (not `<<`)
+    idx += 1;
+    while idx < data.len() && data[idx] != b'>' {
+        idx += 1;
+    }
+    if idx < data.len() {
+        idx + 1
+    } else {
+        idx
+    }
+}
+
+/// Iterates top-level `(key, raw_value_slice)` pairs inside a `<< ... >>` PDF dictionary.
+fn parse_dict_entries(dict: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut entries = Vec::new();
+    if dict.len() < 4 || &dict[..2] != b"<<" || &dict[dict.len() - 2..] != b">>" {
+        return entries;
+    }
+    let body = &dict[2..dict.len() - 2];
+    let mut idx = 0usize;
+
+    while idx < body.len() {
+        idx = skip_pdf_ws_and_comments(body, idx);
+        if idx >= body.len() {
+            break;
+        }
+        if body[idx] != b'/' {
+            idx += 1;
+            continue;
+        }
+        let key_start = idx + 1;
+        let mut key_end = key_start;
+        while key_end < body.len() && !is_pdf_delimiter_or_whitespace(body[key_end]) {
+            key_end += 1;
+        }
+        let key = &body[key_start..key_end];
+        idx = skip_pdf_ws_and_comments(body, key_end);
+        if idx >= body.len() {
+            break;
+        }
+
+        let val_start = idx;
+        let val_end = match body[idx] {
+            b'<' if idx + 1 < body.len() && body[idx + 1] == b'<' => {
+                parse_pdf_dict_slice(body, idx).map_or(body.len(), |(end, _)| end)
+            }
+            b'<' => skip_pdf_hex_string(body, idx),
+            b'[' => skip_pdf_array(body, idx),
+            b'(' => skip_pdf_literal_string(body, idx),
+            b'/' => {
+                let mut e = idx + 1;
+                while e < body.len() && !is_pdf_delimiter_or_whitespace(body[e]) {
+                    e += 1;
+                }
+                e
+            }
+            _ => {
+                // Scalar value or indirect reference `<obj> <gen> R`
+                let mut e = idx;
+                while e < body.len() && !is_pdf_delimiter_or_whitespace(body[e]) {
+                    e += 1;
+                }
+                // Check if followed by `<gen> R`
+                let p1 = skip_pdf_ws_and_comments(body, e);
+                if let Some((_gen, e2)) = parse_u64_at(body, p1) {
+                    let p2 = skip_pdf_ws_and_comments(body, e2);
+                    if p2 < body.len()
+                        && body[p2] == b'R'
+                        && (p2 + 1 == body.len() || is_pdf_delimiter_or_whitespace(body[p2 + 1]))
+                    {
+                        e = p2 + 1;
+                    }
+                }
+                e
+            }
+        };
+
+        entries.push((key, &body[val_start..val_end]));
+        idx = val_end;
+    }
+
+    entries
+}
+
+fn parse_pdf_name_value(val: &[u8]) -> Option<&[u8]> {
+    if !val.starts_with(b"/") {
+        return None;
+    }
+    let mut end = 1usize;
+    while end < val.len() && !is_pdf_delimiter_or_whitespace(val[end]) {
+        end += 1;
+    }
+    Some(&val[1..end])
+}
+
+fn parse_pdf_direct_uint(val: &[u8]) -> Option<usize> {
+    let (num, end) = parse_u64_at(val, 0)?;
+    if skip_pdf_ws_and_comments(val, end) == val.len() {
+        usize::try_from(num).ok()
+    } else {
+        None
+    }
+}
+
+fn parse_pdf_obj_ref(val: &[u8]) -> Option<u64> {
+    let (obj_num, after_obj) = parse_u64_at(val, 0)?;
+    let gen_start = skip_pdf_ws_and_comments(val, after_obj);
+    if gen_start == after_obj {
+        return None;
+    }
+    let (_gen, after_gen) = parse_u64_at(val, gen_start)?;
+    let r_pos = skip_pdf_ws_and_comments(val, after_gen);
+    if r_pos == after_gen || r_pos >= val.len() || val[r_pos] != b'R' {
+        return None;
+    }
+    if skip_pdf_ws_and_comments(val, r_pos + 1) == val.len() {
+        Some(obj_num)
+    } else {
+        None
+    }
+}
+
+fn record_trailer_dict(dict: &[u8], index: &mut PdfPageIndex) {
+    for (k, v) in parse_dict_entries(dict) {
+        if k == b"Root" {
+            if let Some(root_id) = parse_pdf_obj_ref(v) {
+                index.latest_root_obj = Some(root_id);
+            }
+        }
+    }
+}
+
+fn record_pdf_dict(obj_num: u64, dict: &[u8], index: &mut PdfPageIndex) {
+    let entries = parse_dict_entries(dict);
+    let mut obj_type: Option<&[u8]> = None;
+    let mut root_ref: Option<u64> = None;
+    let mut pages_ref: Option<u64> = None;
+    let mut count_val: Option<usize> = None;
+    let mut has_parent = false;
+
+    for (k, v) in &entries {
+        match *k {
+            b"Type" => obj_type = parse_pdf_name_value(v),
+            b"Root" => root_ref = parse_pdf_obj_ref(v),
+            b"Pages" => pages_ref = parse_pdf_obj_ref(v),
+            b"Count" => count_val = parse_pdf_direct_uint(v),
+            b"Parent" => has_parent = true,
+            _ => {}
+        }
+    }
+
+    if obj_type == Some(b"XRef") {
+        if let Some(root_id) = root_ref {
+            index.latest_root_obj = Some(root_id);
+        }
+    }
+
+    match obj_type {
+        Some(b"Catalog") => {
+            index.latest_catalog_obj = Some(obj_num);
+            if let Some(pid) = pages_ref {
+                index.catalog_pages_ref.insert(obj_num, pid);
+            }
+            index.is_page_object.insert(obj_num, false);
+        }
+        Some(b"Pages") => {
+            index.pages_nodes.insert(obj_num, (count_val, has_parent));
+            if !has_parent {
+                index.latest_root_pages_obj = Some(obj_num);
+            }
+            index.is_page_object.insert(obj_num, false);
+        }
+        Some(b"Page") => {
+            index.is_page_object.insert(obj_num, true);
+        }
+        _ => {
+            index.is_page_object.insert(obj_num, false);
+        }
+    }
+}
+
+fn extract_pdf_stream_body<'a>(
+    data: &'a [u8],
+    stream_kw_pos: usize,
+    dict: &[u8],
+) -> Option<(&'a [u8], usize)> {
+    let mut start = stream_kw_pos + b"stream".len();
+    if start < data.len() && data[start] == b'\r' {
+        start += 1;
+    }
+    if start < data.len() && data[start] == b'\n' {
+        start += 1;
+    }
+
+    // Prefer exact `/Length <int>` jump when available so binary data cannot mimic `endstream`.
+    let declared_len = parse_dict_entries(dict)
+        .into_iter()
+        .find(|(k, _)| *k == b"Length")
+        .and_then(|(_, v)| parse_pdf_direct_uint(v));
+
+    if let Some(len) = declared_len {
+        if let Some(end) = start.checked_add(len) {
+            if end <= data.len() {
+                let mut probe = end;
+                while probe < data.len() && matches!(data[probe], b'\r' | b'\n' | b' ') {
+                    probe += 1;
+                }
+                if starts_with_keyword_at(data, probe, b"endstream") {
+                    return Some((&data[start..end], probe + b"endstream".len()));
+                }
+            }
+        }
+    }
+
+    // Fallback when `/Length` is an indirect reference or slightly off: scan for `endstream`.
+    let marker = b"endstream";
+    let mut search = start;
+    while let Some(rel) = find_subsequence(&data[search..], marker) {
+        let abs = search + rel;
+        if starts_with_keyword_at(data, abs, marker) {
+            let mut end = abs;
+            if end > start && data[end - 1] == b'\n' {
+                end -= 1;
+            }
+            if end > start && data[end - 1] == b'\r' {
+                end -= 1;
+            }
+            return Some((&data[start..end], abs + marker.len()));
+        }
+        search = abs + marker.len();
+    }
+
+    None
+}
+
+fn maybe_scan_objstm(dict: &[u8], stream_body: &[u8], index: &mut PdfPageIndex) {
+    let entries = parse_dict_entries(dict);
+    let mut is_objstm = false;
+    let mut first: Option<usize> = None;
+    let mut count: Option<usize> = None;
+    let mut filter_val: Option<&[u8]> = None;
+    let mut has_decode_parms = false;
+
+    for (k, v) in entries {
+        match k {
+            b"Type" => is_objstm = parse_pdf_name_value(v) == Some(b"ObjStm"),
+            b"First" => first = parse_pdf_direct_uint(v),
+            b"N" => count = parse_pdf_direct_uint(v),
+            b"Filter" => filter_val = Some(v),
+            b"DecodeParms" => has_decode_parms = true,
+            _ => {}
+        }
+    }
+
+    if !is_objstm || has_decode_parms {
+        return;
+    }
+    let (Some(first), Some(n)) = (first, count) else {
+        return;
+    };
+    if n == 0 || n > MAX_PDF_PAGE_COUNT * 4 {
+        return;
+    }
+
+    let is_flate = match filter_val {
+        None => false,
+        Some(v) => {
+            if let Some(name) = parse_pdf_name_value(v) {
+                if name == b"FlateDecode" || name == b"Fl" {
+                    true
+                } else {
+                    return;
+                }
+            } else if v.starts_with(b"[") && v.ends_with(b"]") {
+                let inner = skip_pdf_ws_and_comments(&v[1..v.len() - 1], 0);
+                let inner_slice = &v[1 + inner..v.len() - 1];
+                if let Some(name) = parse_pdf_name_value(inner_slice) {
+                    if name == b"FlateDecode" || name == b"Fl" {
+                        // Ensure single filter inside array
+                        let after = 1 + inner + 1 + name.len();
+                        let rest = skip_pdf_ws_and_comments(v, after);
+                        if rest + 1 != v.len() {
+                            return;
+                        }
+                        true
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+    };
+
+    let decoded_buf: Vec<u8>;
+    let raw: &[u8] = if is_flate {
+        let remaining_budget = MAX_TOTAL_OBJSTM_DECOMPRESSED_BYTES.saturating_sub(index.total_objstm_bytes);
+        let cap = MAX_OBJSTM_DECOMPRESSED_BYTES.min(remaining_budget);
+        if cap == 0 {
+            return;
+        }
+        let mut decoder = ZlibDecoder::new(stream_body).take((cap + 1) as u64);
+        let mut out = Vec::new();
+        if decoder.read_to_end(&mut out).is_err() || out.len() > cap {
+            return;
+        }
+        index.total_objstm_bytes += out.len();
+        decoded_buf = out;
+        &decoded_buf
+    } else {
+        stream_body
+    };
+
+    if first > raw.len() {
+        return;
+    }
+
+    // Parse N `(obj_num, rel_offset)` pairs in header `&raw[..first]`
+    let mut pairs: Vec<(u64, usize)> = Vec::with_capacity(n);
+    let mut hpos = 0usize;
+    let header = &raw[..first];
+    while pairs.len() < n {
+        hpos = skip_pdf_ws_and_comments(header, hpos);
+        let Some((obj_num, after_obj)) = parse_u64_at(header, hpos) else {
+            break;
+        };
+        let off_start = skip_pdf_ws_and_comments(header, after_obj);
+        let Some((rel_off, after_off)) = parse_u64_at(header, off_start) else {
+            break;
+        };
+        if let Ok(off_usize) = usize::try_from(rel_off) {
+            pairs.push((obj_num, off_usize));
+        }
+        hpos = after_off;
+    }
+
+    for i in 0..pairs.len() {
+        let (obj_num, rel_off) = pairs[i];
+        let obj_start = first.saturating_add(rel_off);
+        if obj_start >= raw.len() {
+            continue;
+        }
+        let val_pos = skip_pdf_ws_and_comments(raw, obj_start);
+        if let Some((_end, dict_slice)) = parse_pdf_dict_slice(raw, val_pos) {
+            record_pdf_dict(obj_num, dict_slice, index);
+        } else {
+            // Non-dictionary object overrides any prior definition of `obj_num`
+            index.is_page_object.insert(obj_num, false);
+        }
     }
 }
 
@@ -279,7 +878,7 @@ fn search_pdf_count_field(data: &[u8]) -> Option<usize> {
 
         if !digits.is_empty() {
             if let Ok(num) = digits.parse::<usize>() {
-                if num > 0 && num < 100_000 {
+                if num > 0 && num < MAX_PDF_PAGE_COUNT {
                     return Some(num);
                 }
             }
@@ -287,32 +886,6 @@ fn search_pdf_count_field(data: &[u8]) -> Option<usize> {
     }
 
     None
-}
-
-fn count_pdf_page_objects(data: &[u8]) -> usize {
-    let mut count = 0;
-    let mut offset = 0;
-    let target = b"/Type";
-
-    while let Some(pos) = find_subsequence(&data[offset..], target) {
-        let mut idx = offset + pos + target.len();
-        offset = idx;
-
-        // Skip whitespace
-        while idx < data.len() && is_pdf_whitespace(data[idx]) {
-            idx += 1;
-        }
-
-        if idx + 5 <= data.len() && &data[idx..idx + 5] == b"/Page" {
-            // Check that it's strictly /Page, not /Pages, /PageMode, /PageLayout, etc.
-            // In PDF syntax, name tokens terminate at delimiter or whitespace.
-            if idx + 5 == data.len() || is_pdf_delimiter_or_whitespace(data[idx + 5]) {
-                count += 1;
-            }
-        }
-    }
-
-    count
 }
 
 #[inline]
