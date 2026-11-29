@@ -6,6 +6,7 @@ pub mod monotonic;
 pub mod reconstruction;
 pub mod sentence;
 pub mod spoken_english;
+mod spelled_names;
 
 #[cfg(test)]
 mod tests;
@@ -120,6 +121,8 @@ pub fn align_words_with_options(
 
     // Enforce strictly monotonic timestamp ordering
     enforce_monotonic_alignment(&mut all_words)?;
+
+    spelled_names::correct_spelled_names(&mut all_words);
 
     // Handle natural spoken English (e.g. wanna, gonna)
     let processed_words = process_spoken_english(all_words, options.spoken_english_mode);

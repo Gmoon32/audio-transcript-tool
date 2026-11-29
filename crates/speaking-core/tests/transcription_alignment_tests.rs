@@ -12,6 +12,74 @@ use std::io::Write;
 use tempfile::tempdir;
 
 #[test]
+fn test_spelled_name_renders_the_entire_spelling_with_its_original_time_span() {
+    let transcript = "And your surname? RIDIARD. That's RIDIARD. Y-A-R-D. And now your address.";
+    let result = MockTranscriptionEngine::new(transcript)
+        .transcribe(&[0.0; 16_000], &TranscriptionOptions::default())
+        .unwrap();
+
+    let original = reconstruct_words_from_tokens(&result.segments[0].tokens).unwrap();
+    let words = align_words_from_segments(&result.segments).unwrap();
+    assert_eq!(words[3].punctuated_text.as_deref(), Some("RIDYARD."));
+    assert_eq!(words[5].punctuated_text.as_deref(), Some("R-I-D-Y-A-R-D."));
+    assert_eq!(words[5].start_ms, original[5].start_ms);
+    assert_eq!(words[5].end_ms, original[6].end_ms);
+    assert_eq!(words[6].text, "And");
+    validate_monotonic(&words).unwrap();
+}
+
+#[test]
+fn test_spelled_name_can_recover_a_letter_missing_from_compact_spelling() {
+    let result = MockTranscriptionEngine::new("And your surname? Rydyard, that's RIDY-R-D.")
+        .transcribe(&[0.0; 16_000], &TranscriptionOptions::default())
+        .unwrap();
+
+    let words = align_words_from_segments(&result.segments).unwrap();
+    assert_eq!(words[3].punctuated_text.as_deref(), Some("Ridyard,"));
+    assert_eq!(words[5].punctuated_text.as_deref(), Some("R-I-D-Y-A-R-D."));
+}
+
+#[test]
+fn test_spelled_name_requires_relevant_letter_evidence() {
+    let result = MockTranscriptionEngine::new(
+        "The yard. That's yard. Y-A-R-D. And your surname? Smith. That's Smith. A-B-C-D. +         Your first name? Hendrick. It's spelled H-E-N-D.",
+    )
+    .transcribe(&[0.0; 16_000], &TranscriptionOptions::default())
+    .unwrap();
+
+    let words = align_words_from_segments(&result.segments).unwrap();
+    assert_eq!(words.iter().filter(|word| word.text == "Smith").count(), 2);
+    assert_eq!(words.iter().filter(|word| word.text == "yard").count(), 2);
+    assert!(words.iter().any(|word| word.text == "Hendrick"));
+}
+
+#[test]
+fn test_spelled_names_accept_different_confirmation_styles() {
+    for (line, expected, spelling) in [
+        ("Can I have your name? Macdonald. I spell it M A C D O N A L L.", "Macdonall.", "M-A-C-D-O-N-A-L-L."),
+        ("Your family name? McDonald. It's spelled M-A-C D-O-N-A-L-D.", "MacDonald.", "M-A-C-D-O-N-A-L-D."),
+        ("My surname is Hale. That's spelled h-a-y-l-e.", "Hayle.", "H-A-Y-L-E."),
+        ("Your last name? Miller. That's M, I, double L, A, R.", "Millar.", "M-I-L-L-A-R."),
+        ("Your surname? Lee. It's spelled L-I.", "Li.", "L-I."),
+        ("Your last name? O'Neil. That's spelled O-N-E-A-L.", "O'Neal.", "O-N-E-A-L."),
+        ("Your surname? Marksen. That's spelled M. A. R. K. S. O. N.", "Markson.", "M-A-R-K-S-O-N."),
+        ("Your first name? Catherine. It's spelled K-A-T-H-R-Y-N.", "Kathryn.", "K-A-T-H-R-Y-N."),
+    ] {
+        let result = MockTranscriptionEngine::new(line)
+            .transcribe(&[0.0; 16_000], &TranscriptionOptions::default())
+            .unwrap();
+        let words = align_words_from_segments(&result.segments).unwrap();
+        assert!(
+            words.iter().any(|word| word.punctuated_text.as_deref() == Some(expected)),
+            "expected {expected} in {line}: {:?}",
+            words.iter().map(|word| &word.punctuated_text).collect::<Vec<_>>(),
+        );
+        assert!(words.iter().any(|word| word.punctuated_text.as_deref() == Some(spelling)));
+        validate_monotonic(&words).unwrap();
+    }
+}
+
+#[test]
 fn test_integration_full_transcription_and_alignment_pipeline() {
     // 1. Setup mock engine with natural IELTS spoken test phrase
     let speech_text = "Well, I really wanna study abroad because I'm gonna pursue a master's degree.";

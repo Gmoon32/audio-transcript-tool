@@ -7,7 +7,7 @@
  * directly inside clock.subscribe so AudioPlayer does not re-render per frame.
  */
 
-import React, { memo, useState, useRef, useEffect } from 'react';
+import React, { memo, useState, useRef, useEffect, useCallback } from 'react';
 import {
   Play,
   Pause,
@@ -55,6 +55,7 @@ const AudioTimeReadout: React.FC<AudioTimeReadoutProps> = memo(
         title="Toggle millisecond precision"
         aria-pressed={showMilliseconds}
         className="audio-time"
+        data-playback-shortcut
       >
         {formattedCurrentTime}
         <span className="mx-1 opacity-60">/</span>
@@ -129,12 +130,41 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
     return clock.subscribe(syncScrubberDom);
   }, [clock, durationMs, showMilliseconds]);
 
-  const handlePlayPause = () => {
-    if (playback && hasAudioSource) {
-      playback.togglePlay();
+  const togglePlay = playback?.togglePlay;
+  const handlePlayPause = useCallback(() => {
+    if (togglePlay && hasAudioSource) {
+      void togglePlay();
       onPlayPause?.(!isPlaying);
     }
-  };
+  }, [hasAudioSource, isPlaying, onPlayPause, togglePlay]);
+
+  useEffect(() => {
+    if (!hasAudioSource || !togglePlay) return;
+
+    const handleSpace = (event: KeyboardEvent) => {
+      if (
+        event.key !== ' ' || event.defaultPrevented || event.isComposing ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+      ) {
+        return;
+      }
+
+      const target = event.target;
+      if (target instanceof Element) {
+        if (target.closest('dialog, [role="dialog"]')) return;
+        const control = target.closest(
+          'input, textarea, select, button, a[href], [contenteditable], [role="button"]',
+        );
+        if (control && !control.hasAttribute('data-playback-shortcut')) return;
+      }
+
+      event.preventDefault();
+      if (!event.repeat) handlePlayPause();
+    };
+
+    window.addEventListener('keydown', handleSpace);
+    return () => window.removeEventListener('keydown', handleSpace);
+  }, [hasAudioSource, handlePlayPause, togglePlay]);
 
   const handleScrubChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const newTime = Number(e.target.value);
@@ -222,6 +252,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           disabled={!hasAudioSource}
           title={isPlaying ? 'Pause audio' : 'Play audio'}
           aria-label={isPlaying ? 'Pause audio' : 'Play audio'}
+          aria-keyshortcuts="Space"
           data-playing={isPlaying}
           className="audio-play-button"
         >
@@ -280,6 +311,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
               defaultValue={initialTimeMs}
               disabled={!hasAudioSource}
               onChange={handleScrubChange}
+              data-playback-shortcut
               aria-label="Audio playback scrubber"
               aria-valuetext={formatTime(initialTimeMs, showMilliseconds)}
               className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"

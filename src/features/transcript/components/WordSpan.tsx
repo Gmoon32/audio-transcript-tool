@@ -152,14 +152,15 @@ export const WordSpan: React.FC<WordSpanProps> = memo(({
       ref={handleRef}
       role="button"
       tabIndex={0}
+      data-playback-shortcut
       data-word-state={initialState}
       data-low-confidence={isLowConfidence ? 'true' : undefined}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
+        if (e.key === 'Enter') {
           e.preventDefault();
-          handleClick(e as unknown as React.MouseEvent);
+          e.currentTarget.click();
         }
       }}
       title={`${formatTimeMs(word.startMs, true)} - ${formatTimeMs(word.endMs, true)} | Confidence: ${Math.round(word.confidence * 100)}%${isUserEdited ? ' (User Edited)' : ''}`}
