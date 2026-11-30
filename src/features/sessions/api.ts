@@ -218,6 +218,9 @@ export async function deleteLearningSession(sessionId: string): Promise<void> {
 
 export interface HonestModelStatus extends ModelMemoryStatus {
   runtimeAvailable: boolean;
+  modelsDir: string | null;
+  whisperModelsFound: string[];
+  translationAvailable: boolean;
 }
 
 export async function fetchModelStatus(): Promise<HonestModelStatus> {
@@ -228,6 +231,9 @@ export async function fetchModelStatus(): Promise<HonestModelStatus> {
       whisperModel: null,
       translationModel: null,
       runtimeAvailable: false,
+      modelsDir: null,
+      whisperModelsFound: [],
+      translationAvailable: false,
     };
   }
 
@@ -235,6 +241,8 @@ export async function fetchModelStatus(): Promise<HonestModelStatus> {
     string,
     unknown
   >;
+  const rawWhisperFound = raw?.whisperModelsFound ?? raw?.whisper_models_found;
+  const rawModelsDir = raw?.modelsDir ?? raw?.models_dir;
   return {
     whisperLoaded: Boolean(raw?.whisperLoaded ?? raw?.whisper_loaded ?? false),
     translationLoaded: Boolean(
@@ -245,6 +253,13 @@ export async function fetchModelStatus(): Promise<HonestModelStatus> {
     translationModel:
       (raw?.translationModel ?? raw?.translation_model ?? null) as string | null,
     runtimeAvailable: raw?.runtimeAvailable !== false,
+    modelsDir: typeof rawModelsDir === 'string' && rawModelsDir ? rawModelsDir : null,
+    whisperModelsFound: Array.isArray(rawWhisperFound)
+      ? rawWhisperFound.map(String)
+      : [],
+    translationAvailable: Boolean(
+      raw?.translationAvailable ?? raw?.translation_available ?? false,
+    ),
   };
 }
 

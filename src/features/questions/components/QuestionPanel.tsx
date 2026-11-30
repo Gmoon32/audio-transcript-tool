@@ -348,15 +348,18 @@ export const QuestionPanel = forwardRef<QuestionPanelHandle, QuestionPanelProps>
       if (fmt === 'txt') {
         const text = await readDocumentText(activeDocKey);
         if (seq !== loadSeqRef.current) return;
+        const bytes = new TextEncoder().encode(text);
+        cacheLocalDocContent(activeDocKey, { bytes, text });
         setLoadedContent({
           docId: activeDocKey,
-          bytes: new TextEncoder().encode(text),
+          bytes,
           text,
         });
         setNumPages(1);
       } else {
         const bytes = await readDocumentContent(activeDocKey);
         if (seq !== loadSeqRef.current) return;
+        cacheLocalDocContent(activeDocKey, { bytes });
         setLoadedContent({
           docId: activeDocKey,
           bytes,
@@ -685,6 +688,10 @@ export const QuestionPanel = forwardRef<QuestionPanelHandle, QuestionPanelProps>
 
   // 5. Clean Remove Document Handler (returns cleanly to empty state when last doc removed)
   const handleRemoveDocument = async (docId: string) => {
+    if (docId === activeDocIdRef.current) {
+      // Invalidate any in-flight IPC fetch so a deleted document cannot repopulate LRU cache
+      loadSeqRef.current += 1;
+    }
     try {
       await deleteDocument(docId);
     } catch (err) {

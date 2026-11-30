@@ -233,7 +233,9 @@ const NUMBER_TOKEN_RE =
   /^[£$€¥+-]?\d+(?:[.,:/-]\d+)*(?:st|nd|rd|th)?(?:%|am|pm|a\.m\.|p\.m\.)?$/i;
 
 export function countIeltsTokens(answer: string): { wordCount: number; numberCount: number } {
-  const cleaned = normalizeTextRaw(answer).trim();
+  const cleaned = normalizeTextRaw(answer)
+    .trim()
+    .replace(/(\d)\s+[-–—]\s+(\d)/g, '$1-$2');
   if (!cleaned) return { wordCount: 0, numberCount: 0 };
 
   const rawTokens = cleaned.split(/\s+/);
@@ -697,8 +699,12 @@ function stripLeadingArticle(text: string): string {
 }
 
 function normalizeHyphenSpacing(text: string): string {
-  // Keep a leading minus sign while allowing spellings such as part-time / part time.
-  return text.replace(/(?<=\S)-/g, ' ').replace(/\s+/g, ' ').trim();
+  // Keep a leading minus sign while allowing spellings such as part-time / part time and spaced numeric ranges (3,000 - 4,000).
+  return text
+    .replace(/(?<=\S)\s*[-–—]+\s*(?=\S)/g, ' ')
+    .replace(/(?<=\S)-/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function isPluralMismatch(a: string, b: string): boolean {

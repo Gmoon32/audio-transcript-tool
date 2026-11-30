@@ -39,7 +39,7 @@ const MOBILE_BOUNDS_AUDIO_ACTIVE = {
 };
 
 test('extension allowlists match audio and document backend contracts', () => {
-  assert.deepEqual([...AUDIO_DROP_EXTENSIONS], ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac']);
+  assert.deepEqual([...AUDIO_DROP_EXTENSIONS], ['mp3', 'wav', 'wave', 'm4a', 'ogg', 'flac', 'aac']);
   assert.deepEqual([...DOCUMENT_DROP_EXTENSIONS], ['pdf', 'docx', 'txt', 'text', 'md']);
   for (const ext of ['exe', 'msi', 'bat', 'cmd', 'ps1', 'sh', 'dll', 'zip', 'rar', '7z', 'tar', 'gz', 'iso', 'dmg', 'img']) {
     assert.ok(BLOCKED_DROP_EXTENSIONS.includes(ext), `Expected .${ext} to be blocked`);
@@ -64,7 +64,7 @@ test('extractFileName and extractExtension handle Windows, POSIX, uppercase, Vie
 });
 
 test('classifyDroppedPath classifies audio, document, blocked, and unsupported/folder paths accurately', () => {
-  for (const ext of ['mp3', 'WAV', 'm4a', 'Ogg', 'FLAC', 'aac']) {
+  for (const ext of ['mp3', 'WAV', 'Wave', 'm4a', 'Ogg', 'FLAC', 'aac']) {
     const res = classifyDroppedPath(`C:\\Audio\\sample.${ext}`);
     assert.equal(res.kind, 'audio');
     assert.equal(res.extension, ext.toLowerCase());

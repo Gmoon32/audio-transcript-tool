@@ -3,7 +3,7 @@
  * Kept free of React/Tauri runtime imports so it can be unit-tested directly under Node.
  */
 
-export const AUDIO_DROP_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac'] as const;
+export const AUDIO_DROP_EXTENSIONS = ['mp3', 'wav', 'wave', 'm4a', 'ogg', 'flac', 'aac'] as const;
 
 export const DOCUMENT_DROP_EXTENSIONS = ['pdf', 'docx', 'txt', 'text', 'md'] as const;
 

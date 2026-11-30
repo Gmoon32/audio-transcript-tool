@@ -2165,6 +2165,12 @@ pub struct ModelStatusResponse {
     pub translation_loaded: bool,
     pub whisper_model: Option<String>,
     pub translation_model: Option<String>,
+    #[serde(default)]
+    pub models_dir: String,
+    #[serde(default)]
+    pub whisper_models_found: Vec<String>,
+    #[serde(default)]
+    pub translation_available: bool,
 }
 
 /// Core testable implementation of `translate_text` running CPU-bound inference off the async runtime.
@@ -2394,18 +2400,55 @@ pub async fn unload_transcription_model(
     unload_transcription_model_inner(&state).await
 }
 
-/// 22. `get_model_status`: Returns current RAM status of Whisper and OPUS-MT models.
-#[tauri::command]
-pub async fn get_model_status(
-    state: State<'_, AppState>,
+fn collect_downloaded_whisper_models(search_dirs: &[PathBuf]) -> Vec<String> {
+    let mut found = Vec::new();
+    for dir in search_dirs {
+        let manager = ModelManager::new(dir);
+        for cfg in manager.list_available_models() {
+            if cfg.is_downloaded && Path::new(&cfg.model_path).is_file() {
+                if let Some(name) = Path::new(&cfg.model_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+                {
+                    if !found.contains(&name) {
+                        found.push(name);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Core testable implementation of `get_model_status`.
+pub async fn get_model_status_inner(
+    state: &AppState,
 ) -> Result<ModelStatusResponse, CommandError> {
+    state.refresh_translation_engine_if_needed();
     let status = state.resource_manager.get_memory_status().await;
+    let models_dir = state.app_dir.join("models").to_string_lossy().to_string();
+    let whisper_models_found = collect_downloaded_whisper_models(&state.resolve_model_search_dirs());
+    let translation_available = status.translation_loaded
+        || AppState::has_required_opus_files(&state.translation_engine.current_models_dir());
+
     Ok(ModelStatusResponse {
         whisper_loaded: status.whisper_loaded,
         translation_loaded: status.translation_loaded,
         whisper_model: status.whisper_model,
         translation_model: status.translation_model,
+        models_dir,
+        whisper_models_found,
+        translation_available,
     })
+}
+
+/// 22. `get_model_status`: Returns current RAM status and disk availability of Whisper and OPUS-MT models.
+#[tauri::command]
+pub async fn get_model_status(
+    state: State<'_, AppState>,
+) -> Result<ModelStatusResponse, CommandError> {
+    get_model_status_inner(&state).await
 }
 
 /// 23. `clear_translation_cache`: Clears all cached translations in the SQLite database.

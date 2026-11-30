@@ -136,6 +136,16 @@ describe('checkWordLimit (Official IELTS rules)', () => {
     assert.equal(checkWordLimit('14 May', oneWordOrNumExclusive).reason, 'exclusive_word_or_number');
     assert.equal(checkWordLimit('May', oneWordOrNumExclusive).valid, true);
     assert.equal(checkWordLimit('14', oneWordOrNumExclusive).valid, true);
+
+    const twoWordsAndOrNum: WordLimitRule = {
+      rawText: 'NO MORE THAN TWO WORDS AND/OR A NUMBER',
+      maxWords: 2,
+      allowNumber: true,
+      maxNumbers: 1,
+    };
+    assert.equal(checkWordLimit('3,000 - 4,000', twoWordsAndOrNum).valid, true);
+    assert.equal(checkWordLimit('3,000-4,000', twoWordsAndOrNum).valid, true);
+    assert.equal(checkWordLimit('3389 4261', twoWordsAndOrNum).valid, false);
   });
 });
 
@@ -192,6 +202,14 @@ describe('gradeTest (Official IELTS equivalences, strict rules, near-miss hints 
         .resultsByQuestion[2].status,
       'correct',
     );
+
+    const rangeTest = await analyzeDocument({
+      format: 'txt',
+      text: 'Questions 21-24\nComplete the notes below.\nWrite NO MORE THAN TWO WORDS AND/OR A NUMBER for each answer.\nNumber of words: 24 ________',
+    });
+    const rangeKey = parseAnswerKey('24. 3,000 - 4,000 / 3 - 4,000', rangeTest);
+    assert.equal(gradeTest(rangeTest, rangeKey, { 24: '3,000 - 4,000' }).resultsByQuestion[24].status, 'correct');
+    assert.equal(gradeTest(rangeTest, rangeKey, { 24: '3,000-4,000' }).resultsByQuestion[24].status, 'correct');
   });
 
   it('grades completion ranges in order, honors overrides, and enforces the word limit', async () => {

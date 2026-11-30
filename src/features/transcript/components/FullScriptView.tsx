@@ -7,8 +7,8 @@ import {
 } from '../utils/searchMatches';
 import {
   buildFallbackHighlightRanges,
+  FallbackKaraokeSpan,
   groupSearchMatchesByItem,
-  HighlightedText,
   WordSpan,
   type HighlightRangeInput,
 } from './WordSpan';
@@ -262,23 +262,15 @@ export const FullScriptView: React.FC<FullScriptViewProps> = memo(({
                   ))
                 ) : (
                   /* Missing word timestamps fallback: highlight active sentence cleanly without layout shift */
-                  <span
-                    ref={(el) => registerWordRef(flatStartIndex, el)}
-                    role="button"
-                    tabIndex={0}
-                    data-playback-shortcut
-                    data-word-state="upcoming"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onSeek(sent.startMs);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') e.currentTarget.click();
-                    }}
-                    className="karaoke-word cursor-pointer px-1 py-0.5 rounded-[3px]"
-                  >
-                    <HighlightedText text={sent.text} highlights={sentHighlights?.textRanges} />{' '}
-                  </span>
+                  <FallbackKaraokeSpan
+                    text={sent.text}
+                    startMs={sent.startMs}
+                    spanIndex={flatStartIndex}
+                    registerWordRef={registerWordRef}
+                    onSeek={onSeek}
+                    highlights={sentHighlights?.textRanges}
+                    trailingSpace
+                  />
                 )}
               </span>
             );

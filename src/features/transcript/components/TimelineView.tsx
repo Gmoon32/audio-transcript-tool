@@ -8,8 +8,8 @@ import {
 } from '../utils/searchMatches';
 import {
   buildFallbackHighlightRanges,
+  FallbackKaraokeSpan,
   groupSearchMatchesByItem,
-  HighlightedText,
   WordSpan,
   type HighlightRangeInput,
 } from './WordSpan';
@@ -382,23 +382,14 @@ export const TimelineView: React.FC<TimelineViewProps> = memo(({
                   />
                 ))
               ) : (
-                <span
-                  ref={(el) => registerWordRef(wordBaseIdx, el)}
-                  role="button"
-                  tabIndex={0}
-                  data-playback-shortcut
-                  data-word-state="upcoming"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSeek(block.startMs);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') e.currentTarget.click();
-                  }}
-                  className="karaoke-word cursor-pointer px-1 py-0.5 rounded-[3px]"
-                >
-                  <HighlightedText text={block.text} highlights={blockHighlights?.textRanges} />
-                </span>
+                <FallbackKaraokeSpan
+                  text={block.text}
+                  startMs={block.startMs}
+                  spanIndex={wordBaseIdx}
+                  registerWordRef={registerWordRef}
+                  onSeek={onSeek}
+                  highlights={blockHighlights?.textRanges}
+                />
               )}
             </div>
           </div>

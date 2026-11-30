@@ -18,7 +18,7 @@ permissions:
 jobs:
   frontend:
     name: Frontend, Version Sync & Release Scripts
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -57,7 +57,7 @@ jobs:
       matrix:
         include:
           - label: linux-x86_64
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             ggml_env: x86_64-unix
           - label: windows-x86_64
             os: windows-latest
@@ -72,7 +72,7 @@ jobs:
           toolchain: '1.100.0'
 
       - name: Install Linux native dependencies
-        if: matrix.os == 'ubuntu-22.04'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \

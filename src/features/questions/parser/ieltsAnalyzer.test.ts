@@ -403,3 +403,265 @@ Complete the notes below.
     assert.equal(q2.reconciled, true);
   });
 });
+
+describe('IELTS Structural Analyzer — Issue #6 (ILT-02) regressions', () => {
+  it('filters bare PDF page-number noise without breaking real numbered prompts or table blanks', async () => {
+    const { analyzeExtractedDocument } = await import('./ieltsAnalyzer.ts');
+
+    const parsedPdf = analyzeExtractedDocument({
+      sourceFormat: 'pdf',
+      assets: {},
+      warnings: [],
+      blocks: [
+        { kind: 'paragraph', runs: [{ text: '2' }], text: '2', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'SECTION 1' }], text: 'SECTION 1', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Questions 1 – 7' }], text: 'Questions 1 – 7', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Complete the missing information below. Write ONE WORD ONLY for each answer.' }], text: 'Complete the missing information below. Write ONE WORD ONLY for each answer.', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Section: 1 …………' }], text: 'Section: 1 …………', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Book title: The 2 …………….' }], text: 'Book title: The 2 …………….', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Comments: A free 3 ………….' }], text: 'Comments: A free 3 ………….', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Interests: 4 ……………..' }], text: 'Interests: 4 ……………..', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Section: New 5 ………….' }], text: 'Section: New 5 ………….', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Book title: 6 …………….Cakes' }], text: 'Book title: 6 …………….Cakes', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Book title: 7 ……………. Sports' }], text: 'Book title: 7 ……………. Sports', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: '3' }], text: '3', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Questions 8 – 10' }], text: 'Questions 8 – 10', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Complete the notes below.' }], text: 'Complete the notes below.', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Author: Samuel 8 ………………' }], text: 'Author: Samuel 8 ………………', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Bookshop: The Reading 9 ………………….' }], text: 'Bookshop: The Reading 9 ………………….', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Phone number: 10 ……………..' }], text: 'Phone number: 10 …………….', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: '4' }], text: '4', indentLevel: 0 },
+      ],
+    });
+
+    const g1 = parsedPdf.sections[0].groups[0];
+    let q3BlankCount = 0;
+    for (const cb of g1.contentBlocks) {
+      if (cb.kind === 'paragraph') {
+        q3BlankCount += cb.segments.filter((s) => s.kind === 'blank' && s.questionNumber === 3).length;
+      }
+    }
+    assert.equal(q3BlankCount, 1);
+    assert.deepEqual(parsedPdf.diagnostics.duplicateQuestionNumbers, []);
+    assert.deepEqual(parsedPdf.diagnostics.reconciledQuestionNumbers, []);
+    // Stray bare page number "3" should not remain as visible content inside Questions 1-7
+    const hasStray3 = g1.contentBlocks.some(
+      (cb) =>
+        cb.kind === 'paragraph' &&
+        cb.segments.length === 1 &&
+        cb.segments[0].kind === 'text' &&
+        cb.segments[0].text.trim() === '3',
+    );
+    assert.equal(hasStray3, false);
+
+    // Table completion cells whose sole text is "3" MUST still parse as a blank
+    const tableParsed = analyzeExtractedDocument({
+      sourceFormat: 'pdf',
+      assets: {},
+      warnings: [],
+      blocks: [
+        { kind: 'paragraph', runs: [{ text: 'SECTION 1' }], text: 'SECTION 1', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Questions 1-3' }], text: 'Questions 1-3', indentLevel: 0 },
+        { kind: 'paragraph', runs: [{ text: 'Complete the table below.' }], text: 'Complete the table below.', indentLevel: 0 },
+        {
+          kind: 'table',
+          hasBorders: true,
+          rows: [
+            [
+              { paragraphs: [{ kind: 'paragraph', runs: [{ text: 'A' }], text: 'A', indentLevel: 0 }], text: 'A', colSpan: 1, rowSpan: 1, isHeader: false, imageIds: [] },
+              { paragraphs: [{ kind: 'paragraph', runs: [{ text: '1' }], text: '1', indentLevel: 0 }], text: '1', colSpan: 1, rowSpan: 1, isHeader: false, imageIds: [] },
+            ],
+            [
+              { paragraphs: [{ kind: 'paragraph', runs: [{ text: 'B' }], text: 'B', indentLevel: 0 }], text: 'B', colSpan: 1, rowSpan: 1, isHeader: false, imageIds: [] },
+              { paragraphs: [{ kind: 'paragraph', runs: [{ text: '2' }], text: '2', indentLevel: 0 }], text: '2', colSpan: 1, rowSpan: 1, isHeader: false, imageIds: [] },
+            ],
+            [
+              { paragraphs: [{ kind: 'paragraph', runs: [{ text: 'C' }], text: 'C', indentLevel: 0 }], text: 'C', colSpan: 1, rowSpan: 1, isHeader: false, imageIds: [] },
+              { paragraphs: [{ kind: 'paragraph', runs: [{ text: '3' }], text: '3', indentLevel: 0 }], text: '3', colSpan: 1, rowSpan: 1, isHeader: false, imageIds: [] },
+            ],
+          ],
+        },
+      ],
+    });
+    assert.equal(tableParsed.sections[0].groups[0].type, 'table_completion');
+    assert.deepEqual(tableParsed.diagnostics.reconciledQuestionNumbers, []);
+    assert.equal(tableParsed.sections[0].groups[0].questions.length, 3);
+  });
+
+  it('does not turn bare "3" appearing before Q3 in a completion group into a duplicate blank', async () => {
+    const txt = `
+SECTION 1
+Questions 1 – 7
+Complete the notes below.
+Section: 1 …………
+Book title: The 2 ………….
+3
+Comments: A free 3 ………….
+Interests: 4 ………….
+Section: New 5 ………….
+Book title: 6 …………. Cakes
+Book title: 7 …………. Sports
+`;
+    const parsed = await analyzeDocument({ format: 'txt', text: txt });
+    const g1 = parsed.sections[0].groups[0];
+    let q3BlankCount = 0;
+    for (const cb of g1.contentBlocks) {
+      if (cb.kind === 'paragraph') {
+        q3BlankCount += cb.segments.filter((s) => s.kind === 'blank' && s.questionNumber === 3).length;
+      }
+    }
+    assert.equal(q3BlankCount, 1);
+    assert.deepEqual(parsed.diagnostics.duplicateQuestionNumbers, []);
+    assert.deepEqual(parsed.diagnostics.reconciledQuestionNumbers, []);
+  });
+
+  it('prevents in-question Part N <topic> headings from splitting top-level sections and guarantees unique section IDs/indices', async () => {
+    const txt = `
+SECTION 3
+Questions 21 – 24
+Complete the notes below.
+Write NO MORE THAN TWO WORDS AND/OR A NUMBER for each answer.
+DETAILS OF ASSIGNMENT
+Part 1 Essay
+Title: 'Assess the two main methods of 21 ………… in social science research'
+Number of words: 22 ………….
+Part 2 Small-scale study
+Choose one method.
+Gather data from at least 23 ………… subjects.
+Part 3 Report on study
+Number of words: 24 …………
+Questions 25 and 26
+Choose TWO letters, A – E.
+What TWO disadvantages of the questionnaire do the students discuss?
+A. The data are sometimes invalid.
+B. Too few people may respond.
+C. It is less likely to reveal the unexpected.
+D. It can only be used with literate populations.
+E. There is a delay between distribution and return.
+
+SECTION 4
+Questions 27 – 28
+Complete the notes below.
+Author: 27 …………
+Year: 28 …………
+`;
+    const parsed = await analyzeDocument({ format: 'txt', text: txt });
+    assert.equal(parsed.sections.length, 2);
+    assert.equal(parsed.sections[0].id, 'section-3');
+    assert.equal(parsed.sections[0].index, 3);
+    assert.equal(parsed.sections[0].title, 'SECTION 3');
+    assert.equal(parsed.sections[0].groups.length, 2);
+    assert.equal(parsed.sections[0].groups[0].rangeStart, 21);
+    assert.equal(parsed.sections[0].groups[0].rangeEnd, 24);
+    assert.deepEqual(parsed.diagnostics.reconciledQuestionNumbers, []);
+
+    const g21 = parsed.sections[0].groups[0];
+    const g21Text = g21.contentBlocks
+      .map((cb) =>
+        cb.kind === 'paragraph'
+          ? cb.segments.map((s) => (s.kind === 'text' ? s.text : `[${s.kind === 'blank' ? s.questionNumber : ''}]`)).join('')
+          : cb.kind === 'heading'
+            ? cb.text
+            : '',
+      )
+      .join('\n');
+    assert.match(g21Text, /Part 1 Essay/);
+    assert.match(g21Text, /Part 2 Small-scale study/);
+    assert.match(g21Text, /Part 3 Report on study/);
+
+    // Colon-formatted in-question Part headings inside SECTION 3 also must not split the section
+    const colonParsed = await analyzeDocument({
+      format: 'txt',
+      text: txt.replace('Part 1 Essay', 'Part 1: Essay').replace('Part 2 Small-scale study', 'Part 2: Small-scale study'),
+    });
+    assert.equal(colonParsed.sections.length, 2);
+    assert.equal(colonParsed.sections[0].groups[0].rangeStart, 21);
+    assert.equal(colonParsed.sections[0].groups[0].rangeEnd, 24);
+    assert.deepEqual(colonParsed.diagnostics.reconciledQuestionNumbers, []);
+
+    // Duplicate explicit top-level SECTION headers still produce strictly unique section IDs & indices
+    const combinedTxt = `
+SECTION 1
+Questions 1–2
+Complete the notes below.
+Name: [ 1 ]
+City: [ 2 ]
+
+SECTION 1
+Questions 3–4
+Complete the notes below.
+Code: [ 3 ]
+Date: [ 4 ]
+`;
+    const combined = await analyzeDocument({ format: 'txt', text: combinedTxt });
+    assert.equal(combined.sections.length, 2);
+    assert.equal(new Set(combined.sections.map((s) => s.id)).size, 2);
+    assert.equal(new Set(combined.sections.map((s) => s.index)).size, 2);
+  });
+
+  it('flags genuine duplicate inline blanks in diagnostics.duplicateQuestionNumbers', async () => {
+    const txt = `
+SECTION 1
+Questions 1–2
+Complete the notes below.
+First: [ 1 ] and again [ 1 ]
+Second: [ 2 ]
+`;
+    const parsed = await analyzeDocument({ format: 'txt', text: txt });
+    assert.deepEqual(parsed.diagnostics.duplicateQuestionNumbers, [1]);
+  });
+
+  it('parses real extra-time-question-paper.pdf with 4 unique sections, Q1-40, and zero duplicate Q3 blanks', async (t) => {
+    const pdfPath =
+      'C:\\Users\\Admin\\.gemini\\antigravity-cli\\brain\\99f37c87-8d99-40b6-9c8a-1f56b0269f9f\\scratch\\ielts-listening-test\\extra-time-question-paper.pdf';
+    if (!existsSync(pdfPath)) {
+      t.skip('extra-time-question-paper.pdf fixture not available');
+      return;
+    }
+
+    const bytes = new Uint8Array(readFileSync(pdfPath));
+    const parsed = await analyzeDocument({
+      documentId: 'extra-time-pdf',
+      fileHash: 'hash-extra-time',
+      filename: 'extra-time-question-paper.pdf',
+      format: 'pdf',
+      bytes,
+    });
+
+    assert.equal(parsed.sections.length, 4);
+    assert.deepEqual(
+      parsed.sections.map((s) => s.id),
+      ['section-1', 'section-2', 'section-3', 'section-4'],
+    );
+    assert.deepEqual(
+      parsed.sections.map((s) => s.index),
+      [1, 2, 3, 4],
+    );
+    assert.equal(parsed.diagnostics.totalDetectedQuestions, 40);
+    assert.deepEqual(parsed.diagnostics.duplicateQuestionNumbers, []);
+    for (const qNum of [21, 22, 23, 24]) {
+      assert.equal(
+        parsed.diagnostics.reconciledQuestionNumbers.includes(qNum),
+        false,
+        `Q${qNum} should be parsed inline inside SECTION 3 rather than reconciled`,
+      );
+    }
+
+    // Count blank segments for Q3 across the entire AST
+    let q3BlankCount = 0;
+    for (const sec of parsed.sections) {
+      for (const grp of sec.groups) {
+        for (const cb of grp.contentBlocks) {
+          if (cb.kind === 'paragraph') {
+            q3BlankCount += cb.segments.filter((s) => s.kind === 'blank' && s.questionNumber === 3).length;
+          } else if (cb.kind === 'list') {
+            for (const li of cb.items) {
+              q3BlankCount += li.segments.filter((s) => s.kind === 'blank' && s.questionNumber === 3).length;
+            }
+          }
+        }
+      }
+    }
+    assert.equal(q3BlankCount, 1);
+  });
+});

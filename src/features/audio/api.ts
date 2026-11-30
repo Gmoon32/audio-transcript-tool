@@ -41,7 +41,7 @@ interface ImportAudioIpcResponse {
   file_path?: string;
 }
 
-export const ALLOWED_AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac'];
+export const ALLOWED_AUDIO_EXTENSIONS = ['mp3', 'wav', 'wave', 'm4a', 'ogg', 'flac', 'aac'];
 
 /**
  * Checks whether the given filename ends with a supported audio extension.

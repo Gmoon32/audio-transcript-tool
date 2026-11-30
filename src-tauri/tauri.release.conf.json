@@ -1,7 +1,7 @@
 {
   "plugins": {
     "updater": {
-      "pubkey": "REPLACE_WITH_MINISIGN_PUBKEY_BEFORE_RELEASE",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVEQzRFNkUwODZBN0JEODEKUldTQnZhZUc0T2JFN1pNMGhtdTcxMVUvYTA5ampmMlRLMkl6ZE5FSnRsTjBlSU9mbDYzeHpUdXYK",
       "endpoints": [
         "https://github.com/Gmoon32/audio-transcript-tool/releases/latest/download/latest.json"
       ],

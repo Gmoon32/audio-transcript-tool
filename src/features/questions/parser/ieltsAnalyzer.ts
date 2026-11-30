@@ -32,7 +32,9 @@ import type {
 // ---------------------------------------------------------------------------
 
 const SECTION_HEADER_RE =
-  /^(?:PART|SECTION)\s*([1-4]|ONE|TWO|THREE|FOUR)\b(?:\s*[:\-–—.]?\s*(.*))?$/i;
+  /^(PART|SECTION)\s*([1-4]|ONE|TWO|THREE|FOUR)\b(?:\s*([:\-–—.])\s*(.*)|\s+(.*))?$/i;
+
+const BARE_PAGE_NUMBER_RE = /^(?:[-–—]\s*)?(\d{1,3})(?:\s*[-–—])?$/;
 
 const GROUP_RANGE_HEADER_RE =
   /^(?:Questions?|Câu)\s+(\d{1,2})\s*(?:[-–—~]|to|and|&|,)\s*(\d{1,2})\b(?:\s*[:.\-–—])?\s*$/i;
@@ -44,6 +46,7 @@ const NOISE_LINE_PATTERNS: RegExp[] = [
   /^\+\s*\d+$/,
   /^Page\s+\d+(?:\s+of\s+\d+)?$/i,
   /^TURN\s+OVER\.?$/i,
+  /^BLANK\s+PAGE\.?$/i,
   /^©\s*(?:British\s+Council|Cambridge|UCLES|IDP)/i,
   /^(?:https?:\/\/|www\.)\S+$/i,
 ];
@@ -326,6 +329,7 @@ function parseRunsWithBlanks(
   rangeEnd: number,
   usedQuestions: Set<number>,
   allowUnnumberedFallback = false,
+  allowSoloNumberBlank = true,
 ): SegmentParseResult {
   // Flatten into styled character ranges so blanks split cleanly even when formatted across run boundaries
   interface FlatChunk {
@@ -402,11 +406,11 @@ function parseRunsWithBlanks(
   }
 
   // Pattern 4: Entire cell/line is solely a number like `11` or `11.`
-  if (matches.length === 0) {
+  if (allowSoloNumberBlank && matches.length === 0) {
     const solo = fullText.trim().match(/^(\d{1,2})\.?$/);
     if (solo) {
       const qNum = Number(solo[1]);
-      if (isNumberInRange(qNum, rangeStart, rangeEnd)) {
+      if (isNumberInRange(qNum, rangeStart, rangeEnd) && !usedQuestions.has(qNum)) {
         const idx = fullText.indexOf(solo[0]);
         tryAdd(idx, idx + solo[0].length, qNum);
       }
@@ -1204,7 +1208,7 @@ function buildContentBlocksFromIR(
     let segments: InlineSegment[];
     let hasBlank = false;
     if (parseBlanks && !isExample && !isCaption) {
-      const res = parseRunsWithBlanks(block.runs, rangeStart, rangeEnd, usedQuestions, false);
+      const res = parseRunsWithBlanks(block.runs, rangeStart, rangeEnd, usedQuestions, false, false);
       segments = res.segments;
       hasBlank = res.blanks.length > 0;
       allBlanks.push(...res.blanks);
@@ -1868,15 +1872,249 @@ function detectAllQuestionNumbersInBlocks(blocks: DocBlock[]): number[] {
   return Array.from(found).sort((a, b) => a - b);
 }
 
+const EXPLICIT_QUESTION_REF_RE =
+  /\[\s*(\d{1,2})\s*\]|【\s*(\d{1,2})\s*】|\(\s*(\d{1,2})\s*\)\s*[._…_-]{2,}|(?<!\d)(\d{1,2})[.)]?\s*(?:_{3,}|\.{3,}|…{2,}|—{2,}|–{2,}|-{3,})|^(\d{1,2})(?:[.):\-–]|\s+)\s*\S/gm;
+
+function isNestedGroupRange(
+  hdr: { rangeStart: number; rangeEnd: number },
+  parent: { rangeStart: number; rangeEnd: number } | null,
+): boolean {
+  return (
+    parent !== null &&
+    hdr.rangeStart >= parent.rangeStart &&
+    hdr.rangeEnd <= parent.rangeEnd &&
+    (hdr.rangeStart > parent.rangeStart || hdr.rangeEnd < parent.rangeEnd)
+  );
+}
+
+function collectExplicitQuestionNumbersInBlock(block: DocBlock, out: Set<number>): void {
+  const scanText = (text: string) => {
+    EXPLICIT_QUESTION_REF_RE.lastIndex = 0;
+    for (const m of text.matchAll(EXPLICIT_QUESTION_REF_RE)) {
+      const n = Number(m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5]);
+      if (n >= 1 && n <= 60) out.add(n);
+    }
+  };
+  if (block.kind === 'paragraph') {
+    scanText(block.text);
+    if (block.isListItem && block.listOrdered && block.listMarker) {
+      const lm = block.listMarker.match(/^(\d{1,2})[.):]?$/);
+      if (lm) {
+        const n = Number(lm[1]);
+        if (n >= 1 && n <= 60) out.add(n);
+      }
+    }
+  } else if (block.kind === 'table') {
+    for (const row of block.rows) {
+      for (const c of row) scanText(c.text);
+    }
+  }
+}
+
+function blockContainsQuestionInRange(
+  block: DocBlock,
+  rangeStart: number,
+  rangeEnd: number,
+): boolean {
+  const found = new Set<number>();
+  collectExplicitQuestionNumbersInBlock(block, found);
+  for (const n of found) {
+    if (n >= rangeStart && n <= rangeEnd) return true;
+  }
+  return false;
+}
+
+function findBarePageNoiseIndices(
+  blocks: DocBlock[],
+  sourceFormat: ExtractedDocument['sourceFormat'],
+): Set<number> {
+  const noiseIndices = new Set<number>();
+
+  interface Candidate {
+    idx: number;
+    num: number;
+    groupRange: { rangeStart: number; rangeEnd: number } | null;
+  }
+
+  const candidates: Candidate[] = [];
+  const explicitQuestionNums = new Set<number>();
+  let currentGroupRange: { rangeStart: number; rangeEnd: number } | null = null;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.kind === 'paragraph') {
+      const trimmed = b.text.trim();
+      const hdr = parseGroupHeader(trimmed);
+      if (hdr) {
+        if (!isNestedGroupRange(hdr, currentGroupRange)) {
+          currentGroupRange = hdr;
+        }
+        continue;
+      }
+      if (/^(?:PART|SECTION)\s*(?:[1-4]|ONE|TWO|THREE|FOUR)\s*$/i.test(trimmed)) {
+        currentGroupRange = null;
+        continue;
+      }
+      if (!b.isListItem && !b.boxed && !isNoiseParagraph(b)) {
+        const m = trimmed.match(BARE_PAGE_NUMBER_RE);
+        if (m) {
+          const num = Number(m[1]);
+          if (num >= 1 && num <= 200) {
+            if (/^[-–—]|[-–—]$/.test(trimmed)) {
+              noiseIndices.add(i);
+              continue;
+            }
+            if (sourceFormat === 'pdf') {
+              candidates.push({ idx: i, num, groupRange: currentGroupRange });
+              continue;
+            }
+          }
+        }
+      }
+    }
+    collectExplicitQuestionNumbersInBlock(b, explicitQuestionNums);
+  }
+
+  if (candidates.length === 0) return noiseIndices;
+
+  const isBoundaryBlock = (b: DocBlock | undefined): boolean => {
+    if (!b || b.kind !== 'paragraph') return false;
+    const t = b.text.trim();
+    return (
+      isNoiseParagraph(b) ||
+      SECTION_HEADER_RE.test(t) ||
+      parseGroupHeader(t) !== null
+    );
+  };
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    const inGroupRange =
+      c.groupRange !== null &&
+      c.num >= c.groupRange.rangeStart &&
+      c.num <= c.groupRange.rangeEnd;
+    if (inGroupRange && !explicitQuestionNums.has(c.num)) continue;
+
+    const prev = i > 0 ? candidates[i - 1] : null;
+    const next = i + 1 < candidates.length ? candidates[i + 1] : null;
+    const inPageSequence =
+      (prev !== null && prev.num + 1 === c.num && c.idx - prev.idx >= 2) ||
+      (next !== null && c.num + 1 === next.num && next.idx - c.idx >= 2);
+    const atBoundary =
+      isBoundaryBlock(blocks[c.idx - 1]) || isBoundaryBlock(blocks[c.idx + 1]);
+    const alreadyDetectedQuestion = inGroupRange && explicitQuestionNums.has(c.num);
+
+    if (inPageSequence || atBoundary || alreadyDetectedQuestion) {
+      noiseIndices.add(c.idx);
+    }
+  }
+
+  return noiseIndices;
+}
+
+function parseTopLevelSectionCandidate(
+  blocks: DocBlock[],
+  blockIdx: number,
+  currentSection: RawSection | null,
+  activeGroup: { rangeStart: number; rangeEnd: number } | null,
+): { index: number; title: string; subtitle?: string } | null {
+  const block = blocks[blockIdx];
+  if (block.kind !== 'paragraph' || block.text.length > 90) return null;
+  const trimmed = block.text.trim();
+  const secMatch = trimmed.match(SECTION_HEADER_RE);
+  if (!secMatch) return null;
+
+  const keyword = secMatch[1];
+  const numToken = secMatch[2];
+  const sep = secMatch[3];
+  const rest = (secMatch[4] ?? secMatch[5] ?? '').trim();
+  const idx = parseSectionNumber(numToken);
+
+  // Mixed-case `Part N <topic>` without separator punctuation (e.g. `Part 1 Essay`, `Part 2 Small-scale study`)
+  // is an in-question topic subheading unless it introduces Questions/Listening/Reading.
+  if (
+    rest.length > 0 &&
+    !sep &&
+    keyword !== keyword.toUpperCase() &&
+    !/^(?:Questions?|Listening|Reading)\b/i.test(rest)
+  ) {
+    return null;
+  }
+
+  if (currentSection !== null && rest.length > 0) {
+    if (idx <= currentSection.index) {
+      return null;
+    }
+    if (activeGroup !== null) {
+      for (let j = blockIdx + 1; j < blocks.length; j++) {
+        const upcoming = blocks[j];
+        if (upcoming.kind === 'paragraph') {
+          const upTrim = upcoming.text.trim();
+          if (parseGroupHeader(upTrim)) break;
+          if (/^(?:PART|SECTION)\s*(?:[1-4]|ONE|TWO|THREE|FOUR)\s*$/i.test(upTrim)) break;
+        }
+        if (blockContainsQuestionInRange(upcoming, activeGroup.rangeStart, activeGroup.rangeEnd)) {
+          return null;
+        }
+      }
+    }
+  }
+
+  return {
+    index: idx,
+    title: `${keyword.toUpperCase()} ${numToken.toUpperCase()}`,
+    subtitle: rest || undefined,
+  };
+}
+
+function countInlineBlanksInBlocks(contentBlocks: ContentBlock[]): Map<number, number> {
+  const counts = new Map<number, number>();
+  const recordSegments = (segments: InlineSegment[]) => {
+    for (const seg of segments) {
+      if (seg.kind === 'blank') {
+        counts.set(seg.questionNumber, (counts.get(seg.questionNumber) ?? 0) + 1);
+      }
+    }
+  };
+  for (const cb of contentBlocks) {
+    if (cb.kind === 'paragraph') {
+      recordSegments(cb.segments);
+    } else if (cb.kind === 'list') {
+      for (const item of cb.items) recordSegments(item.segments);
+    } else if (cb.kind === 'table') {
+      for (const row of cb.rows) {
+        for (const cell of row) {
+          if (cell.paragraphs && cell.paragraphs.length > 0) {
+            for (const pSegs of cell.paragraphs) recordSegments(pSegs);
+          } else {
+            recordSegments(cell.segments);
+          }
+        }
+      }
+    } else if (cb.kind === 'flowchart') {
+      for (const step of cb.steps) recordSegments(step.segments);
+    }
+  }
+  return counts;
+}
+
 export function analyzeExtractedDocument(
   extracted: ExtractedDocument,
   meta: { documentId?: string; fileHash?: string; filename?: string } = {},
 ): ParsedTest {
   const strippedNoiseLines: string[] = [];
   const filteredBlocks: DocBlock[] = [];
+  const barePageNoiseIndices = findBarePageNoiseIndices(
+    extracted.blocks,
+    extracted.sourceFormat,
+  );
 
-  for (const b of extracted.blocks) {
-    if (b.kind === 'paragraph' && isNoiseParagraph(b)) {
+  for (let i = 0; i < extracted.blocks.length; i++) {
+    const b = extracted.blocks[i];
+    if (
+      b.kind === 'paragraph' &&
+      (isNoiseParagraph(b) || barePageNoiseIndices.has(i))
+    ) {
       if (b.text.trim()) strippedNoiseLines.push(b.text.trim());
       continue;
     }
@@ -1887,21 +2125,31 @@ export function analyzeExtractedDocument(
   const rawPreamble: DocBlock[] = [];
   const rawSections: RawSection[] = [];
   let currentSection: RawSection | null = null;
+  let activeGroup: { rangeStart: number; rangeEnd: number } | null = null;
 
-  for (const block of filteredBlocks) {
-    if (block.kind === 'paragraph' && block.text.length <= 90) {
-      const secMatch = block.text.trim().match(SECTION_HEADER_RE);
-      if (secMatch) {
-        const idx = parseSectionNumber(secMatch[1]);
-        const rest = secMatch[2]?.trim();
-        currentSection = {
-          index: idx,
-          title: block.text.trim().replace(/\s*[:\-–—]\s*.*$/, '').trim(),
-          subtitle: rest || undefined,
-          blocks: [],
-        };
-        rawSections.push(currentSection);
-        continue;
+  for (let i = 0; i < filteredBlocks.length; i++) {
+    const block = filteredBlocks[i];
+    const sectionCand = parseTopLevelSectionCandidate(
+      filteredBlocks,
+      i,
+      currentSection,
+      activeGroup,
+    );
+    if (sectionCand) {
+      currentSection = {
+        index: sectionCand.index,
+        title: sectionCand.title,
+        subtitle: sectionCand.subtitle,
+        blocks: [],
+      };
+      rawSections.push(currentSection);
+      activeGroup = null;
+      continue;
+    }
+    if (block.kind === 'paragraph' && block.text.length <= 80) {
+      const hdr = parseGroupHeader(block.text);
+      if (hdr && !isNestedGroupRange(hdr, activeGroup)) {
+        activeGroup = hdr;
       }
     }
     if (currentSection) {
@@ -1937,6 +2185,8 @@ export function analyzeExtractedDocument(
 
   // Stage B.2 — Within each section, split into RawGroups
   const finalSections: TestSection[] = [];
+  const usedSectionIndices = new Set<number>();
+  const usedSectionIds = new Set<string>();
   let globalGroupCounter = 0;
 
   for (const rawSec of rawSections) {
@@ -1949,13 +2199,7 @@ export function analyzeExtractedDocument(
         const hdr = parseGroupHeader(block.text);
         if (hdr) {
           // Check whether this is an inner sub-header (e.g. `Questions 21 and 22` inside `Questions 21-24`)
-          const isNestedSubRange =
-            currentGroup !== null &&
-            hdr.rangeStart >= currentGroup.rangeStart &&
-            hdr.rangeEnd <= currentGroup.rangeEnd &&
-            (hdr.rangeStart > currentGroup.rangeStart || hdr.rangeEnd < currentGroup.rangeEnd);
-
-          if (isNestedSubRange && currentGroup) {
+          if (isNestedGroupRange(hdr, currentGroup) && currentGroup) {
             currentGroup.blocks.push(block);
             continue;
           }
@@ -2016,9 +2260,22 @@ export function analyzeExtractedDocument(
       analyzeQuestionGroup(rg, globalGroupCounter++),
     );
 
+    let uniqueIndex = rawSec.index;
+    while (usedSectionIndices.has(uniqueIndex)) {
+      uniqueIndex += 1;
+    }
+    usedSectionIndices.add(uniqueIndex);
+
+    let uniqueId = `section-${uniqueIndex}`;
+    let idSuffix = 2;
+    while (usedSectionIds.has(uniqueId)) {
+      uniqueId = `section-${uniqueIndex}-${idSuffix++}`;
+    }
+    usedSectionIds.add(uniqueId);
+
     finalSections.push({
-      id: `section-${rawSec.index}`,
-      index: rawSec.index,
+      id: uniqueId,
+      index: uniqueIndex,
       title: rawSec.title,
       subtitle,
       preambleBlocks: sectionPreambleBlocks,
@@ -2066,13 +2323,26 @@ export function analyzeExtractedDocument(
       for (let q = grp.rangeStart; q <= grp.rangeEnd; q++) {
         expectedSet.add(q);
       }
+      const groupItemCounts = new Map<number, number>();
       for (const item of grp.questions) {
         for (const num of item.questionNumbers) {
-          seenCounts.set(num, (seenCounts.get(num) ?? 0) + 1);
+          groupItemCounts.set(num, (groupItemCounts.get(num) ?? 0) + 1);
           if (item.reconciled) {
             reconciledNumbers.push(num);
           }
         }
+      }
+      const inlineBlankCounts = countInlineBlanksInBlocks(grp.contentBlocks);
+      const groupNums = new Set<number>([
+        ...groupItemCounts.keys(),
+        ...inlineBlankCounts.keys(),
+      ]);
+      for (const num of groupNums) {
+        const count = Math.max(
+          groupItemCounts.get(num) ?? 0,
+          inlineBlankCounts.get(num) ?? 0,
+        );
+        seenCounts.set(num, (seenCounts.get(num) ?? 0) + count);
       }
       for (const w of grp.warnings) {
         allWarnings.push(w);
