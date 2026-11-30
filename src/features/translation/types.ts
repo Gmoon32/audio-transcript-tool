@@ -64,4 +64,7 @@ export interface ModelMemoryStatus {
   whisperModel?: string | null;
   translationModel?: string | null;
   runtimeAvailable?: boolean;
+  modelsDir?: string | null;
+  whisperModelsFound?: string[];
+  translationAvailable?: boolean;
 }

@@ -1,228 +1,120 @@
-# IELTS Speaking Studio 🎙️
+# IELTS Listening Studio
 
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2.0-blue.svg?logo=tauri)](https://tauri.app/)
-[![Rust](https://img.shields.io/badge/Rust-2021_Edition-orange.svg?logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.100.0-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB.svg?logo=react)](https://react.dev/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue.svg?logo=typescript)](https://www.typescriptlang.org/)
-[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4-38B2AC.svg?logo=tailwind-css)](https://tailwindcss.com/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-6.0-blue.svg?logo=typescript)](https://www.typescriptlang.org/)
 [![SQLite](https://img.shields.io/badge/SQLite-Local_Storage-003B57.svg?logo=sqlite)](https://www.sqlite.org/)
-[![Whisper.cpp](https://img.shields.io/badge/Whisper.cpp-Embedded_ASR-green.svg)](https://github.com/ggerganov/whisper.cpp)
+[![Whisper.cpp](https://img.shields.io/badge/Whisper.cpp-Offline_ASR-green.svg)](https://github.com/ggerganov/whisper.cpp)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-lightgrey.svg)](LICENSE)
 
-**IELTS Speaking Studio** is a high-performance, privacy-first desktop application designed for IELTS candidates, language learners, and examiners. It combines native local AI speech recognition, word-level monotonic alignment, dual-view interactive transcripts, and a split-screen document study suite with PDF/DOCX viewing and visual annotations.
+**IELTS Listening Studio** is a privacy-first, offline-capable desktop & Android study workspace built for IELTS Listening practice. It combines local `whisper.cpp` speech recognition, monotonic word-level audio alignment, 60fps karaoke transcripts, offline English–Vietnamese translation (Marian OPUS-MT INT8), and a split-screen Question Paper & interactive Answer View with automatic IELTS band scoring.
 
 ---
 
 ## 🌟 Key Features
 
-### 🎙️ Native Audio Engine
-- **Universal Format Support**: Decode WAV, MP3, M4A, AAC, FLAC, and OGG natively using [`symphonia`](https://github.com/pdeljanov/Symphonia).
-- **Studio-Grade Resampling**: Automatic channel downmixing and high-fidelity resampling to 16 kHz mono using [`rubato`](https://github.com/HEnquist/rubato).
-- **Accurate Timing & Duration**: Precise sample-accurate duration detection and metadata inspection.
+### 🎙️ Native Audio & Playback Controls
+- **Universal Audio Import**: Native file picker and drag-and-drop for `.mp3`, `.wav`, `.wave`, `.m4a`, `.aac`, `.flac`, and `.ogg` via [`symphonia`](https://github.com/pdeljanov/Symphonia) and 16 kHz mono resampling via [`rubato`](https://github.com/HEnquist/rubato).
+- **Precision Study Player**: Play/Pause (`Space` shortcut, automatically suppressed inside inputs/modals), `-5s` / `+5s` skip, timeline scrubbing with timestamp hover preview, playback speed (`0.75x`, `1.0x`, `1.25x`, `1.5x`), mute/volume controls, and `MM:SS` / `MM:SS.mmm` display.
 
-### 🤖 100% Offline AI Transcription
-- **Embedded Whisper ASR**: Powered by [`whisper.cpp`](https://github.com/ggerganov/whisper.cpp) via [`whisper-rs-sys`](crates/whisper-rs-sys) for low-latency, private speech-to-text.
-- **Zero Cloud Dependence**: All audio processing and speech recognition runs locally on your machine—no audio data is ever transmitted over the network.
-- **Background Worker Queue**: Asynchronous job scheduler with cooperative cancellation and real-time progress events.
+### 🤖 100% Offline AI Transcription & Alignment
+- **Embedded Whisper ASR**: Runs locally on CPU via `whisper.cpp` (`whisper-rs`) with silence-aware parallel chunking, cooperative cancellation, live progress updates, and SQLite alignment caching.
+- **Word-Level Monotonic Alignment**: Guarantees non-decreasing word bounds, preserves spoken English contractions, and reconciles spelled-out names and digits (e.g. `M-E-H-T-A`).
+- **Dual Transcript Views & Karaoke**:
+  - **Full Script View**: Paragraph flow with 60fps DOM-driven karaoke highlights, dead-zoned auto-scroll (2.8s manual scroll cooldown), and click-to-seek.
+  - **Timeline View**: Timestamped speech blocks with silence/pause indicators (`Natural breath`, `Hesitation`, `Extended pause`).
+  - **Search & Export**: Instant phrase highlighting (`Enter` / `Shift+Enter` / `Esc`) and export to `.txt`, `.srt`, `.vtt`, and `.json`.
 
-### ⏱️ Monotonic Word Alignment & Dual-View Transcripts
-- **Strict Monotonic Validation**: Mathematical reconciliation guarantees timestamps never run backwards.
-- **Spoken English Handling**: Preserves hesitations, filler words (*um, uh*), and common conversational contractions.
-- **Dual Presentation Modes**:
-  - **Full Script View**: Natural reading layout with sentence-by-sentence formatting and click-to-seek audio playback.
-  - **Timeline View**: Segmented view displaying exact timestamp bounds, silence gaps, and pause analysis.
-- **Multi-Format Export**: Export your practice sessions to `.txt`, `.srt`, `.vtt`, `.json`, and `.csv`.
+### 🌐 Offline English–Vietnamese Translation (OPUS-MT)
+- **Word, Phrase & Block Lookup**: Right-click a word, drag-select a phrase to open the floating **Translate** chip, or translate a Timeline segment via local quantized ONNX (`ort`).
+- **SQLite Cache & Idiom Lexicon**: Caches valid translations locally with latency badge, cache bypass (**Retry**), copy button, and IELTS idiom hints.
 
-### 📑 Document Studio & Question Annotations
-- **Split-Screen Studio**: Practice speaking while viewing IELTS cue cards, questions, or test materials side-by-side.
-- **Multi-Format Reading**:
-  - **PDF Documents**: High-resolution vector rendering powered by PDF.js with page navigation, zoom, and fit-width controls.
-  - **Word DOCX**: Native document preview and formatting via `docx-preview`.
-  - **Text & Markdown**: Clean plain text and markdown viewing with search and quick editing.
-- **Visual PDF Annotations**: Non-destructive drawing layer (pen and highlighter with Bézier smoothing) saved directly to SQLite.
-- **Semantic Cue Card Prompts**: Structured Part 1, Part 2 (Cue Card), and Part 3 topic notes with full revision history.
-- **Multi-Layer File Security**: Rigorous extension whitelisting and deep magic-byte inspection blocking disguised executable binaries (`.exe`, `.iso`, `.zip`, `.dll`, Linux ELF).
-
-### IELTS Listening Practice
-
-1. Import a DOCX, TXT, or text-based PDF into **Question paper**. Switch between **Read** and **Answer View** in the document toolbar.
-2. Use **Set Answer Key** to upload a TXT, Markdown, or DOCX key, or paste one numbered answer per line, such as `1. library` and `2. B`. The preview shows which question numbers match the current document.
-3. Answer the questions and select **Check Answers** for your score and feedback. **Retake** clears the attempt and keeps the key. The app stores each document's attempt and key locally.
-
-The parser uses the document's instructions, question numbers, blanks, choices, and layout to detect question types. Embedded maps and diagrams are supported in DOCX. [IELTS Listening test format](https://ielts.org/take-a-test/test-types/ielts-academic-test/ielts-academic-format-listening) · [British Council practice tasks](https://takeielts.britishcouncil.org/prepare/ielts-free-practice-mock-tests/academic/listening)
+### 📑 Question Paper & Interactive IELTS Answer View
+- **Multi-Format Question Viewer**: Read `.pdf` (vector PDF.js canvas capped at `2.0x` DPR with zoom `50%–250%`), `.docx` (`docx-preview` with embedded images/tables), and `.txt` / `.md` in multi-tab split view (`WorkspaceDivider` resizable `28%–72%` + Swap panels + mobile tabs).
+- **Interactive Answer View**: Parses IELTS question papers across 11 question types (note/table/form/flowchart completion, single & multi-select MCQ, matching, map/diagram labelling with `ImageLightbox` zoom, True/False/Not Given), plus `QuickNavigator`.
+- **Answer Key & Grading**: Paste or import `.txt`, `.md`, or `.docx` answer keys, check answers with IELTS word-limit and variant-spelling normalization, inspect Band Score & feedback, filter **Wrong** / **Unanswered** / **Correct**, and use **Retry Wrong Only** or **Retake**.
+- **Multi-Layer File Security**: Strict extension allowlist and magic-byte inspection blocking disguised executables and archives (`.exe`, `.dll`, `.iso`, `.zip`, ELF, etc.) plus a 50 MB per-document limit.
 
 ---
 
-## 🏗️ Architecture & Technology Stack
+## 📦 Download & Supported Platforms
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    IELTS Speaking Studio UI                     │
-│         React 19 • TypeScript • Tailwind CSS v4 • Vite          │
-├───────────────────────────────┬─────────────────────────────────┤
-│       Document Panel          │      Transcript & Audio         │
-│  - PDF Viewer (Annotations)   │  - Waveform & Playback Controls │
-│  - DOCX Viewer (docx-preview) │  - Full Script & Timeline Views │
-│  - Cue Card Editor            │  - Word-level Seek & Export     │
-└───────────────▲───────────────┴─────────────────▲───────────────┘
-                │   Tauri 2 IPC Bridge (JSON)     │
-┌───────────────▼─────────────────────────────────▼───────────────┐
-│              src-tauri (Rust Desktop Shell)                     │
-│          App Lifecycle • Windowing • IPC Command Handlers       │
-└───────────────────────────────▲─────────────────────────────────┘
-                                │
-┌───────────────────────────────▼─────────────────────────────────┐
-│                crates/speaking-core (Engine)                    │
-├─────────────────┬─────────────────┬─────────────────────────────┤
-│   audio::*      │ transcription::*│        alignment::*         │
-│  Symphonia      │  whisper.cpp    │  Monotonic Reconciliation   │
-│  Rubato 16kHz   │  whisper-rs-sys │  Spoken English Rules       │
-├─────────────────┼─────────────────┼─────────────────────────────┤
-│   storage::*    │  documents::*   │           jobs::*           │
-│  SQLite3        │  Validator      │  Async Job Queue            │
-│  Migrations 1-3 │  Annotations    │  Cooperative Cancellation   │
-└─────────────────┴─────────────────┴─────────────────────────────┘
-```
+Prebuilt binaries are published on **[GitHub Releases](https://github.com/Gmoon32/audio-transcript-tool/releases)**:
 
-| Layer | Technologies |
+| Platform | Package | Support Status & Notes |
+|---|---|---|
+| **Windows (x64)** | `*-setup.exe` (NSIS) | Supported (`Windows 10/11 x64`) |
+| **macOS (Apple Silicon)** | `*_aarch64.dmg` / `.app` | Supported on **M1 / M2 / M3 / M4** (`aarch64-apple-darwin` only; Intel `x86_64` Mac is not supported due to `ort-sys` prebuilt availability) |
+| **Linux (x64)** | `*.AppImage` / `*.deb` | Supported (`x86_64`, Ubuntu 24.04+ glibc baseline) |
+| **Android (arm64-v8a)** | `*_android-arm64.apk` | Direct sideload APK (desktop auto-updater excluded) |
+| **iOS** | — | Not currently supported |
+
+### First-Time macOS Gatekeeper Note
+macOS release bundles are not notarized with an Apple Developer ID. On first launch:
+1. Open **System Settings → Privacy & Security** and click **Open Anyway** after attempting to launch, **or**
+2. Clear the quarantine attribute in Terminal:
+   ```bash
+   xattr -cr "/Applications/IELTS Listening Studio.app"
+   ```
+
+---
+
+## 🧠 Offline AI Models Setup (Required for Transcription & Translation)
+
+Installers do **not** bundle multi-hundred-MB AI weights inside the app package. Audio playback, PDF/DOCX/TXT reading, and Answer View work immediately; to enable offline Whisper transcription and EN–VI translation, place the model files into your platform's `models` folder (also visible inside the app's **Models** toolbar popover):
+
+| OS | Models Directory Path |
 |---|---|
-| **Frontend** | React 19, TypeScript, Tailwind CSS v4, Vite, `pdfjs-dist`, `docx-preview` |
-| **Desktop Shell** | Tauri v2, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`, `@tauri-apps/plugin-fs` |
-| **Core Engine** | Rust (Edition 2021), Tokio, Symphonia, Rubato, Rusqlite, Serde |
-| **Speech Recognition** | `whisper.cpp` (embedded C++), `whisper-rs-sys` bindings |
-| **Database** | Embedded SQLite 3 with transactional schema migrations |
+| **Windows** | `%APPDATA%\com.ieltslisteningstudio.client\models\` |
+| **macOS** | `~/Library/Application Support/com.ieltslisteningstudio.client/models/` |
+| **Linux** | `~/.local/share/com.ieltslisteningstudio.client/models/` |
+| **Dev mode (`npm run dev`)** | `<repo>/models/` (gitignored) or the OS path above |
+
+1. **Whisper ASR (`models/ggml-tiny.en.bin` or `models/ggml-base.en.bin`)**:
+   - Download `ggml-tiny.en.bin` (~78 MB) or `ggml-base.en.bin` (~148 MB) from [`ggerganov/whisper.cpp`](https://huggingface.co/ggerganov/whisper.cpp/tree/main) and place the `.bin` file directly inside `models/`.
+2. **OPUS-MT EN–VI (`models/opus-mt-en-vi/`)**:
+   - Create `models/opus-mt-en-vi/` and place all required files together:
+     - `config.json`
+     - `encoder_model_quantized.onnx`
+     - `decoder_model_quantized.onnx`
+     - `decoder_with_past_model_quantized.onnx`
+     - `tokenizer.json`
+   - Compatible quantized ONNX exports of [`Helsinki-NLP/opus-mt-en-vi`](https://huggingface.co/Helsinki-NLP/opus-mt-en-vi) (such as Xenova's quantized ONNX files) work out of the box.
+
+Click the **Models** button in the top toolbar and hit **Refresh** to verify detected model files without restarting.
 
 ---
 
-## 📁 Repository Structure
-
-```text
-├── crates/
-│   ├── speaking-core/         # Core Rust business engine
-│   │   ├── src/
-│   │   │   ├── alignment/     # Monotonic timing & spoken English rules
-│   │   │   ├── audio/         # Audio decoding, metadata & 16kHz resampling
-│   │   │   ├── documents/     # Document validator, parser & annotation manager
-│   │   │   ├── jobs/          # Background worker queue & cancellation
-│   │   │   ├── storage/       # SQLite migrations, cache & CRUD operations
-│   │   │   ├── transcript/    # Timeline, segmentation & exporters (SRT, VTT, etc.)
-│   │   │   └── transcription/ # Whisper engine abstraction & model discovery
-│   │   └── tests/             # End-to-end integration tests
-│   └── whisper-rs-sys/        # Vendored whisper.cpp C++ bindings
-├── src-tauri/                 # Tauri 2 desktop shell & IPC commands
-│   ├── src/
-│   │   ├── commands/          # Document, audio, transcript & session commands
-│   │   ├── state.rs           # Shared application state & DB handles
-│   │   └── lib.rs             # Tauri application builder & plugins
-│   └── tauri.conf.json        # Tauri configuration
-├── src/                       # React 19 Frontend
-│   ├── app/                   # App layout & split-screen studio container
-│   └── features/
-│       ├── questions/         # PdfViewer, DocxViewer, TextViewer, CueCardEditor
-│       ├── transcript/        # Script & timeline visualization
-│       └── audio/             # Playback and recording controls
-├── package.json               # Node.js dependencies & scripts
-└── Cargo.toml                 # Cargo workspace definition
-```
-
----
-
-## 🚀 Getting Started
+## 🚀 Building from Source
 
 ### Prerequisites
+- **Rust**: `1.100.0` (pinned in [rust-toolchain.toml](rust-toolchain.toml))
+- **Node.js**: `20+` (CI uses Node `24`) and `npm`
+- **CMake** and C/C++ build tools (Visual Studio 2022 C++ Build Tools on Windows; Xcode Command Line Tools on Apple Silicon macOS; `build-essential`, `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`, `libxdo-dev`, `libgtk-3-dev`, `libssl-dev`, `pkg-config` on Ubuntu 24.04)
 
-Ensure you have the following tools installed on your operating system:
-
-1. **Rust & Cargo** (Edition 2021 or newer):
-   ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   ```
-2. **Node.js** (v18.x or newer) and **npm**:
-   ```bash
-   node --version
-   npm --version
-   ```
-3. **CMake** and **C/C++ Compiler** (required to compile `whisper.cpp`):
-   - **Windows**: Visual Studio C++ Build Tools or Clang + CMake.
-   - **Linux**: `sudo apt install build-essential cmake`
-   - **macOS**: Xcode Command Line Tools (`xcode-select --install`) + `brew install cmake`
-4. **Tauri Dependencies**: Refer to the [Tauri Prerequisites Guide](https://v2.tauri.app/start/prerequisites/).
-
----
-
-### Installation & Development
-
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/Gmoon32/audio-transcript-tool.git
-   cd audio-transcript-tool
-   ```
-
-2. **Install frontend dependencies**:
-   ```bash
-   npm install
-   ```
-
-3. **Run the application in development mode**:
-   ```bash
-   npm run dev
-   ```
-   This opens the Tauri desktop window. Vite serves hot reload to the app on port 1422 without opening a browser. The first start may compile Rust dependencies. Run `npm run dev:web` separately for the browser preview on port 1420.
-
-   On Windows, add an absolute directory path on a drive with free space to `.desktop-build-root.local` in the project root. This local file is gitignored. Desktop development uses the directory's `target` and `temp` folders and respects a `CARGO_TARGET_DIR` already set in your shell.
-
-   For offline inference, place `ggml-tiny.en.bin` or `ggml-base.en.bin` under `models/`. Place the OPUS-MT EN–VI tokenizer and three quantized ONNX files together under `models/opus-mt-en-vi/`. On Windows, `%APPDATA%\com.ieltslisteningstudio.client\models` is also searched.
-
----
-
-## 🧪 Testing & Verification
-
-The project includes an extensive test suite covering audio decoding, transcription, monotonic alignment, SQLite migrations, and document validation.
-
-### Backend Tests
+### Development & Tests
 ```bash
-# Run all workspace tests (65+ core tests + Tauri command tests)
-cargo test --workspace
+git clone https://github.com/Gmoon32/audio-transcript-tool.git
+cd audio-transcript-tool
+npm install
 
-# Run tests for speaking-core only
-cargo test -p speaking-core
+# Run the desktop app in development mode
+npm run dev
 
-# Run document and security validation tests
-cargo test -p speaking-core -- documents::tests
-```
-
-### Frontend Typecheck & Build
-```bash
-# Typecheck TypeScript and build the production bundle
+# Run frontend unit tests, TypeScript check, and production bundle
+npm test
+npx tsc --noEmit
 npm run build
+
+# Run Rust workspace tests
+cargo test --workspace
 ```
 
----
-
-## 📊 Supported File Formats
-
-| Category | Formats | Processing Method |
-|---|---|---|
-| **Audio Inputs** | `.wav`, `.mp3`, `.m4a`, `.aac`, `.flac`, `.ogg` | Symphonia decoder + Rubato 16kHz mono resampler |
-| **Documents** | `.pdf` | PDF.js vector canvas + visual annotation layer |
-| | `.docx` | Native XML parsing via `docx-preview` |
-| | `.txt`, `.text`, `.md` | Plain text UTF-8 parser & editor |
-| **Export Formats** | `.txt` | Formatted script or timestamped dialogue |
-| | `.srt` | SubRip subtitle format |
-| | `.vtt` | WebVTT subtitle format |
-| | `.json` | Full structured timeline tokens with confidences |
-| | `.csv` | Tabular segment timestamps and durations |
-
----
-
-## 🔒 Security & Privacy
-
-- **Local Processing**: Audio, transcripts, and documents remain strictly local. No user data is sent to external servers or telemetry services.
-- **Deep Magic-Byte Inspection**: Imported documents undergo strict content inspection. Files disguised with fake extensions (e.g., Windows PE `.exe`, Linux ELF `.elf`, `.iso`, or arbitrary `.zip` archives) are rejected immediately before parsing.
-- **DoS Safeguards**: 50MB per-document limit, strict token parsing bounds, and GPU VRAM protection capped at 2.0x device pixel ratio.
+On Windows, you can place an absolute directory path on a drive with free space inside a gitignored `.desktop-build-root.local` file at the repository root so `npm run dev` stores build artifacts there.
 
 ---
 
 ## 📄 License
 
-This project is licensed under either the **[MIT License](LICENSE)** or the **[Apache License 2.0](LICENSE)** at your option.
+Licensed under either the **MIT License** or the **Apache License 2.0**, at your option.

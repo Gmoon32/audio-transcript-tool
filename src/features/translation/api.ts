@@ -100,14 +100,28 @@ export function normalizeModelMemoryStatus(raw: any): ModelMemoryStatus {
       whisperModel: null,
       translationModel: null,
       runtimeAvailable: true,
+      modelsDir: null,
+      whisperModelsFound: [],
+      translationAvailable: false,
     };
   }
+  const rawWhisperFound = raw.whisperModelsFound ?? raw.whisper_models_found;
   return {
     whisperLoaded: Boolean(raw.whisperLoaded ?? raw.whisper_loaded ?? false),
     translationLoaded: Boolean(raw.translationLoaded ?? raw.translation_loaded ?? false),
     whisperModel: raw.whisperModel ?? raw.whisper_model ?? null,
     translationModel: raw.translationModel ?? raw.translation_model ?? null,
     runtimeAvailable: true,
+    modelsDir:
+      typeof (raw.modelsDir ?? raw.models_dir) === 'string'
+        ? String(raw.modelsDir ?? raw.models_dir)
+        : null,
+    whisperModelsFound: Array.isArray(rawWhisperFound)
+      ? rawWhisperFound.map(String)
+      : [],
+    translationAvailable: Boolean(
+      raw.translationAvailable ?? raw.translation_available ?? false,
+    ),
   };
 }
 

@@ -333,9 +333,12 @@ fn test_tauri_configs_enforce_fork_safety_and_least_privilege_capabilities() {
     assert_eq!(updater_cfg["allowDowngrades"], false);
     assert_eq!(updater_cfg["dangerousInsecureTransportProtocol"], false);
     assert_eq!(updater_cfg["windows"]["installMode"], "passive");
-    assert_eq!(
-        updater_cfg["pubkey"],
-        "REPLACE_WITH_MINISIGN_PUBKEY_BEFORE_RELEASE"
+    let pubkey = updater_cfg["pubkey"]
+        .as_str()
+        .expect("tauri.release.conf.json updater pubkey must be a string");
+    assert!(
+        is_valid_minisign_pubkey(pubkey),
+        "tauri.release.conf.json must contain a valid non-placeholder Minisign public key"
     );
 
     let cap: serde_json::Value = serde_json::from_str(

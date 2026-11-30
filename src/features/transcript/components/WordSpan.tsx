@@ -86,6 +86,63 @@ export const HighlightedText: React.FC<{
   );
 };
 
+function hasActiveTranscriptSelection(target: Element): boolean {
+  const transcriptRoot = target.closest('[data-transcript-content]');
+  return hasTextSelectionInside(transcriptRoot ?? target);
+}
+
+export interface FallbackKaraokeSpanProps {
+  text: string;
+  startMs: number;
+  spanIndex: number;
+  registerWordRef: (index: number, el: HTMLSpanElement | null) => void;
+  onSeek: (timeMs: number) => void;
+  highlights?: HighlightRangeInput[];
+  trailingSpace?: boolean;
+}
+
+/**
+ * Selectable karaoke fallback span used when word-level timestamps are unavailable.
+ */
+export const FallbackKaraokeSpan: React.FC<FallbackKaraokeSpanProps> = memo(({
+  text,
+  startMs,
+  spanIndex,
+  registerWordRef,
+  onSeek,
+  highlights,
+  trailingSpace = false,
+}) => {
+  const handleRef = useCallback(
+    (el: HTMLSpanElement | null) => {
+      registerWordRef(spanIndex, el);
+    },
+    [registerWordRef, spanIndex],
+  );
+
+  const handleClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (hasActiveTranscriptSelection(e.currentTarget)) {
+      return;
+    }
+    onSeek(startMs);
+  };
+
+  return (
+    <span
+      ref={handleRef}
+      data-word-state="upcoming"
+      onClick={handleClick}
+      className="karaoke-word cursor-pointer px-1 py-0.5 rounded-[3px] select-text"
+    >
+      <HighlightedText text={text} highlights={highlights} />
+      {trailingSpace ? ' ' : null}
+    </span>
+  );
+});
+
+FallbackKaraokeSpan.displayName = 'FallbackKaraokeSpan';
+
 export interface WordSpanProps {
   word: Word | TimelineWordPayload;
   wordIndex?: number;
@@ -121,12 +178,10 @@ export const WordSpan: React.FC<WordSpanProps> = memo(({
   );
 
   const handleClick = (e: React.MouseEvent) => {
-    const transcriptRoot = e.currentTarget.closest('[data-transcript-content]');
-    if (hasTextSelectionInside(transcriptRoot ?? e.currentTarget)) {
-      e.stopPropagation();
+    e.stopPropagation();
+    if (hasActiveTranscriptSelection(e.currentTarget)) {
       return;
     }
-    e.stopPropagation();
     onSeek(word.startMs);
     if (onWordClick) {
       onWordClick(word);
@@ -147,22 +202,15 @@ export const WordSpan: React.FC<WordSpanProps> = memo(({
   const displayText =
     'punctuatedText' in word && word.punctuatedText ? word.punctuatedText : word.text;
 
+  // Keep inline word spans non-focusable (no tabIndex / role="button") so Chromium/WebView2
+  // allows native mouse-drag text selection across words for drag-to-translate.
   return (
     <span
       ref={handleRef}
-      role="button"
-      tabIndex={0}
-      data-playback-shortcut
       data-word-state={initialState}
       data-low-confidence={isLowConfidence ? 'true' : undefined}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          e.currentTarget.click();
-        }
-      }}
       title={`${formatTimeMs(word.startMs, true)} - ${formatTimeMs(word.endMs, true)} | Confidence: ${Math.round(word.confidence * 100)}%${isUserEdited ? ' (User Edited)' : ''}`}
       className={`karaoke-word group relative inline cursor-pointer px-[2px] -mx-[1px] py-0.5 rounded-[3px] select-text ${
         isUserEdited ? 'border-b border-[var(--accent-primary)]' : ''

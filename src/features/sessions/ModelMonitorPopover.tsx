@@ -35,11 +35,15 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
     whisperModel: null,
     translationModel: null,
     runtimeAvailable: isTauri(),
+    modelsDir: null,
+    whisperModelsFound: [],
+    translationAvailable: false,
   });
   const [busyAction, setBusyAction] = useState<
     null | 'refresh' | 'preload-trans' | 'unload-trans' | 'unload-whisper'
   >(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copiedModelsPath, setCopiedModelsPath] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const statusRequestRef = useRef(0);
 
@@ -295,7 +299,10 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
                   </div>
                   {status.runtimeAvailable && (
                     <p className="truncate text-[12px] text-[var(--text-muted)]">
-                      {status.whisperModel || 'Loads during transcription'}
+                      {status.whisperModel ||
+                        (status.whisperModelsFound.length > 0
+                          ? `Ready (${status.whisperModelsFound[0]})`
+                          : 'Missing ggml-*.bin on disk')}
                     </p>
                   )}
                 </div>
@@ -354,7 +361,10 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
                   </div>
                   {status.runtimeAvailable && (
                     <p className="truncate text-[12px] text-[var(--text-muted)]">
-                      {status.translationModel || 'Not loaded'}
+                      {status.translationModel ||
+                        (status.translationAvailable
+                          ? 'Ready on disk (not loaded)'
+                          : 'Missing opus-mt-en-vi/')}
                     </p>
                   )}
                 </div>
@@ -393,6 +403,46 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
               )}
             </div>
           </div>
+
+          {status.runtimeAvailable &&
+            (status.whisperModelsFound.length === 0 || !status.translationAvailable) && (
+              <div className="space-y-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                <p className="font-medium text-[var(--text-primary)]">
+                  Offline AI models setup required
+                </p>
+                <p>
+                  Place{' '}
+                  {status.whisperModelsFound.length === 0 && (
+                    <code>ggml-tiny.en.bin</code>
+                  )}
+                  {status.whisperModelsFound.length === 0 && !status.translationAvailable && ' and '}
+                  {!status.translationAvailable && <code>opus-mt-en-vi/</code>}
+                  {' '}into your models folder, then click Refresh:
+                </p>
+                {status.modelsDir && (
+                  <div className="flex items-center gap-1.5">
+                    <code className="flex-1 truncate rounded bg-[var(--bg-tray)] px-1.5 py-0.5 text-[11px]">
+                      {status.modelsDir}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(status.modelsDir ?? '')
+                          .then(() => {
+                            setCopiedModelsPath(true);
+                            window.setTimeout(() => setCopiedModelsPath(false), 1800);
+                          })
+                          .catch(() => {});
+                      }}
+                      className="shrink-0 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      {copiedModelsPath ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
           {status.runtimeAvailable && (
             <div className="flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2 text-[12px] text-[var(--text-muted)]">

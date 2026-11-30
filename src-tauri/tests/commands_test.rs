@@ -1601,3 +1601,36 @@ fn test_tauri_conf_explicitly_enables_native_drag_drop() {
     );
 }
 
+#[tokio::test]
+async fn test_get_model_status_reports_models_dir_and_availability() {
+    use ielts_speaking_studio_lib::commands::get_model_status_inner;
+
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let state = AppState::new(temp_dir.path().join("studio.db"), temp_dir.path().join("docs"), 2)
+        .expect("create AppState");
+
+    let expected_models_dir = state.app_dir.join("models");
+    let initial = get_model_status_inner(&state).await.expect("initial status");
+    assert_eq!(initial.models_dir, expected_models_dir.to_string_lossy().to_string());
+    assert!(!initial.translation_available);
+
+    fs::create_dir_all(&expected_models_dir).expect("create models dir");
+    fs::write(expected_models_dir.join("ggml-tiny.en.bin"), b"stub-whisper-bin")
+        .expect("write whisper stub");
+
+    let opus_dir = expected_models_dir.join("opus-mt-en-vi");
+    fs::create_dir_all(&opus_dir).expect("create opus dir");
+    for file in [
+        "encoder_model_quantized.onnx",
+        "decoder_model_quantized.onnx",
+        "decoder_with_past_model_quantized.onnx",
+        "tokenizer.json",
+    ] {
+        fs::write(opus_dir.join(file), b"stub").expect("write opus stub");
+    }
+
+    let updated = get_model_status_inner(&state).await.expect("updated status");
+    assert!(updated.whisper_models_found.iter().any(|m| m == "ggml-tiny.en.bin"));
+    assert!(updated.translation_available);
+}
+

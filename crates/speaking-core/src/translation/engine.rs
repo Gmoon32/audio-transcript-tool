@@ -1035,16 +1035,27 @@ impl OpusMtEngine {
                 if word_count <= 5 {
                     translate_with_carrier(sessions, core, num_beams, max_tokens_opt)
                 } else if primary_beams == 1 && num_beams > 1 {
-                    let retry = Self::decode_best(
-                        sessions,
-                        &conditioned,
-                        num_beams.min(2),
-                        max_tokens_opt,
-                    )?;
-                    Ok(if is_degenerate_output(&retry, false) {
-                        pass.text
-                    } else {
+                    let retry =
+                        Self::decode_best(sessions, &conditioned, num_beams, max_tokens_opt)?;
+                    if !is_degenerate_output(&retry, false) {
+                        return Ok(retry.text);
+                    }
+                    if !has_terminal_punct {
+                        let punctuated = format!("{}.", conditioned);
+                        let punct_retry =
+                            Self::decode_best(sessions, &punctuated, num_beams, max_tokens_opt)?;
+                        if !is_degenerate_output(&punct_retry, false) {
+                            return Ok(punct_retry
+                                .text
+                                .trim_end_matches('.')
+                                .trim()
+                                .to_string());
+                        }
+                    }
+                    Ok(if pass.text.trim().is_empty() {
                         retry.text
+                    } else {
+                        pass.text
                     })
                 } else {
                     Ok(pass.text)
@@ -1282,16 +1293,10 @@ fn is_degenerate_output(pass: &DecodedPass, require_eos: bool) -> bool {
     if text.is_empty() || pass.hit_cycle_guard || (require_eos && !pass.stopped_by_eos) {
         return true;
     }
-    let has_alpha = text.chars().any(|c| c.is_alphabetic());
-    if !has_alpha {
+    if !text.chars().any(|c| c.is_alphabetic()) {
         return true;
     }
-    // Symbol spam check (e.g., "# ♪", "& % @")
-    let symbol_count = text
-        .chars()
-        .filter(|c| matches!(c, '#' | '@' | '%' | '&' | '♪' | '♫' | '_'))
-        .count();
-    symbol_count >= 2 && symbol_count * 3 >= text.chars().count()
+    has_cached_repetition_or_spam(text)
 }
 
 pub(crate) fn unwrap_outer_quotes(text: &str) -> (Option<(char, char)>, &str) {
@@ -2021,7 +2026,14 @@ pub(crate) fn is_stale_or_corrupted_cache(
     cached: &CachedTranslation,
 ) -> bool {
     let trans = cached.translated_text.trim();
+    let (_outer, src_core) = unwrap_outer_quotes(normalized_text);
     if trans.is_empty() && normalized_text.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
+    if normalized_text.chars().any(|c| c.is_alphabetic())
+        && !is_literal_or_acronym(src_core)
+        && !trans.chars().any(|c| c.is_alphabetic())
+    {
         return true;
     }
 
@@ -2043,15 +2055,17 @@ pub(crate) fn is_stale_or_corrupted_cache(
     // Legacy unversioned entries (`metadata == None`): invalidate single-word and
     // short unpunctuated fragments where the v1 engine suffered from collapse/loops,
     // while preserving valid multi-word sentence cache entries for backwards compatibility.
-    let (_outer, core) = unwrap_outer_quotes(normalized_text);
-    let word_count = core.split_whitespace().count();
-    word_count <= 3 && !ends_with_sentence_punct(core)
+    let word_count = src_core.split_whitespace().count();
+    word_count <= 3 && !ends_with_sentence_punct(src_core)
 }
 
-fn has_cached_repetition_or_spam(text: &str) -> bool {
+/// Shared predicate used by both decode-time degeneracy checks and SQLite cache validation
+/// to detect symbol spam (`#`, `@`, `%`, `&`, `♪`, `♫`, `_`) and consecutive token loops
+/// (triple single words or 2..=4 word n-gram repeats such as AB-AB).
+pub(crate) fn has_cached_repetition_or_spam(text: &str) -> bool {
     let symbol_count = text
         .chars()
-        .filter(|c| matches!(c, '#' | '@' | '%' | '♪' | '♫' | '_'))
+        .filter(|c| matches!(c, '#' | '@' | '%' | '&' | '♪' | '♫' | '_'))
         .count();
     if symbol_count >= 2 && symbol_count * 3 >= text.chars().count() {
         return true;
@@ -2066,12 +2080,22 @@ fn has_cached_repetition_or_spam(text: &str) -> bool {
     if tokens.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]) {
         return true;
     }
-    for idx in 0..tokens.len().saturating_sub(3) {
-        if tokens[idx] == tokens[idx + 2] && tokens[idx + 1] == tokens[idx + 3] {
-            return true;
-        }
+    (2..=4).any(|period| {
+        tokens
+            .windows(period * 2)
+            .any(|w| w[..period] == w[period..])
+    })
+}
+
+fn persist_cache_entry_if_valid(
+    db: &Database,
+    normalized_text: &str,
+    entry: &CachedTranslation,
+) -> bool {
+    if is_stale_or_corrupted_cache(normalized_text, entry) {
+        return false;
     }
-    false
+    db.save_translation(entry).is_ok()
 }
 
 fn match_initial_case(source: &str, target: &str) -> String {
@@ -2172,7 +2196,7 @@ impl TranslationEngine for OpusMtEngine {
         )?;
         let latency_ms = start_time.elapsed().as_millis() as u64;
 
-        // 5. Write to SQLite cache (tagged with v3 schema marker)
+        // 5. Write to SQLite cache (tagged with v3 schema marker) only if it passes read validation
         if use_cache {
             if let Some(ref db) = self.database {
                 let cached_entry = CachedTranslation {
@@ -2183,7 +2207,7 @@ impl TranslationEngine for OpusMtEngine {
                     metadata: Some(Self::CACHE_SCHEMA_VERSION.to_string()),
                     created_at: chrono::Utc::now().to_rfc3339(),
                 };
-                let _ = db.save_translation(&cached_entry);
+                persist_cache_entry_if_valid(db, &normalized_text, &cached_entry);
             }
         }
 
@@ -2303,5 +2327,55 @@ mod engine_unit_tests {
         assert_eq!(top.len(), 2);
         assert_eq!(top[0].0, 4);
         assert_eq!(top[1].0, 2);
+    }
+
+    #[test]
+    fn test_is_degenerate_output_catches_ab_ab_repetition_with_eos() {
+        let greedy_loop = DecodedPass {
+            text: "Tội phạm tội phạm có liên quan đến các vụ phạm tội âm là liên kết liên có liên kết với các liên quan".to_string(),
+            stopped_by_eos: true,
+            hit_cycle_guard: false,
+        };
+        assert!(
+            is_degenerate_output(&greedy_loop, false),
+            "AB-AB repetition must be treated as degenerate even when stopped_by_eos=true"
+        );
+        assert!(has_cached_repetition_or_spam(&greedy_loop.text));
+
+        let valid_reduplication = DecodedPass {
+            text: "Ngày ngày mọi người đều cố gắng hơn.".to_string(),
+            stopped_by_eos: true,
+            hit_cycle_guard: false,
+        };
+        assert!(!is_degenerate_output(&valid_reduplication, false));
+        assert!(!has_cached_repetition_or_spam(&valid_reduplication.text));
+    }
+
+    #[test]
+    fn test_persist_cache_entry_skips_corrupted_output() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let source = "corporate crime is connected with companies";
+        let hash = OpusMtEngine::compute_cache_hash(source, OpusMtEngine::DEFAULT_MODEL_NAME);
+
+        let bad_entry = CachedTranslation {
+            source_hash: hash.clone(),
+            source_text: source.to_string(),
+            translated_text: "Tội phạm tội phạm có liên quan".to_string(),
+            model_name: OpusMtEngine::DEFAULT_MODEL_NAME.to_string(),
+            metadata: Some(OpusMtEngine::CACHE_SCHEMA_VERSION.to_string()),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        assert!(
+            !persist_cache_entry_if_valid(&db, source, &bad_entry),
+            "corrupted entry failing read validation must not be cached"
+        );
+        assert!(db.get_cached_translation(&hash).unwrap().is_none());
+
+        let good_entry = CachedTranslation {
+            translated_text: "Tội phạm doanh nghiệp có liên quan đến các công ty.".to_string(),
+            ..bad_entry
+        };
+        assert!(persist_cache_entry_if_valid(&db, source, &good_entry));
+        assert!(db.get_cached_translation(&hash).unwrap().is_some());
     }
 }
