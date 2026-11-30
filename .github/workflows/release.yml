@@ -253,6 +253,10 @@ jobs:
           if [[ -n "$OSX_ARCH" ]]; then
             {
               echo "CMAKE_OSX_ARCHITECTURES=$OSX_ARCH"
+              # whisper.cpp's ggml-backend-reg.cpp uses std::filesystem (macOS 10.15+).
+              # The CMAKE_* prefix is forwarded as a CMake define by whisper-rs-sys/build.rs;
+              # MACOSX_DEPLOYMENT_TARGET alone is not, so the cc-derived 10.13 flag would win.
+              echo "CMAKE_OSX_DEPLOYMENT_TARGET=11.0"
               echo "MACOSX_DEPLOYMENT_TARGET=11.0"
             } >> "$GITHUB_ENV"
           fi
