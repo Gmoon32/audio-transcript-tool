@@ -806,3 +806,60 @@ fn test_live_opus_mt_test11_quality_and_latency() {
         );
     }
 }
+
+#[test]
+fn test_trv05_corporate_crime_no_repetition_and_hits_cache_in_isolated_db() {
+    use std::sync::Arc;
+
+    let appdata_models = std::env::var_os("APPDATA").map(|dir| {
+        PathBuf::from(dir)
+            .join("com.ieltslisteningstudio.client")
+            .join("models")
+            .join("opus-mt-en-vi")
+    });
+    let models_dir = resolve_opus_models_dir().or_else(|| {
+        appdata_models.filter(|dir| {
+            dir.join("encoder_model_quantized.onnx").exists()
+                && dir.join("decoder_model_quantized.onnx").exists()
+                && dir.join("decoder_with_past_model_quantized.onnx").exists()
+                && dir.join("tokenizer.json").exists()
+        })
+    });
+    let Some(models_dir) = models_dir else {
+        println!("Skipping TRV-05 live model test: opus-mt-en-vi model files not present");
+        return;
+    };
+
+    let temp_dir = tempfile::tempdir().expect("isolated temp dir");
+    let db_path = temp_dir.path().join("isolated_translation.db");
+    let db = Arc::new(Database::open(&db_path).expect("open isolated sqlite db"));
+
+    let engine = OpusMtEngine::new(&models_dir)
+        .with_threads(2)
+        .with_database(db.clone());
+    let options = TranslationOptions::default();
+    let input = "corporate crime is connected with companies";
+
+    let first = engine
+        .translate(input, &options)
+        .expect("first translation should succeed");
+    println!(
+        "[TRV-05 first] cached={} ({} ms) => {:?}",
+        first.cached, first.latency_ms, first.translated_text
+    );
+    assert!(!first.cached, "first call on fresh DB should run inference");
+    assert_no_repetition_loop(&first.translated_text, input);
+
+    let second = engine
+        .translate(input, &options)
+        .expect("second translation should hit cache");
+    println!(
+        "[TRV-05 second] cached={} ({} ms) => {:?}",
+        second.cached, second.latency_ms, second.translated_text
+    );
+    assert!(
+        second.cached,
+        "second call must hit SQLite cache instead of infinite re-inference loop"
+    );
+    assert_eq!(second.translated_text, first.translated_text);
+}

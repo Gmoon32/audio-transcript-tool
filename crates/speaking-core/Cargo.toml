@@ -36,6 +36,7 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "n
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 ndarray = "0.17"
 regex = "1.10"
+flate2 = "1.1"
 
 [dev-dependencies]
 tempfile = "3"

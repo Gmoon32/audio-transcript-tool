@@ -509,3 +509,149 @@ fn test_import_document_rejects_directory_path() {
         err2
     );
 }
+
+fn build_objstm_pdf(
+    entries: &[(u64, &str)],
+    extra_objects: &[(u64, &str)],
+    revisions: usize,
+) -> Vec<u8> {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    let mut header = String::new();
+    let mut body = String::new();
+    for (idx, (obj_num, obj_body)) in entries.iter().enumerate() {
+        if idx > 0 {
+            header.push(' ');
+        }
+        header.push_str(&format!("{} {}", obj_num, body.len()));
+        body.push_str(obj_body);
+    }
+    header.push(' ');
+    let first = header.len();
+    let mut raw_stream = Vec::with_capacity(first + body.len());
+    raw_stream.extend_from_slice(header.as_bytes());
+    raw_stream.extend_from_slice(body.as_bytes());
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&raw_stream).expect("compress objstm");
+    let compressed = encoder.finish().expect("finish objstm");
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.5\n");
+    pdf.extend_from_slice(
+        format!(
+            "99 0 obj\n<< /Type /ObjStm /N {} /First {} /Filter /FlateDecode /Length {} >>\nstream\n",
+            entries.len(),
+            first,
+            compressed.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&compressed);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    for _rev in 0..revisions {
+        for (obj_num, obj_body) in extra_objects {
+            pdf.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", obj_num, obj_body).as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<< /Root 75 0 R >>\n%%EOF\n");
+    }
+
+    pdf
+}
+
+#[test]
+fn test_pdf_page_count_objstm_and_incremental_revisions() {
+    use crate::documents::validator::detect_and_validate;
+
+    // 1. Compressed FlateDecode ObjStm containing /Pages /Count 12 + child /Pages nodes + /Outlines /Count 3,
+    // plus 12 /Type /Page objects written twice across 2 incremental revisions.
+    let mut extra_objects: Vec<(u64, String)> = vec![
+        (74, "<< /Type /Outlines /Count 3 >>".to_string()),
+        (75, "<< /Type /Catalog /Pages 68 0 R /Outlines 74 0 R >>".to_string()),
+    ];
+    for id in 10u64..22 {
+        extra_objects.push((id, "<< /Type /Page /Parent 69 0 R >>".to_string()));
+    }
+    let extra_refs: Vec<(u64, &str)> = extra_objects
+        .iter()
+        .map(|(id, s)| (*id, s.as_str()))
+        .collect();
+
+    let pdf_objstm = build_objstm_pdf(
+        &[
+            (69, "<< /Type /Pages /Count 5 /Parent 68 0 R /Kids [10 0 R 11 0 R 12 0 R 13 0 R 14 0 R] >>"),
+            (70, "<< /Type /Pages /Count 7 /Parent 68 0 R /Kids [15 0 R 16 0 R 17 0 R 18 0 R 19 0 R 20 0 R 21 0 R] >>"),
+            (68, "<< /Type /Pages /Count 12 /Kids [69 0 R 70 0 R] >>"),
+        ],
+        &extra_refs,
+        2,
+    );
+
+    let (fmt, _mime, pages) =
+        detect_and_validate(&pdf_objstm, Some("compressed-revisions.pdf")).expect("validate pdf");
+    assert_eq!(fmt, DocumentFormat::Pdf);
+    assert_eq!(
+        pages,
+        Some(12),
+        "must resolve /Catalog -> /Pages /Count 12 inside FlateDecode ObjStm without double-counting incremental revisions"
+    );
+
+    // 2. Incremental revision without /Count field: deduplicate /Type /Page by object number
+    let mut no_count_pdf = Vec::new();
+    no_count_pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    for _rev in 0..2 {
+        for page_id in 3..=6 {
+            no_count_pdf.extend_from_slice(
+                format!("{} 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n", page_id).as_bytes(),
+            );
+        }
+        no_count_pdf.extend_from_slice(b"trailer\n<< /Root 1 0 R >>\n%%EOF\n");
+    }
+    let (_, _, no_count_pages) =
+        detect_and_validate(&no_count_pdf, Some("no-count-revisions.pdf")).expect("validate");
+    assert_eq!(
+        no_count_pages,
+        Some(4),
+        "must deduplicate /Type /Page object numbers across incremental revisions"
+    );
+
+    // 3. Real extra-time-question-paper.pdf (if present in scratch fixtures) must report 12 pages, not 24
+    let real_pdf_path = std::path::Path::new(
+        r"C:\Users\Admin\.gemini\antigravity-cli\brain\99f37c87-8d99-40b6-9c8a-1f56b0269f9f\scratch\ielts-listening-test\extra-time-question-paper.pdf",
+    );
+    if real_pdf_path.exists() {
+        let dir = tempdir().expect("tempdir");
+        let manager = DocumentManager::new(dir.path());
+        let meta = manager
+            .import_document(real_pdf_path, None)
+            .expect("import extra-time-question-paper.pdf");
+        assert_eq!(
+            meta.page_count,
+            Some(12),
+            "extra-time-question-paper.pdf has 12 pages (not 24)"
+        );
+    }
+
+    // 4. Incremental revision updating /Pages /Count 12 -> 13 and ignoring fake `/Type /Page` in stream body
+    let mut updated_rev_pdf = pdf_objstm.clone();
+    let content_stream = b"90 0 obj\n<< /Length 31 >>\nstream\nBT /Type /Page /Count 99 ET\nendstream\nendobj\n";
+    updated_rev_pdf.extend_from_slice(content_stream);
+    updated_rev_pdf.extend_from_slice(
+        b"68 0 obj\n<< /Type /Pages /Count 13 /Kids [69 0 R 70 0 R] >>\nendobj\ntrailer\n<< /Root 75 0 R >>\n%%EOF\n",
+    );
+    let (_, _, updated_pages) =
+        detect_and_validate(&updated_rev_pdf, Some("updated-rev.pdf")).expect("validate");
+    assert_eq!(
+        updated_pages,
+        Some(13),
+        "latest incremental revision /Pages /Count 13 must override earlier 12 and ignore stream payload text"
+    );
+
+    // 5. Corrupt FlateDecode ObjStm must not panic or fail validation; falls back cleanly to Page objects
+    let corrupt_objstm_pdf = b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n99 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /Length 8 >>\nstream\nNOT_ZLIB\nendstream\nendobj\n3 0 obj\n<< /Type /Page >>\nendobj\n4 0 obj\n<< /Type /Page >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
+    let (_, _, corrupt_fallback_pages) =
+        detect_and_validate(corrupt_objstm_pdf, Some("corrupt-objstm.pdf")).expect("validate");
+    assert_eq!(corrupt_fallback_pages, Some(2));
+}
