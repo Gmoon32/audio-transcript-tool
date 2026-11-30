@@ -272,6 +272,35 @@ test('matchReleaseAssets + buildLatestManifest maps all desktop updater targets 
   assert.equal(sums, 'aaaa  a.exe\nbbbb  b.apk\n');
 });
 
+test('buildLatestManifest normalizes draft untagged asset URLs with the release tag', () => {
+  const assets = makeSampleAssets('0.2.0').map((a) => ({
+    ...a,
+    browser_download_url: a.browser_download_url.replace(
+      '/download/v0.2.0/',
+      '/download/untagged-deadbeef/',
+    ),
+  }));
+  const matched = matchReleaseAssets(assets);
+  const signatures = new Map([
+    [matched.desktop.windows.signature.name, SAMPLE_MINISIGN_SIG],
+    [matched.desktop.macosArm64.signature.name, SAMPLE_MINISIGN_SIG],
+    [matched.desktop.linuxAppImage.signature.name, SAMPLE_MINISIGN_SIG],
+  ]);
+
+  const manifest = buildLatestManifest({
+    version: '0.2.0',
+    pubDate: '2026-11-26T16:00:00.000Z',
+    matched,
+    signatures,
+    tag: 'v0.2.0',
+  });
+
+  for (const entry of Object.values(manifest.platforms)) {
+    assert.match(entry.url, /\/releases\/download\/v0\.2\.0\//);
+    assert.doesNotMatch(entry.url, /untagged-/);
+  }
+});
+
 test('matchReleaseAssets fails when required desktop artifact, .sig, or uniqueness is violated', () => {
   const withoutLinuxSig = makeSampleAssets('0.2.0').filter((a) => !a.name.endsWith('.AppImage.sig'));
   assert.throws(() => matchReleaseAssets(withoutLinuxSig), /signature.*linux-x86_64/i);

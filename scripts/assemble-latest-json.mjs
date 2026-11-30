@@ -113,8 +113,21 @@ export function decodeNotesBase64(notesB64) {
 }
 
 /**
+ * Rewrites draft-release `untagged-<hash>` download paths to the canonical tag path.
+ * GitHub exposes temporary URLs for assets attached to a draft release; those URLs
+ * become stale once the release is published.
+ */
+export function normalizeReleaseAssetUrl(url, tag) {
+  if (!url || typeof url !== 'string' || !tag) {
+    return url;
+  }
+  return url.replace(/\/releases\/download\/untagged-[^/]+\//, `/releases/download/${tag}/`);
+}
+
+/**
  * Constructs canonical Tauri v2 `latest.json` using exact GitHub `browser_download_url`
  * values (automatically preserving GitHub's space -> dot filename normalization).
+ * Pass `tag` when the release is still a draft so `untagged-<hash>` URLs are normalized.
  */
 export function buildLatestManifest({
   version,
@@ -122,6 +135,7 @@ export function buildLatestManifest({
   pubDate = new Date().toISOString(),
   matched,
   signatures,
+  tag = '',
 }) {
   if (!version || typeof version !== 'string') {
     throw new Error('VERSION is required to build latest.json');
@@ -132,17 +146,19 @@ export function buildLatestManifest({
     return validateMinisignSignature(raw, label);
   };
 
+  const urlFor = (artifact) => normalizeReleaseAssetUrl(artifact.browser_download_url, tag);
+
   const winEntry = {
     signature: getSig(matched.desktop.windows.signature, 'windows-x86_64'),
-    url: matched.desktop.windows.artifact.browser_download_url,
+    url: urlFor(matched.desktop.windows.artifact),
   };
   const macArm64Entry = {
     signature: getSig(matched.desktop.macosArm64.signature, 'darwin-aarch64'),
-    url: matched.desktop.macosArm64.artifact.browser_download_url,
+    url: urlFor(matched.desktop.macosArm64.artifact),
   };
   const linuxEntry = {
     signature: getSig(matched.desktop.linuxAppImage.signature, 'linux-x86_64'),
-    url: matched.desktop.linuxAppImage.artifact.browser_download_url,
+    url: urlFor(matched.desktop.linuxAppImage.artifact),
   };
 
   // Emit both generic and bundle-specific keys so Tauri v2 target lookups match strictly.
@@ -331,6 +347,7 @@ async function runCli() {
     notesB64,
     matched,
     signatures,
+    tag: release.tag_name,
   });
 
   const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
