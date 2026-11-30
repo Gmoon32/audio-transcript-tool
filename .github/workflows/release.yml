@@ -154,7 +154,7 @@ jobs:
           # Note: x86_64-apple-darwin is intentionally omitted because ort-sys 2.0.0-rc.15
           # does not publish a prebuilt Intel macOS archive.
           - label: macos-aarch64
-            os: macos-14
+            os: macos-15
             rust_target: aarch64-apple-darwin
             tauri_args: '--target aarch64-apple-darwin'
             ggml_env: arm64-apple
