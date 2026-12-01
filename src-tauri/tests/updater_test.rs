@@ -318,6 +318,8 @@ fn test_tauri_configs_enforce_fork_safety_and_least_privilege_capabilities() {
 
     assert_eq!(base_conf["bundle"]["createUpdaterArtifacts"], true);
     assert_eq!(base_conf["bundle"]["windows"]["nsis"]["installMode"], "currentUser");
+    assert_eq!(base_conf["bundle"]["macOS"]["minimumSystemVersion"], "11.0");
+    assert_eq!(base_conf["bundle"]["macOS"]["signingIdentity"], "-");
     assert!(
         base_conf.get("plugins").and_then(|p| p.get("updater")).is_none(),
         "tauri.conf.json must NOT configure plugins.updater (fork safety)"

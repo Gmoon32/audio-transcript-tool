@@ -144,20 +144,24 @@ jobs:
           fi
 
           echo "=== Code signature verification ==="
-          if [[ -d "$APP_PATH/Contents/_CodeSignature" ]]; then
-            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          else
-            codesign --verify --strict --verbose=2 "$BIN_PATH"
-            echo "Note: .app bundle has no _CodeSignature directory (unsigned CI build without Developer ID)."
+          if [[ ! -d "$APP_PATH/Contents/_CodeSignature" ]]; then
+            echo "::error::Missing Contents/_CodeSignature directory in $APP_PATH (ad-hoc bundle signing failed)"
+            exit 1
           fi
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
-          echo "=== Mounting DMG to verify bundle contents ==="
+          echo "=== Mounting DMG to verify bundle & signature ==="
           mkdir -p /tmp/dmg-verify
           hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint /tmp/dmg-verify
           ls -la /tmp/dmg-verify
           if [[ ! -d "/tmp/dmg-verify/IELTS Listening Studio.app" ]]; then
             hdiutil detach /tmp/dmg-verify || true
             echo "::error::IELTS Listening Studio.app not found inside mounted DMG"
+            exit 1
+          fi
+          if ! codesign --verify --deep --strict --verbose=2 "/tmp/dmg-verify/IELTS Listening Studio.app"; then
+            hdiutil detach /tmp/dmg-verify || true
+            echo "::error::Bundle signature invalid inside mounted DMG"
             exit 1
           fi
           hdiutil detach /tmp/dmg-verify
