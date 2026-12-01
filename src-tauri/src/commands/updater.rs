@@ -11,7 +11,7 @@
 use crate::commands::CommandError;
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
@@ -323,8 +323,12 @@ pub async fn prepare_app_state_for_update(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // 2. Unload OPUS-MT ONNX sessions to release RAM & file handles cleanly.
-    state.translation_engine.unload();
+    // 2. Unload OPUS-MT ONNX sessions off the async runtime to release RAM & file handles cleanly.
+    let te = state.translation_engine.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        te.unload();
+    })
+    .await;
     state.resource_manager.on_translation_unloaded().await;
 
     // 3. Flush SQLite WAL and write atomic online backup snapshot off the async runtime.
@@ -352,13 +356,78 @@ pub async fn prepare_app_state_for_update(
     })
 }
 
+/// Finds the enclosing `.app` bundle's parent directory (e.g. `/Applications` for
+/// `/Applications/App.app/Contents/MacOS/app`), falling back to `exe_path.parent()`.
+fn macos_app_bundle_parent(exe_path: &Path) -> Option<&Path> {
+    for ancestor in exe_path.ancestors() {
+        if ancestor
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            return ancestor.parent();
+        }
+    }
+    exe_path.parent()
+}
+
+/// Evaluates macOS in-app updater eligibility from executable path, CPU arch, and a
+/// bundle-parent-directory writability predicate:
+/// - Rejects `x86_64` (and any non-`aarch64`) macOS binaries.
+/// - Rejects mounted DMGs (`/Volumes/`) and Gatekeeper translocation (`/AppTranslocation/`).
+/// - Rejects non-writable `.app` parent directories.
+pub fn evaluate_macos_in_app_install_with<F>(
+    exe_path: &Path,
+    arch: &str,
+    is_dir_writable: F,
+) -> bool
+where
+    F: FnOnce(&Path) -> bool,
+{
+    if arch != "aarch64" {
+        return false;
+    }
+    let lossy = exe_path.to_string_lossy();
+    if lossy.contains("/Volumes/") || lossy.contains("/AppTranslocation/") {
+        return false;
+    }
+    macos_app_bundle_parent(exe_path).is_some_and(is_dir_writable)
+}
+
+/// Checks whether `dir` is an existing writable directory by creating and removing a unique
+/// probe file (handles macOS/POSIX ACLs and read-only mounts accurately).
+pub fn is_directory_writable(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let probe_path = dir.join(format!(".ielts-write-probe-{}", Uuid::new_v4()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe_path);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(desktop)]
 fn detect_supports_in_app_install() -> bool {
     #[cfg(target_os = "windows")]
     {
         let is_portable = std::env::current_exe()
             .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("portable.flag").exists()))
+            .and_then(|exe| {
+                exe.parent()
+                    .map(|dir| std::fs::metadata(dir.join("portable.flag")).is_ok())
+            })
             .unwrap_or(false);
         !is_portable
     }
@@ -368,11 +437,9 @@ fn detect_supports_in_app_install() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        let is_translocated = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.to_str().map(|s| s.contains("/AppTranslocation/")))
-            .unwrap_or(false);
-        !is_translocated
+        std::env::current_exe().is_ok_and(|exe| {
+            evaluate_macos_in_app_install_with(&exe, std::env::consts::ARCH, is_directory_writable)
+        })
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
@@ -380,7 +447,7 @@ fn detect_supports_in_app_install() -> bool {
     }
 }
 
-fn current_runtime_info(app: &AppHandle) -> UpdaterRuntimeInfo {
+async fn current_runtime_info_async(app: &AppHandle) -> UpdaterRuntimeInfo {
     let current_version = app.package_info().version.to_string();
 
     #[cfg(desktop)]
@@ -389,6 +456,10 @@ fn current_runtime_info(app: &AppHandle) -> UpdaterRuntimeInfo {
             .ok()
             .is_some_and(|v| v.trim() == "1");
         let configured_pubkey = extract_configured_pubkey(app.config());
+        let supports_in_app_install =
+            tokio::task::spawn_blocking(detect_supports_in_app_install)
+                .await
+                .unwrap_or(false);
 
         evaluate_runtime_info(&RuntimeProbeInput {
             current_version,
@@ -396,7 +467,7 @@ fn current_runtime_info(app: &AppHandle) -> UpdaterRuntimeInfo {
             is_debug_build: cfg!(debug_assertions),
             dev_updater_env_enabled,
             configured_pubkey,
-            supports_in_app_install: detect_supports_in_app_install(),
+            supports_in_app_install,
         })
     }
 
@@ -458,7 +529,7 @@ fn map_updater_plugin_error(err: &tauri_plugin_updater::Error, default_code: &st
 pub async fn get_updater_runtime_info(
     app: AppHandle,
 ) -> Result<UpdaterRuntimeInfo, CommandError> {
-    Ok(current_runtime_info(&app))
+    Ok(current_runtime_info_async(&app).await)
 }
 
 /// Checks GitHub Releases CDN manifest for the selected channel and stages update metadata in Rust.
@@ -480,7 +551,7 @@ pub async fn check_for_update(
 
     #[cfg(desktop)]
     {
-        let runtime = current_runtime_info(&app);
+        let runtime = current_runtime_info_async(&app).await;
         if !runtime.enabled || !has_updater_plugin_config(app.config()) {
             return Err(CommandError::new(
                 "UNSUPPORTED_RUNTIME",
@@ -576,7 +647,7 @@ pub async fn download_update(
     {
         ensure_not_updating(&state)?;
 
-        let runtime = current_runtime_info(&app);
+        let runtime = current_runtime_info_async(&app).await;
         if !runtime.enabled || !runtime.supports_in_app_install {
             return Err(CommandError::new(
                 "UNSUPPORTED_RUNTIME",
@@ -806,7 +877,7 @@ pub async fn install_update_and_relaunch(
 
     #[cfg(desktop)]
     {
-        let runtime = current_runtime_info(&app);
+        let runtime = current_runtime_info_async(&app).await;
         if !runtime.enabled || !runtime.supports_in_app_install {
             return Err(CommandError::new(
                 "UNSUPPORTED_RUNTIME",
@@ -891,7 +962,11 @@ pub async fn install_update_and_relaunch(
 #[tauri::command]
 pub async fn open_external_url(url: String, app: AppHandle) -> Result<(), CommandError> {
     let safe_url = validate_external_https_url(&url)?;
-    app.opener()
-        .open_url(safe_url, None::<&str>)
-        .map_err(|e| CommandError::new("OPENER_FAILED", e.to_string(), None))
+    tokio::task::spawn_blocking(move || {
+        app.opener()
+            .open_url(safe_url, None::<&str>)
+            .map_err(|e| CommandError::new("OPENER_FAILED", e.to_string(), None))
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?
 }

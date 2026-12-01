@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -11,7 +11,9 @@ use crate::models::translation::ModelMemoryStatus;
 /// simultaneously in memory unless explicitly allowed.
 #[derive(Debug, Default)]
 pub struct ModelResourceManager {
-    whisper_active: AtomicBool,
+    /// Number of currently active Whisper contexts. A refcount (rather than a bool) ensures
+    /// one finishing transcription does not mark Whisper unloaded while another is running.
+    whisper_active: AtomicUsize,
     translation_active: AtomicBool,
     whisper_model_name: Arc<RwLock<Option<String>>>,
     translation_model_name: Arc<RwLock<Option<String>>>,
@@ -23,18 +25,31 @@ impl ModelResourceManager {
     }
 
     /// Notifies the manager that Whisper transcription is starting.
-    /// Returns true if whisper was safely marked active.
     pub async fn on_whisper_loaded(&self, model_name: &str) {
-        self.whisper_active.store(true, Ordering::SeqCst);
         let mut name = self.whisper_model_name.write().await;
+        self.whisper_active.fetch_add(1, Ordering::SeqCst);
         *name = Some(model_name.to_string());
     }
 
     /// Notifies the manager that Whisper transcription has finished or context dropped.
+    /// Saturates at zero so unbalanced unload calls never underflow.
     pub async fn on_whisper_unloaded(&self) {
-        self.whisper_active.store(false, Ordering::SeqCst);
         let mut name = self.whisper_model_name.write().await;
-        *name = None;
+        let mut current = self.whisper_active.load(Ordering::SeqCst);
+        while current > 0 {
+            match self.whisper_active.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        if self.whisper_active.load(Ordering::SeqCst) == 0 {
+            *name = None;
+        }
     }
 
     /// Notifies the manager that OPUS-MT translation model is loaded into RAM.
@@ -57,16 +72,16 @@ impl ModelResourceManager {
         let t_name = self.translation_model_name.read().await;
 
         ModelMemoryStatus {
-            whisper_loaded: self.whisper_active.load(Ordering::SeqCst),
+            whisper_loaded: self.whisper_active.load(Ordering::SeqCst) > 0,
             translation_loaded: self.translation_active.load(Ordering::SeqCst),
             whisper_model: w_name.clone(),
             translation_model: t_name.clone(),
         }
     }
 
-    /// Checks if a model conflict would occur, returning an advisory message.
+    /// Returns true while at least one Whisper context is active.
     pub fn is_whisper_loaded(&self) -> bool {
-        self.whisper_active.load(Ordering::SeqCst)
+        self.whisper_active.load(Ordering::SeqCst) > 0
     }
 
     pub fn is_translation_loaded(&self) -> bool {

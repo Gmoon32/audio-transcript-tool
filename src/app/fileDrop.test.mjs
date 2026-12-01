@@ -17,6 +17,22 @@ import {
   stepDragLeaveCounter,
   getRelatedTargetPosition,
 } from './fileDrop.ts';
+import {
+  registerModalFileDropHandler,
+  hasActiveModalFileDropHandler,
+  dispatchModalDragEnter,
+  dispatchModalDragOver,
+  dispatchModalDragLeave,
+  dispatchModalDrop,
+} from './modalFileDrop.ts';
+import { copyTextToClipboard } from '../utils/clipboard.ts';
+import {
+  parseFinitePositiveDurationMs,
+  applyOrQueueAudioSeek,
+  formatMediaErrorMessage,
+  formatPlayErrorMessage,
+} from '../features/audio/useAudioPlayback.ts';
+import { normalizeAudioFileName } from '../features/audio/api.ts';
 
 const DESKTOP_BOUNDS_DOC_LEFT = {
   document: { left: 20, top: 80, right: 620, bottom: 720, width: 600, height: 640 },
@@ -41,7 +57,27 @@ const MOBILE_BOUNDS_AUDIO_ACTIVE = {
 test('extension allowlists match audio and document backend contracts', () => {
   assert.deepEqual([...AUDIO_DROP_EXTENSIONS], ['mp3', 'wav', 'wave', 'm4a', 'ogg', 'flac', 'aac']);
   assert.deepEqual([...DOCUMENT_DROP_EXTENSIONS], ['pdf', 'docx', 'txt', 'text', 'md']);
-  for (const ext of ['exe', 'msi', 'bat', 'cmd', 'ps1', 'sh', 'dll', 'zip', 'rar', '7z', 'tar', 'gz', 'iso', 'dmg', 'img']) {
+  for (const ext of [
+    'exe',
+    'msi',
+    'bat',
+    'cmd',
+    'ps1',
+    'sh',
+    'dll',
+    'zip',
+    'rar',
+    '7z',
+    'tar',
+    'gz',
+    'iso',
+    'dmg',
+    'img',
+    'app',
+    'pkg',
+    'dylib',
+    'command',
+  ]) {
     assert.ok(BLOCKED_DROP_EXTENSIONS.includes(ext), `Expected .${ext} to be blocked`);
   }
 });
@@ -76,8 +112,8 @@ test('classifyDroppedPath classifies audio, document, blocked, and unsupported/f
     assert.equal(res.extension, ext.toLowerCase());
   }
 
-  for (const ext of ['exe', 'ISO', 'zip', 'DLL', 'ps1', 'img', 'msi']) {
-    const res = classifyDroppedPath(`C:\\Downloads\\payload.${ext}`);
+  for (const ext of ['exe', 'ISO', 'zip', 'DLL', 'ps1', 'img', 'msi', 'app', 'PKG', 'dylib', 'COMMAND']) {
+    const res = classifyDroppedPath(`/Downloads/payload.${ext}`);
     assert.equal(res.kind, 'blocked');
     assert.equal(res.extension, ext.toLowerCase());
   }
@@ -316,4 +352,239 @@ test('HTML5 drag enter/leave counter stays balanced across child traversal and c
   assert.equal(count, 1);
   count = stepDragLeaveCounter(count, 'unknown'); // leave parent -> 0
   assert.equal(count, 0);
+});
+
+test('modalFileDrop registry routes native drag events to active modal and supports LIFO unregistration', () => {
+  assert.equal(hasActiveModalFileDropHandler(), false);
+  assert.equal(dispatchModalDragEnter(['/tmp/key.txt']), false);
+  assert.equal(dispatchModalDrop(['/tmp/key.txt']), false);
+
+  const firstEvents = [];
+  const secondEvents = [];
+
+  const unregisterFirst = registerModalFileDropHandler({
+    onDragEnter: (paths) => firstEvents.push(['enter', [...paths]]),
+    onDragOver: (paths) => firstEvents.push(['over', [...paths]]),
+    onDragLeave: () => firstEvents.push(['leave']),
+    onDrop: (paths) => firstEvents.push(['drop', [...paths]]),
+  });
+
+  assert.equal(hasActiveModalFileDropHandler(), true);
+  assert.equal(dispatchModalDragEnter(['/tmp/key1.txt']), true);
+  assert.equal(dispatchModalDragOver(['/tmp/key1.txt']), true);
+  assert.equal(dispatchModalDragLeave(), true);
+  assert.equal(dispatchModalDrop(['/tmp/key1.txt']), true);
+  assert.deepEqual(firstEvents, [
+    ['enter', ['/tmp/key1.txt']],
+    ['over', ['/tmp/key1.txt']],
+    ['leave'],
+    ['drop', ['/tmp/key1.txt']],
+  ]);
+
+  // Nested or StrictMode overlapping mount registers second handler on top
+  const unregisterSecond = registerModalFileDropHandler({
+    onDrop: (paths) => secondEvents.push(['drop', [...paths]]),
+  });
+
+  assert.equal(dispatchModalDrop(['/tmp/key2.docx']), true);
+  assert.deepEqual(secondEvents, [['drop', ['/tmp/key2.docx']]]);
+  assert.equal(firstEvents.length, 4);
+
+  // Removing stale first handler must not drop the active second handler
+  unregisterFirst();
+  unregisterFirst();
+  assert.equal(hasActiveModalFileDropHandler(), true);
+  assert.equal(dispatchModalDrop(['/tmp/key3.md']), true);
+  assert.equal(secondEvents.length, 2);
+
+  unregisterSecond();
+  assert.equal(hasActiveModalFileDropHandler(), false);
+  assert.equal(dispatchModalDragLeave(), false);
+});
+
+test('copyTextToClipboard uses navigator.clipboard.writeText when available and falls back to execCommand for WKWebView', async () => {
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevDocumentDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+
+  const setProp = (name, value) => {
+    Object.defineProperty(globalThis, name, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  };
+  const restoreProp = (name, desc) => {
+    if (desc) {
+      Object.defineProperty(globalThis, name, desc);
+    } else {
+      delete globalThis[name];
+    }
+  };
+
+  try {
+    // 1. Primary path: navigator.clipboard.writeText succeeds
+    const written = [];
+    setProp('navigator', {
+      clipboard: {
+        writeText: async (txt) => {
+          written.push(txt);
+        },
+      },
+    });
+    assert.equal(await copyTextToClipboard('Xin chào'), true);
+    assert.deepEqual(written, ['Xin chào']);
+
+    // 2. WKWebView fallback when clipboard.writeText rejects (e.g. tauri://localhost)
+    const createdNodes = [];
+    const appended = [];
+    const removed = [];
+    let execCommandArg = null;
+    let execCommandResult = true;
+    let focusRestored = false;
+
+    const previousBtn = {
+      focus: () => {
+        focusRestored = true;
+      },
+    };
+    globalThis.HTMLElement = class {};
+    Object.setPrototypeOf(previousBtn, globalThis.HTMLElement.prototype);
+
+    const mockBody = {
+      appendChild: (node) => appended.push(node),
+      removeChild: (node) => removed.push(node),
+    };
+    const mockDocument = {
+      activeElement: previousBtn,
+      body: mockBody,
+      createElement: (tag) => {
+        assert.equal(tag, 'textarea');
+        const attrs = {};
+        const el = {
+          value: '',
+          style: {},
+          selected: false,
+          range: null,
+          setAttribute: (k, v) => {
+            attrs[k] = v;
+          },
+          focus: () => {},
+          select: () => {
+            el.selected = true;
+          },
+          setSelectionRange: (start, end) => {
+            el.range = [start, end];
+          },
+          attrs,
+        };
+        createdNodes.push(el);
+        return el;
+      },
+      execCommand: (cmd) => {
+        execCommandArg = cmd;
+        return execCommandResult;
+      },
+    };
+
+    setProp('document', mockDocument);
+    setProp('window', {
+      getSelection: () => ({
+        rangeCount: 0,
+        removeAllRanges: () => {},
+        addRange: () => {},
+      }),
+    });
+    setProp('navigator', {
+      clipboard: {
+        writeText: async () => {
+          throw new Error('NotAllowedError');
+        },
+      },
+    });
+
+    const fallbackOk = await copyTextToClipboard('/Users/me/models');
+    assert.equal(fallbackOk, true);
+    assert.equal(execCommandArg, 'copy');
+    assert.equal(createdNodes.length, 1);
+    assert.equal(createdNodes[0].value, '/Users/me/models');
+    assert.equal(createdNodes[0].selected, true);
+    assert.deepEqual(createdNodes[0].range, [0, '/Users/me/models'.length]);
+    assert.equal(appended.length, 1);
+    assert.equal(removed.length, 1);
+    assert.equal(focusRestored, true);
+
+    // 3. Returns false when both clipboard API and execCommand fail
+    setProp('navigator', {});
+    execCommandResult = false;
+    assert.equal(await copyTextToClipboard('fail case'), false);
+    assert.equal(removed.length, 2);
+  } finally {
+    delete globalThis.HTMLElement;
+    restoreProp('navigator', prevNavigatorDesc);
+    restoreProp('document', prevDocumentDesc);
+    restoreProp('window', prevWindowDesc);
+  }
+});
+
+test('audio WKWebView helpers guard Infinity duration, readyState=0 seeks, MediaError codes 1-4, play() errors, and NFC filenames', () => {
+  // Duration must be finite and positive so WKWebView Infinity never overwrites Rust durationMs
+  assert.equal(parseFinitePositiveDurationMs(Number.POSITIVE_INFINITY), null);
+  assert.equal(parseFinitePositiveDurationMs(Number.NaN), null);
+  assert.equal(parseFinitePositiveDurationMs(0), null);
+  assert.equal(parseFinitePositiveDurationMs(-5), null);
+  assert.equal(parseFinitePositiveDurationMs(123.456), 123456);
+
+  // Seek guards: readyState === 0 queues pending seek without touching audio.currentTime
+  const unloadedAudio = {
+    readyState: 0,
+    set currentTime(_v) {
+      throw new Error('InvalidStateError');
+    },
+  };
+  assert.equal(applyOrQueueAudioSeek(unloadedAudio, 4200), 4200);
+
+  // readyState >= 1 applies currentTime and clears pending seek
+  const readyAudio = { readyState: 1, currentTime: 0 };
+  assert.equal(applyOrQueueAudioSeek(readyAudio, 4200), null);
+  assert.equal(readyAudio.currentTime, 4.2);
+
+  // Safari InvalidStateError even at readyState >= 1 is caught and queued instead of crashing
+  const throwingReadyAudio = {
+    readyState: 1,
+    set currentTime(_v) {
+      throw new Error('InvalidStateError');
+    },
+  };
+  assert.equal(applyOrQueueAudioSeek(throwingReadyAudio, 9500), 9500);
+
+  // MediaError codes 1-4 mapped cleanly when Safari leaves message empty
+  assert.match(formatMediaErrorMessage({ code: 1, message: '' }), /aborted/i);
+  assert.match(formatMediaErrorMessage({ code: 2, message: '   ' }), /network/i);
+  assert.match(formatMediaErrorMessage({ code: 3, message: '' }), /decoded|corrupted/i);
+  assert.match(formatMediaErrorMessage({ code: 4, message: '' }), /not supported/i);
+  assert.equal(
+    formatMediaErrorMessage({ code: 4, message: 'DEMUXER_ERROR_NO_SUPPORTED_STREAMS' }),
+    'DEMUXER_ERROR_NO_SUPPORTED_STREAMS',
+  );
+
+  // play() errors distinguish NotSupportedError from NotAllowedError
+  const notSupportedMsg = formatPlayErrorMessage(
+    Object.assign(new Error('The operation is not supported.'), { name: 'NotSupportedError' }),
+  );
+  const notAllowedMsg = formatPlayErrorMessage(
+    Object.assign(new Error('Autoplay blocked'), { name: 'NotAllowedError' }),
+  );
+  assert.ok(notSupportedMsg && /not supported/i.test(notSupportedMsg));
+  assert.ok(notAllowedMsg && /interaction|blocked|play/i.test(notAllowedMsg));
+  assert.notEqual(notSupportedMsg, notAllowedMsg);
+  assert.equal(
+    formatPlayErrorMessage(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+    null,
+  );
+
+  // NFC filename normalization for macOS APFS NFD filenames
+  const nfd = 'QUY\u0301 IV 2026 TEST 11.mp3';
+  const nfc = 'QU\u00DD IV 2026 TEST 11.mp3';
+  assert.equal(normalizeAudioFileName(nfd), nfc);
 });

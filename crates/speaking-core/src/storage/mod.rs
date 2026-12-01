@@ -26,6 +26,32 @@ use uuid::Uuid;
 
 static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Atomically replaces `dest_path` with `temp_path` via `fs::rename`, retrying transient
+/// Windows sharing/access errors (`PermissionDenied` or OS errors 5 / 32) with backoff.
+/// Cleans up `temp_path` on failure and never falls back to destructive `fs::copy`.
+pub fn atomic_replace_file(temp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    const RETRY_BACKOFF_MS: [u64; 6] = [15, 25, 40, 60, 80, 100];
+
+    let mut attempt = 0usize;
+    loop {
+        match std::fs::rename(temp_path, dest_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let is_retryable = cfg!(windows)
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5) | Some(32)));
+                if is_retryable && attempt < RETRY_BACKOFF_MS.len() {
+                    std::thread::sleep(Duration::from_millis(RETRY_BACKOFF_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                let _ = std::fs::remove_file(temp_path);
+                return Err(err);
+            }
+        }
+    }
+}
+
 type RawTranscriptRow = (
     String,
     Option<String>,
@@ -133,18 +159,24 @@ impl Database {
         std::fs::create_dir_all(backups_dir)?;
 
         // 1. Flush and truncate WAL with up to 3 attempts if busy
+        let mut checkpoint_busy = 1i64;
         for attempt in 0..3 {
-            let busy: i64 = {
+            checkpoint_busy = {
                 let conn = self.conn()?;
-                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
-                    .unwrap_or(0)
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))?
             };
-            if busy == 0 {
+            if checkpoint_busy == 0 {
                 break;
             }
             if attempt < 2 {
                 std::thread::sleep(Duration::from_millis(150));
             }
+        }
+        if checkpoint_busy != 0 {
+            return Err(StorageError::MigrationError(format!(
+                "SQLite WAL checkpoint remained busy (busy={}) after 3 attempts; cannot safely back up database",
+                checkpoint_busy
+            )));
         }
 
         // 2. Build collision-free, sanitized backup filename
@@ -180,10 +212,7 @@ impl Database {
             }
         }
 
-        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(StorageError::DocumentIo(err));
-        }
+        atomic_replace_file(&tmp_path, &final_path).map_err(StorageError::DocumentIo)?;
 
         // 4. Prune older `studio-pre-v*.db` backups, retaining the newest 3
         let mut backups: Vec<(String, PathBuf)> = std::fs::read_dir(backups_dir)?

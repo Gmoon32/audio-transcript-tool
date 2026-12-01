@@ -55,6 +55,25 @@ export interface TranscriptRendererProps {
   className?: string;
 }
 
+export const SAFARI_DOWNLOAD_REVOKE_DELAY_MS = 10_000;
+
+/**
+ * Defers revoking a generated Blob download URL so Safari / WKWebView finishes
+ * initiating the download stream before the object URL becomes invalid.
+ */
+export function scheduleObjectUrlRevoke(
+  url: string,
+  delayMs: number = SAFARI_DOWNLOAD_REVOKE_DELAY_MS,
+): void {
+  setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore URL revocation errors
+    }
+  }, delayMs);
+}
+
 // Subtitle timestamp formatter for SRT / VTT
 function formatSubtitleTime(ms: number, isVtt: boolean = false): string {
   const totalSecs = Math.floor(ms / 1000);
@@ -475,10 +494,11 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
       const a = document.createElement('a');
       a.href = downloadUrl;
       a.download = `transcript_${transcriptData.sessionId || 'session'}.${format}`;
+      a.style.display = 'none';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(downloadUrl);
+      scheduleObjectUrlRevoke(downloadUrl);
     };
 
     try {
@@ -554,10 +574,10 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
   );
 
   return (
-    <div className={`flex flex-col h-full bg-[var(--bg-surface)] select-none overflow-hidden ${className}`}>
+    <div className={`flex flex-col h-full bg-[var(--bg-surface)] overflow-hidden ${className}`}>
       {/* Focused Toolbar: Render ONLY when real transcript has sentences */}
       {hasContent && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs select-none">
           {/* Script and timeline views */}
           <div className="flex items-center gap-1.5">
             <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tray)] p-0.5 shadow-2xs">
@@ -759,7 +779,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
 
       {/* Export notification toast */}
       {exportNotice && (
-        <div className="bg-[var(--text-primary)] text-[var(--bg-subtle)] text-xs px-4 py-1.5 flex items-center justify-between shadow-xs">
+        <div className="bg-[var(--text-primary)] text-[var(--bg-subtle)] text-xs px-4 py-1.5 flex items-center justify-between shadow-xs select-none">
           <span>{exportNotice}</span>
           <button type="button" onClick={() => setExportNotice(null)} aria-label="Dismiss export notice">
             <X className="h-3 w-3" strokeWidth={1.75} />
@@ -770,7 +790,7 @@ export const TranscriptRenderer: React.FC<TranscriptRendererProps> = memo(({
       {/* Main Transcript Body Container */}
       <div
         ref={scrollContainerRef}
-        className={`relative min-h-0 flex-1 overflow-y-auto ${hasContent ? 'p-4' : 'transcript-empty'}`}
+        className={`relative min-h-0 flex-1 overflow-y-auto ${hasContent ? 'p-4 select-text' : 'transcript-empty select-none'}`}
       >
         {!hasContent ? (
           <div className="transcript-placeholder">

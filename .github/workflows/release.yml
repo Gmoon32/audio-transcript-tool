@@ -226,20 +226,23 @@ jobs:
             echo "CMAKE=$CMAKE_BIN"
             echo "WHISPER_DONT_GENERATE_BINDINGS=1"
             echo "GGML_NATIVE=OFF"
-            echo "GGML_AVX512=OFF"
-            echo "GGML_AVX_VNNI=OFF"
             echo "GGML_CCACHE=OFF"
-            echo "GGML_SSE42=ON"
           } >> "$GITHUB_ENV"
 
           if [[ "$GGML_ENV" == "x86_64-msvc" ]]; then
             {
+              echo "GGML_AVX512=OFF"
+              echo "GGML_AVX_VNNI=OFF"
+              echo "GGML_SSE42=ON"
               echo "GGML_AVX=ON"
               echo "GGML_AVX2=ON"
               echo "GGML_BMI2=ON"
             } >> "$GITHUB_ENV"
           elif [[ "$GGML_ENV" == "x86_64-unix" ]]; then
             {
+              echo "GGML_AVX512=OFF"
+              echo "GGML_AVX_VNNI=OFF"
+              echo "GGML_SSE42=ON"
               echo "GGML_AVX=ON"
               echo "GGML_AVX2=ON"
               echo "GGML_BMI2=ON"

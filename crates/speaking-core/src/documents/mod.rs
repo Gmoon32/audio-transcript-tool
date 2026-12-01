@@ -11,7 +11,7 @@ use crate::models::documents::{
     DocumentAnnotation, DocumentAnnotationInput, DocumentFormat, DocumentMetadata, DocumentRevision,
 };
 use crate::storage::cache::compute_sha256;
-use crate::storage::Database;
+use crate::storage::{atomic_replace_file, Database};
 use chrono::Utc;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -169,12 +169,7 @@ impl DocumentManager {
             let _ = fs::remove_file(&temp_path);
             return Err(StorageError::DocumentIo(err));
         }
-        if let Err(_rename_err) = fs::rename(&temp_path, &dest_path) {
-            // Fallback for cross-device moves
-            let copy_res = fs::copy(&temp_path, &dest_path);
-            let _ = fs::remove_file(&temp_path);
-            copy_res?;
-        }
+        atomic_replace_file(&temp_path, &dest_path)?;
 
         // 5. Construct metadata object
         let metadata = DocumentMetadata {
@@ -201,31 +196,50 @@ impl DocumentManager {
         Ok(metadata)
     }
 
+    /// Ensures a stored filename is strictly a single normal filename component within the sandbox.
+    fn validate_stored_filename(stored_filename: &str) -> Result<(), StorageError> {
+        if stored_filename.is_empty()
+            || stored_filename.contains('/')
+            || stored_filename.contains('\\')
+            || Path::new(stored_filename)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(StorageError::InvalidDocument(
+                "Document path escapes storage sandbox".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Retrieves document metadata by UUID.
     pub fn get_document_metadata(&self, id: Uuid) -> Result<DocumentMetadata, StorageError> {
         self.db.get_document_metadata(id)
     }
 
-    /// Resolves the absolute filesystem path of a stored document.
+    /// Resolves the absolute filesystem path of a stored document, failing closed on canonicalize errors.
     pub fn get_document_path(&self, id: Uuid) -> Result<PathBuf, StorageError> {
         let meta = self.get_document_metadata(id)?;
+        Self::validate_stored_filename(&meta.stored_filename)?;
         let docs_dir = self.documents_dir();
         let path = docs_dir.join(&meta.stored_filename);
 
-        if !path.exists() {
-            return Err(StorageError::NotFound(format!(
-                "Stored file for document {} ('{}') not found on disk",
-                id, meta.stored_filename
-            )));
-        }
-
-        // Verify sandbox confinement: canonical path must reside within canonical docs_dir
-        if let (Ok(canon_path), Ok(canon_dir)) = (path.canonicalize(), docs_dir.canonicalize()) {
-            if !canon_path.starts_with(&canon_dir) {
-                return Err(StorageError::InvalidDocument(
-                    "Document path escapes storage sandbox".into(),
-                ));
+        let canon_dir = docs_dir.canonicalize()?;
+        let canon_path = path.canonicalize().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StorageError::NotFound(format!(
+                    "Stored file for document {} ('{}') not found on disk",
+                    id, meta.stored_filename
+                ))
+            } else {
+                StorageError::DocumentIo(e)
             }
+        })?;
+
+        if !canon_path.starts_with(&canon_dir) {
+            return Err(StorageError::InvalidDocument(
+                "Document path escapes storage sandbox".into(),
+            ));
         }
 
         Ok(path)
@@ -272,17 +286,7 @@ impl DocumentManager {
         let mut meta = self.get_document_metadata(id)?;
 
         // Verify stored filename is strictly a single normal filename component (no path traversal)
-        if meta.stored_filename.is_empty()
-            || meta.stored_filename.contains('/')
-            || meta.stored_filename.contains('\\')
-            || Path::new(&meta.stored_filename)
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
-            return Err(StorageError::InvalidDocument(
-                "Document path escapes storage sandbox".into(),
-            ));
-        }
+        Self::validate_stored_filename(&meta.stored_filename)?;
 
         // Safe atomic write to documents directory
         let docs_dir = self.documents_dir();
@@ -315,11 +319,7 @@ impl DocumentManager {
             let _ = fs::remove_file(&temp_path);
             return Err(StorageError::DocumentIo(err));
         }
-        if let Err(_rename_err) = fs::rename(&temp_path, &dest_path) {
-            let copy_res = fs::copy(&temp_path, &dest_path);
-            let _ = fs::remove_file(&temp_path);
-            copy_res?;
-        }
+        atomic_replace_file(&temp_path, &dest_path)?;
 
         // Record revision history
         let next_rev = self.db.get_latest_revision_number(id)? + 1;
@@ -367,22 +367,28 @@ impl DocumentManager {
         self.db.delete_document_annotation(id)
     }
 
-    /// Deletes a document both from the filesystem and the database.
+    /// Deletes a document both from the filesystem and the database, failing closed when canonicalize() fails.
     pub fn delete_document(&self, id: Uuid) -> Result<(), StorageError> {
-        // Fetch metadata first to find stored filename
         let meta_res = self.get_document_metadata(id);
 
         if let Ok(meta) = meta_res {
+            Self::validate_stored_filename(&meta.stored_filename)?;
             let docs_dir = self.documents_dir();
+            let canon_dir = docs_dir.canonicalize()?;
             let file_path = docs_dir.join(&meta.stored_filename);
-            if file_path.exists() {
-                if let (Ok(canon_path), Ok(canon_dir)) = (file_path.canonicalize(), docs_dir.canonicalize()) {
-                    if canon_path.starts_with(&canon_dir) {
-                        let _ = fs::remove_file(file_path);
+
+            match fs::symlink_metadata(&file_path) {
+                Ok(_) => {
+                    let canon_path = file_path.canonicalize()?;
+                    if !canon_path.starts_with(&canon_dir) {
+                        return Err(StorageError::InvalidDocument(
+                            "Document path escapes storage sandbox".into(),
+                        ));
                     }
-                } else {
-                    let _ = fs::remove_file(file_path);
+                    fs::remove_file(&canon_path)?;
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::DocumentIo(e)),
             }
         }
 

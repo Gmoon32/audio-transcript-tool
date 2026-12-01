@@ -2,6 +2,7 @@ use crate::errors::AudioError;
 use rubato::interpolation::get_nearest_time;
 use rubato::sinc_interpolator::{make_interpolator, SincInterpolator};
 use rubato::WindowFunction;
+use std::borrow::Cow;
 
 /// Target sample rate required for Whisper speech recognition (16 kHz).
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -57,13 +58,18 @@ fn resample_chunk_sinc(
             sum
         };
 
-        *dst = val.clamp(-1.0, 1.0);
+        *dst = if val.is_finite() {
+            val.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
     }
 }
 
 /// Resamples mono f32 PCM audio from `source_rate` to 16 kHz.
 ///
-/// If `source_rate` is already 16 kHz, returns a clone of `samples` without resampling distortion.
+/// If `source_rate` is already 16 kHz, returns a clone of `samples` without resampling distortion,
+/// sanitizing any non-finite samples to `0.0`.
 pub fn resample_to_16k(samples: &[f32], source_rate: u32) -> Result<Vec<f32>, AudioError> {
     if samples.is_empty() {
         return Ok(Vec::new());
@@ -74,11 +80,26 @@ pub fn resample_to_16k(samples: &[f32], source_rate: u32) -> Result<Vec<f32>, Au
     }
 
     if source_rate == TARGET_SAMPLE_RATE {
-        return Ok(samples.to_vec());
+        return Ok(samples
+            .iter()
+            .map(|&s| if s.is_finite() { s } else { 0.0 })
+            .collect());
     }
 
+    let clean_samples: Cow<'_, [f32]> = if samples.iter().any(|s| !s.is_finite()) {
+        Cow::Owned(
+            samples
+                .iter()
+                .map(|&s| if s.is_finite() { s } else { 0.0 })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(samples)
+    };
+    let clean_slice = clean_samples.as_ref();
+
     let resample_ratio = TARGET_SAMPLE_RATE as f64 / source_rate as f64;
-    let out_len = (samples.len() as f64 * resample_ratio).ceil() as usize;
+    let out_len = (clean_slice.len() as f64 * resample_ratio).ceil() as usize;
     if out_len == 0 {
         return Ok(Vec::new());
     }
@@ -95,14 +116,14 @@ pub fn resample_to_16k(samples: &[f32], source_rate: u32) -> Result<Vec<f32>, Au
     };
 
     if workers <= 1 {
-        resample_chunk_sinc(samples, resample_ratio, 0, &mut result);
+        resample_chunk_sinc(clean_slice, resample_ratio, 0, &mut result);
     } else {
         let chunk_len = out_len.div_ceil(workers);
         std::thread::scope(|scope| {
             for (chunk_idx, out_chunk) in result.chunks_mut(chunk_len).enumerate() {
                 let out_start = chunk_idx * chunk_len;
                 scope.spawn(move || {
-                    resample_chunk_sinc(samples, resample_ratio, out_start, out_chunk);
+                    resample_chunk_sinc(clean_slice, resample_ratio, out_start, out_chunk);
                 });
             }
         });
@@ -113,7 +134,7 @@ pub fn resample_to_16k(samples: &[f32], source_rate: u32) -> Result<Vec<f32>, Au
 
 /// Resamples owned mono f32 PCM audio from `source_rate` to 16 kHz,
 /// returning the input `Vec` directly without cloning when `source_rate == 16_000`.
-pub fn resample_to_16k_owned(samples: Vec<f32>, source_rate: u32) -> Result<Vec<f32>, AudioError> {
+pub fn resample_to_16k_owned(mut samples: Vec<f32>, source_rate: u32) -> Result<Vec<f32>, AudioError> {
     if samples.is_empty() {
         return Ok(Vec::new());
     }
@@ -125,6 +146,11 @@ pub fn resample_to_16k_owned(samples: Vec<f32>, source_rate: u32) -> Result<Vec<
     }
 
     if source_rate == TARGET_SAMPLE_RATE {
+        for s in &mut samples {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
         return Ok(samples);
     }
 

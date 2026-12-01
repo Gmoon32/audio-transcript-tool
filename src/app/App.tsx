@@ -60,6 +60,13 @@ import {
   type PanelDragState,
 } from './fileDrop';
 import {
+  dispatchModalDragEnter,
+  dispatchModalDragLeave,
+  dispatchModalDragOver,
+  dispatchModalDrop,
+  hasActiveModalFileDropHandler,
+} from './modalFileDrop';
+import {
   SessionSwitcher,
   ModelMonitorPopover,
   createBlankSession,
@@ -1195,6 +1202,10 @@ export function App() {
 
           if (payload.type === 'enter') {
             nativeDragPathsRef.current = payload.paths || [];
+            if (dispatchModalDragEnter(nativeDragPathsRef.current)) {
+              setNativeDragVisual(EMPTY_NATIVE_DRAG_VISUAL);
+              return;
+            }
             const next = resolveNativeHoverState(
               nativeDragPathsRef.current,
               payload.position,
@@ -1203,6 +1214,10 @@ export function App() {
             );
             setNativeDragVisual(next);
           } else if (payload.type === 'over') {
+            if (dispatchModalDragOver(nativeDragPathsRef.current)) {
+              setNativeDragVisual(EMPTY_NATIVE_DRAG_VISUAL);
+              return;
+            }
             // Tauri v2 'over' carries position only; reuse cached paths from 'enter'
             const next = resolveNativeHoverState(
               nativeDragPathsRef.current,
@@ -1220,6 +1235,9 @@ export function App() {
           } else if (payload.type === 'leave') {
             nativeDragPathsRef.current = [];
             setNativeDragVisual(EMPTY_NATIVE_DRAG_VISUAL);
+            if (dispatchModalDragLeave()) {
+              return;
+            }
           } else if (payload.type === 'drop') {
             const droppedPaths =
               payload.paths && payload.paths.length > 0
@@ -1227,6 +1245,9 @@ export function App() {
                 : nativeDragPathsRef.current;
             nativeDragPathsRef.current = [];
             setNativeDragVisual(EMPTY_NATIVE_DRAG_VISUAL);
+            if (dispatchModalDrop(droppedPaths)) {
+              return;
+            }
             void handleNativeDropRef.current(droppedPaths, payload.position);
           }
         }),
@@ -1254,7 +1275,7 @@ export function App() {
 
   // Full-region HTML5 drag-and-drop handlers for #transcript-panel (covers empty + loaded AudioFileCard)
   const handleTranscriptPanelDragEnter = (e: ReactDragEvent<HTMLElement>) => {
-    if (!hasFileTransfer(e.dataTransfer)) return;
+    if (hasActiveModalFileDropHandler() || !hasFileTransfer(e.dataTransfer)) return;
     e.preventDefault();
     const relatedPosition = getRelatedTargetPosition(e.currentTarget, e.relatedTarget);
     html5AudioDragCounterRef.current = stepDragEnterCounter(
@@ -1265,7 +1286,7 @@ export function App() {
   };
 
   const handleTranscriptPanelDragOver = (e: ReactDragEvent<HTMLElement>) => {
-    if (!hasFileTransfer(e.dataTransfer)) return;
+    if (hasActiveModalFileDropHandler() || !hasFileTransfer(e.dataTransfer)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = audioDropImportingRef.current ? 'none' : 'copy';
     if (html5AudioDragCounterRef.current === 0) {
@@ -1295,7 +1316,7 @@ export function App() {
   };
 
   const handleTranscriptPanelDrop = async (e: ReactDragEvent<HTMLElement>) => {
-    if (!hasFileTransfer(e.dataTransfer)) return;
+    if (hasActiveModalFileDropHandler() || !hasFileTransfer(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     html5AudioDragCounterRef.current = 0;

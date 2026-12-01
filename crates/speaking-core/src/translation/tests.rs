@@ -863,3 +863,42 @@ fn test_trv05_corporate_crime_no_repetition_and_hits_cache_in_isolated_db() {
     );
     assert_eq!(second.translated_text, first.translated_text);
 }
+
+#[tokio::test]
+async fn test_resource_manager_whisper_refcount_tracks_concurrent_loads_and_saturates_at_zero() {
+    use crate::translation::resource::ModelResourceManager;
+
+    let manager = ModelResourceManager::new();
+    assert!(!manager.is_whisper_loaded());
+    assert!(!manager.get_memory_status().await.whisper_loaded);
+
+    manager.on_whisper_loaded("ggml-tiny.en.bin").await;
+    assert!(manager.is_whisper_loaded());
+
+    // Second concurrent Whisper load increments the refcount.
+    manager.on_whisper_loaded("ggml-base.en.bin").await;
+    assert!(manager.is_whisper_loaded());
+
+    // First unload decrements from 2 -> 1, so Whisper stays active and keeps its model name.
+    manager.on_whisper_unloaded().await;
+    assert!(
+        manager.is_whisper_loaded(),
+        "Whisper should remain marked loaded until the last active transcription finishes"
+    );
+    let mid_status = manager.get_memory_status().await;
+    assert!(mid_status.whisper_loaded);
+    assert!(mid_status.whisper_model.is_some());
+
+    // Second unload drops refcount to 0 and clears active state + model name.
+    manager.on_whisper_unloaded().await;
+    assert!(!manager.is_whisper_loaded());
+    let done_status = manager.get_memory_status().await;
+    assert!(!done_status.whisper_loaded);
+    assert_eq!(done_status.whisper_model, None);
+
+    // Extra unload must saturate at 0 rather than underflowing AtomicUsize.
+    manager.on_whisper_unloaded().await;
+    assert!(!manager.is_whisper_loaded());
+    manager.on_whisper_loaded("ggml-tiny.en.bin").await;
+    assert!(manager.is_whisper_loaded());
+}

@@ -44,7 +44,7 @@ export function WorkspaceDivider({ percent, onResize }: WorkspaceDividerProps) {
     const pointerId = event.pointerId;
     const initialX = event.clientX;
     const grabOffset = initialX - railCenter;
-    const { cursor, userSelect } = document.body.style;
+    const { cursor, userSelect, webkitUserSelect } = document.body.style;
     let latestX = initialX;
     let frame: number | null = null;
     let displayedPercent = -1;
@@ -100,6 +100,7 @@ export function WorkspaceDivider({ percent, onResize }: WorkspaceDividerProps) {
       workspace.removeAttribute('data-split-resizing');
       document.body.style.cursor = cursor;
       document.body.style.userSelect = userSelect;
+      document.body.style.webkitUserSelect = webkitUserSelect;
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', cancelPointer);
@@ -113,6 +114,7 @@ export function WorkspaceDivider({ percent, onResize }: WorkspaceDividerProps) {
     cancelDragRef.current = cancel;
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
+    document.body.style.webkitUserSelect = 'none';
     rail.setAttribute('data-dragging', '');
     workspace.setAttribute('data-split-resizing', '');
     drawPreview();
@@ -132,7 +134,7 @@ export function WorkspaceDivider({ percent, onResize }: WorkspaceDividerProps) {
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (cancelDragRef.current) return;
+    if (cancelDragRef.current || event.ctrlKey || event.metaKey || event.altKey) return;
     const step = event.shiftKey ? 5 : 2;
     let next: number;
     switch (event.key) {

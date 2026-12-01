@@ -21,6 +21,7 @@ pub const ALLOWED_EXTENSIONS: &[&str] = &["pdf", "docx", "txt", "text", "md"];
 pub const DANGEROUS_EXTENSIONS: &[&str] = &[
     "exe", "iso", "zip", "dll", "bin", "dmg", "tar", "gz", "7z", "rar", "sys",
     "bat", "cmd", "sh", "apk", "msi", "com", "vbs", "ps1", "jar",
+    "app", "pkg", "dylib", "command",
 ];
 
 /// Validates that a file extension is in the allowed whitelist and not dangerous.
@@ -82,6 +83,22 @@ pub fn detect_and_validate(
     if data.starts_with(b"\x7FELF") {
         return Err(StorageError::InvalidDocument(
             "File contains Linux ELF executable binary data. Executable files are strictly prohibited.".into(),
+        ));
+    }
+    if data.len() >= 4
+        && matches!(
+            &data[..4],
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+                | [0xBE, 0xBA, 0xFE, 0xCA]
+        )
+    {
+        return Err(StorageError::InvalidDocument(
+            "File contains macOS Mach-O executable binary data. Executable files are strictly prohibited."
+                .into(),
         ));
     }
     if data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF]) {
@@ -161,7 +178,47 @@ pub fn detect_and_validate(
     )))
 }
 
-/// Sanitizes a filename to protect against path traversal and forbidden filesystem characters.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitizes a filename to protect against path traversal, Windows device/trailing-dot pitfalls,
+/// and forbidden filesystem characters while preserving macOS APFS NFD combining diacritics.
 pub fn sanitize_filename(original: &str) -> String {
     // Normalize both Windows backslashes and Unix slashes so directory components are cleanly separated across all platforms
     let normalized = original.replace('\\', "/");
@@ -170,10 +227,20 @@ pub fn sanitize_filename(original: &str) -> String {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "document".to_string());
 
-    let mut sanitized: String = base
+    // Strip trailing dots and spaces before char mapping so trailing spaces do not turn into '_'
+    let trimmed_base = base.trim_end_matches(|c| c == '.' || c == ' ');
+
+    let mut sanitized: String = trimmed_base
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' || c == '(' || c == ')' {
+            if c.is_alphanumeric()
+                || is_combining_mark(c)
+                || c == '.'
+                || c == '-'
+                || c == '_'
+                || c == '('
+                || c == ')'
+            {
                 c
             } else {
                 '_'
@@ -182,13 +249,21 @@ pub fn sanitize_filename(original: &str) -> String {
         .collect();
 
     // Prevent hidden files (starting with dot), relative traversal markers, or empty filenames
-    if sanitized == ".." || sanitized == "." {
+    if sanitized == ".." || sanitized == "." || sanitized.is_empty() {
         sanitized = "document".to_string();
     } else if sanitized.starts_with('.') {
         sanitized = format!("file{}", sanitized);
     }
+
+    sanitized = sanitized.trim_end_matches(|c| c == '.' || c == ' ').to_string();
     if sanitized.is_empty() {
         sanitized = "document".to_string();
+    }
+
+    // Prefix Windows reserved device names (with or without extensions) with '_'
+    let head = sanitized.split('.').next().unwrap_or("");
+    if is_windows_reserved_name(head) {
+        sanitized = format!("_{}", sanitized);
     }
 
     // Cap length at 96 UTF-8 bytes while preserving extension and valid char boundaries
@@ -205,6 +280,10 @@ pub fn sanitize_filename(original: &str) -> String {
             }
         } else {
             sanitized = truncate_utf8_bytes(&sanitized, 96).to_string();
+        }
+        sanitized = sanitized.trim_end_matches(|c| c == '.' || c == ' ').to_string();
+        if sanitized.is_empty() {
+            sanitized = "document".to_string();
         }
     }
 

@@ -7,6 +7,69 @@ interface ImageLightboxProps {
   onClose: () => void;
 }
 
+export type LightboxShortcutAction = 'close' | 'zoom-in' | 'zoom-out' | 'zoom-reset' | null;
+
+export interface LightboxKeyEventLike {
+  key: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  defaultPrevented?: boolean;
+  isComposing?: boolean;
+  target?: unknown;
+}
+
+function isEditableElementLike(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const el = node as {
+    tagName?: unknown;
+    isContentEditable?: unknown;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable === true) return true;
+  const ceAttr = typeof el.getAttribute === 'function' ? el.getAttribute('contenteditable') : null;
+  if (ceAttr !== null && ceAttr.toLowerCase() !== 'false') return true;
+  if (typeof el.closest === 'function') {
+    if (el.closest('input, textarea, select')) return true;
+    const closestEditable = el.closest('[contenteditable]') as
+      | { getAttribute?: (name: string) => string | null }
+      | null;
+    if (closestEditable) {
+      const val = closestEditable.getAttribute?.('contenteditable');
+      if (val !== 'false') return true;
+    }
+  }
+  return false;
+}
+
+export function resolveLightboxShortcutAction(e: LightboxKeyEventLike): LightboxShortcutAction {
+  if (e.defaultPrevented || e.isComposing || e.altKey) {
+    return null;
+  }
+  const activeElement = typeof document !== 'undefined' ? document.activeElement : null;
+  if (isEditableElementLike(e.target) || isEditableElementLike(activeElement)) {
+    return null;
+  }
+
+  const hasPrimaryModifier = Boolean(e.metaKey || e.ctrlKey);
+  if (e.key === 'Escape' && !hasPrimaryModifier) {
+    return 'close';
+  }
+  if (e.key === '+' || e.key === '=') {
+    return 'zoom-in';
+  }
+  if (e.key === '-' || (hasPrimaryModifier && e.key === '_')) {
+    return 'zoom-out';
+  }
+  if (e.key === '0') {
+    return 'zoom-reset';
+  }
+  return null;
+}
+
 export const ImageLightbox: React.FC<ImageLightboxProps> = ({
   url,
   altText,
@@ -17,13 +80,20 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      const action = resolveLightboxShortcutAction(e);
+      if (!action) return;
+
+      if (e.metaKey || e.ctrlKey || action === 'close') {
+        e.preventDefault();
+      }
+
+      if (action === 'close') {
         onClose();
-      } else if (e.key === '+' || e.key === '=') {
+      } else if (action === 'zoom-in') {
         setScale((prev) => Math.min(2.5, Number((prev + 0.25).toFixed(2))));
-      } else if (e.key === '-') {
+      } else if (action === 'zoom-out') {
         setScale((prev) => Math.max(0.75, Number((prev - 0.25).toFixed(2))));
-      } else if (e.key === '0') {
+      } else if (action === 'zoom-reset') {
         setScale(1);
       }
     };

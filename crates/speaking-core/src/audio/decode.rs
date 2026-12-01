@@ -22,6 +22,16 @@ pub const MAX_AUDIO_FRAMES: usize = 48_000 * 3600 * 12;
 /// guarding against corrupt headers claiming huge frame counts on low-RAM devices.
 const MAX_INITIAL_PREALLOC_FRAMES: usize = 128 * 1024 * 1024;
 
+/// Clamps valid f32 PCM samples to `[-1.0, 1.0]` and sanitizes non-finite values to `0.0`.
+#[inline]
+fn sanitize_pcm_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// Decodes an audio buffer into mono f32 samples using Symphonia.
 fn downmix_buffer_to_mono(buf_ref: GenericAudioBufferRef<'_>, dest: &mut Vec<f32>) -> Result<(), AudioError> {
     macro_rules! process_buffer {
@@ -45,7 +55,7 @@ fn downmix_buffer_to_mono(buf_ref: GenericAudioBufferRef<'_>, dest: &mut Vec<f32
                     dest.reserve(count);
                     dest.extend(plane[..count].iter().map(|&s| {
                         let sample: f32 = s.into_sample();
-                        sample.clamp(-1.0, 1.0)
+                        sanitize_pcm_sample(sample)
                     }));
                 }
             } else if channels == 2 {
@@ -53,9 +63,11 @@ fn downmix_buffer_to_mono(buf_ref: GenericAudioBufferRef<'_>, dest: &mut Vec<f32
                     let count = frames.min(left.len()).min(right.len());
                     dest.reserve(count);
                     dest.extend(left[..count].iter().zip(&right[..count]).map(|(&l, &r)| {
-                        let lf: f32 = l.into_sample();
-                        let rf: f32 = r.into_sample();
-                        ((lf + rf) * 0.5).clamp(-1.0, 1.0)
+                        let lf_raw: f32 = l.into_sample();
+                        let rf_raw: f32 = r.into_sample();
+                        let lf = if lf_raw.is_finite() { lf_raw } else { 0.0 };
+                        let rf = if rf_raw.is_finite() { rf_raw } else { 0.0 };
+                        sanitize_pcm_sample((lf + rf) * 0.5)
                     }));
                 }
             } else {
@@ -68,13 +80,15 @@ fn downmix_buffer_to_mono(buf_ref: GenericAudioBufferRef<'_>, dest: &mut Vec<f32
                         if let Some(plane) = $buf.plane(ch) {
                             for (dst, &s) in out.iter_mut().zip(&plane[..frames]) {
                                 let sample: f32 = s.into_sample();
-                                *dst += sample;
+                                if sample.is_finite() {
+                                    *dst += sample;
+                                }
                             }
                         }
                     }
                     let inv_channels = 1.0f32 / channels as f32;
                     for dst in out.iter_mut() {
-                        *dst = (*dst * inv_channels).clamp(-1.0, 1.0);
+                        *dst = sanitize_pcm_sample(*dst * inv_channels);
                     }
                 }
             }
@@ -100,9 +114,6 @@ fn downmix_buffer_to_mono(buf_ref: GenericAudioBufferRef<'_>, dest: &mut Vec<f32
 /// Decodes an audio file into mono f32 samples and native sample rate.
 pub fn decode_audio<P: AsRef<Path>>(path: P) -> Result<(Vec<f32>, u32), AudioError> {
     let path_ref = path.as_ref();
-    if !path_ref.exists() {
-        return Err(AudioError::FileNotFound(path_ref.display().to_string()));
-    }
 
     let file = File::open(path_ref).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

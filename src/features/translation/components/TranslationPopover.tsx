@@ -14,6 +14,7 @@ import {
 import type { TranslationResponse, IdiomMatch } from '../types';
 import { translateText } from '../api';
 import { getIdiomMeanings } from '../types';
+import { copyTextToClipboard } from '../../../utils/clipboard';
 
 export interface TranslationPopoverProps {
   text: string;
@@ -105,19 +106,19 @@ export const TranslationPopover: React.FC<TranslationPopoverProps> = ({
 
   const handleCopy = async () => {
     if (!data?.translatedText) return;
-    try {
-      await navigator.clipboard.writeText(data.translatedText);
-      setCopied(true);
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = setTimeout(() => {
-        setCopied(false);
-        copyTimerRef.current = null;
-      }, 2000);
-    } catch (err) {
-      console.error('Failed to copy translation', err);
+    const copiedOk = await copyTextToClipboard(data.translatedText);
+    if (!copiedOk) {
+      console.error('Failed to copy translation');
+      return;
     }
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 2000);
   };
 
   const handleRetry = () => {

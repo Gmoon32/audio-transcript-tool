@@ -1,7 +1,8 @@
 /**
- * Stage A — PDF Extractor using pdfjs-dist.
- * Dynamically imports pdfjs-dist so headless Node tests never fail on browser-only
- * worker URLs, and groups PDF text items by Y-coordinate with column & bold inference.
+ * Stage A — PDF Extractor using pdfjs-dist legacy runtime.
+ * Uses the shared legacy pdfjs helper so headless Node tests and macOS WKWebView
+ * avoid unpolyfilled ES2025/2026 APIs and worker blob-URL restrictions,
+ * and groups PDF text items by Y-coordinate with column & bold inference.
  */
 
 import {
@@ -11,6 +12,7 @@ import {
   type DocRun,
   type ExtractedDocument,
 } from './irTypes.ts';
+import { openPdfDocument, type PDFDocumentProxy } from '../utils/pdfjs.ts';
 
 interface PdfTextItemLike {
   str: string;
@@ -153,33 +155,29 @@ function groupPageItemsIntoBlocks(rawItems: PdfTextItemLike[]): DocBlock[] {
 
 export async function extractPdfBlocks(bytes: Uint8Array): Promise<ExtractedDocument> {
   const warnings: string[] = [];
+  let session: Awaited<ReturnType<typeof openPdfDocument>> | null = null;
+  let doc: PDFDocumentProxy | null = null;
   try {
-    const pdfjsLib = await import('pdfjs-dist');
-    if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
-      const { default: workerSrc } = await import('pdfjs-dist/build/pdf.worker.mjs?url');
-      pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
-    }
-    const loadingTask = pdfjsLib.getDocument({
+    session = await openPdfDocument({
       data: bytes.slice(),
       useSystemFonts: true,
       disableFontFace: true,
     });
 
-    const doc = await loadingTask.promise;
+    doc = await session.loadingTask.promise;
     const allBlocks: DocBlock[] = [];
 
-    try {
-      for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
-        const page = await doc.getPage(pageNum);
+    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
+      const page = await doc.getPage(pageNum);
+      try {
         const textContent = await page.getTextContent();
         const pageBlocks = groupPageItemsIntoBlocks(
           textContent.items as PdfTextItemLike[],
         );
         allBlocks.push(...pageBlocks);
+      } finally {
+        page.cleanup?.();
       }
-    } finally {
-      await doc.cleanup().catch(() => {});
-      await loadingTask.destroy().catch(() => {});
     }
 
     return {
@@ -197,5 +195,9 @@ export async function extractPdfBlocks(bytes: Uint8Array): Promise<ExtractedDocu
       warnings,
       sourceFormat: 'pdf',
     };
+  } finally {
+    if (session) {
+      await session.dispose(doc).catch(() => {});
+    }
   }
 }

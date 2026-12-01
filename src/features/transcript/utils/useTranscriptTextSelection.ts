@@ -18,6 +18,45 @@ export function hasTextSelectionInside(container: Element | null): boolean {
   return anchorInside || focusInside;
 }
 
+/**
+ * Returns true if a mouse event should not start or complete drag-to-translate
+ * text selection (non-primary buttons or macOS Ctrl+Click / Cmd+Click).
+ */
+export function shouldIgnoreSelectionMouseEvent(
+  event: Pick<MouseEvent, 'button' | 'ctrlKey' | 'metaKey'>,
+): boolean {
+  return event.button !== 0 || Boolean(event.ctrlKey) || Boolean(event.metaKey);
+}
+
+/**
+ * Returns true when `window.getSelection()` currently holds a non-collapsed
+ * multi-word selection that contains or intersects `target` (e.g. so
+ * right-click / Ctrl+Click inside a multi-word selection preserves it).
+ */
+export function hasMultiWordSelectionContaining(target: Element | null): boolean {
+  if (!target || typeof window === 'undefined') return false;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+
+  const selectedText = sel.toString().trim();
+  if (!selectedText || !/\s/.test(selectedText)) {
+    return false;
+  }
+
+  if (typeof sel.containsNode === 'function') {
+    return sel.containsNode(target, true);
+  }
+
+  const range = sel.getRangeAt(0);
+  if (range && typeof range.intersectsNode === 'function') {
+    return range.intersectsNode(target);
+  }
+
+  const anchorInside = sel.anchorNode !== null && target.contains(sel.anchorNode);
+  const focusInside = sel.focusNode !== null && target.contains(sel.focusNode);
+  return anchorInside || focusInside;
+}
+
 export function useTranscriptTextSelection(onSelect?: TextSelectionHandler) {
   const viewRef = useRef<HTMLDivElement>(null);
 
@@ -28,13 +67,18 @@ export function useTranscriptTextSelection(onSelect?: TextSelectionHandler) {
     let startedInView = false;
 
     const handleMouseDown = (event: MouseEvent) => {
-      if (event.button === 0) {
-        startedInView = event.target instanceof Node && view.contains(event.target);
+      if (shouldIgnoreSelectionMouseEvent(event)) {
+        startedInView = false;
+        return;
       }
+      startedInView = event.target instanceof Node && view.contains(event.target);
     };
 
     const handleMouseUp = (event: MouseEvent) => {
-      if (event.button !== 0 || !startedInView) return;
+      if (shouldIgnoreSelectionMouseEvent(event) || !startedInView) {
+        startedInView = false;
+        return;
+      }
       startedInView = false;
 
       const selection = window.getSelection();

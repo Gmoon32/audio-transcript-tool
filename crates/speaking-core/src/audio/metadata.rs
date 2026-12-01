@@ -11,6 +11,22 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
+/// Estimates uncompressed WAV duration in seconds from file size and actual `bits_per_sample`.
+pub fn compute_wav_fallback_duration_secs(
+    file_size_bytes: u64,
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: Option<u32>,
+) -> f64 {
+    if sample_rate == 0 || channels == 0 || file_size_bytes <= 44 {
+        return 0.0;
+    }
+    let data_bytes = file_size_bytes.saturating_sub(44);
+    let bits = bits_per_sample.filter(|&b| b > 0).unwrap_or(16);
+    let bytes_per_sample = (bits as f64) / 8.0;
+    data_bytes as f64 / (sample_rate as f64 * channels as f64 * bytes_per_sample)
+}
+
 /// Reads metadata (duration, sample rate, channels, codec, file size) from an audio file
 /// using a single file handle.
 pub fn read_audio_metadata<P: AsRef<Path>>(path: P) -> Result<AudioMetadata, AudioError> {
@@ -107,9 +123,12 @@ pub fn read_audio_metadata<P: AsRef<Path>>(path: P) -> Result<AudioMetadata, Aud
     // Fallback: estimate for uncompressed PCM if size is known
     if duration_secs <= 0.0 && sample_rate > 0 && channels > 0 {
         if format == AudioFormat::Wav && file_size_bytes > 44 {
-            let data_bytes = file_size_bytes.saturating_sub(44);
-            let bytes_per_sample = 2; // typical 16-bit
-            duration_secs = data_bytes as f64 / (sample_rate as f64 * channels as f64 * bytes_per_sample as f64);
+            let bits = audio_params
+                .bits_per_coded_sample
+                .or(audio_params.bits_per_sample)
+                .filter(|&b| b > 0);
+            duration_secs =
+                compute_wav_fallback_duration_secs(file_size_bytes, sample_rate, channels, bits);
         }
     }
 

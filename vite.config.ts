@@ -13,6 +13,12 @@ export default defineConfig(({ mode }) => {
     clearScreen: false,
     // The browser preview and the desktop WebView can run simultaneously.
     cacheDir: isDesktop ? "node_modules/.vite-desktop" : undefined,
+    worker: {
+      format: "es",
+    },
+    build: {
+      target: ["es2021", "chrome105", "edge105", "safari15"],
+    },
     server: {
       port: isDesktop ? 1422 : 1420,
       strictPort: true,

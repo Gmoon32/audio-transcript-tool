@@ -418,3 +418,119 @@ fn test_resample_16k_passband_antialias_and_short_clip() {
         .fold(0.0f32, f32::max);
     assert!(max_diff < 0.13, "Unexpected waveform discontinuity across parallel chunks: {max_diff}");
 }
+
+#[test]
+fn test_write_wav_pcm16_atomic_roundtrip_and_non_finite_sanitization() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dest = dir.path().join("sub").join("playable.wav");
+
+    let samples = vec![0.0, 0.5, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.5, -1.5];
+    write_wav_pcm16_atomic(&dest, &samples, 16_000).expect("write_wav_pcm16_atomic");
+    assert!(dest.is_file());
+
+    // Ensure no leftover .tmp files in parent dir
+    let leftover_tmps: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty());
+
+    let meta = read_audio_metadata(&dest).expect("read_audio_metadata");
+    assert_eq!(meta.format, AudioFormat::Wav);
+    assert_eq!(meta.sample_rate, 16_000);
+    assert_eq!(meta.channels, 1);
+
+    let (decoded, sr) = decode_audio(&dest).expect("decode written wav");
+    assert_eq!(sr, 16_000);
+    assert_eq!(decoded.len(), samples.len());
+    assert!(decoded.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    // Non-finite samples must have been sanitized to 0.0
+    assert!(decoded[3].abs() < 1e-4, "NaN sample was not zeroed: {}", decoded[3]);
+    assert!(decoded[4].abs() < 1e-4, "+Inf sample was not zeroed: {}", decoded[4]);
+    assert!(decoded[5].abs() < 1e-4, "-Inf sample was not zeroed: {}", decoded[5]);
+    // Over-range finite samples clamped to +/-1.0
+    assert!((decoded[6] - 1.0).abs() < 1e-3);
+    assert!((decoded[7] + 1.0).abs() < 1e-3);
+
+    // Invalid sample rate rejected cleanly
+    assert!(write_wav_pcm16_atomic(&dir.path().join("bad.wav"), &[0.1], 0).is_err());
+}
+
+#[test]
+fn test_resample_sanitizes_non_finite_samples() {
+    let mut passthrough = vec![0.25, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25];
+    let out_ref = resample_to_16k(&passthrough, 16_000).expect("16k passthrough");
+    assert!(out_ref.iter().all(|s| s.is_finite()));
+    assert_eq!(out_ref[1], 0.0);
+    assert_eq!(out_ref[2], 0.0);
+    assert_eq!(out_ref[3], 0.0);
+
+    let out_owned = resample_to_16k_owned(passthrough.clone(), 16_000).expect("16k owned");
+    assert!(out_owned.iter().all(|s| s.is_finite()));
+    assert_eq!(out_owned[1], 0.0);
+
+    // 44.1k -> 16k with injected non-finite samples must produce 100% finite samples
+    passthrough.resize(4410, 0.25);
+    passthrough[500] = f32::NAN;
+    passthrough[1000] = f32::INFINITY;
+    passthrough[1500] = f32::NEG_INFINITY;
+    let resampled = resample_to_16k(&passthrough, 44_100).expect("44.1k resample");
+    assert!(!resampled.is_empty());
+    assert!(resampled.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+}
+
+#[test]
+fn test_wav_duration_fallback_uses_actual_bits_per_sample() {
+    use crate::audio::metadata::compute_wav_fallback_duration_secs;
+
+    // 24-bit mono at 16 kHz: 48,000 payload bytes = 1.0s (hardcoded 16-bit gave 1.5s)
+    let d24 = compute_wav_fallback_duration_secs(44 + 48_000, 16_000, 1, Some(24));
+    assert!((d24 - 1.0).abs() < 1e-6, "expected 1.0s for 24-bit WAV, got {}", d24);
+
+    // 32-bit stereo at 16 kHz: 128,000 payload bytes = 1.0s (hardcoded 16-bit gave 2.0s)
+    let d32 = compute_wav_fallback_duration_secs(44 + 128_000, 16_000, 2, Some(32));
+    assert!((d32 - 1.0).abs() < 1e-6, "expected 1.0s for 32-bit stereo WAV, got {}", d32);
+
+    // 8-bit mono at 16 kHz: 16,000 payload bytes = 1.0s
+    let d8 = compute_wav_fallback_duration_secs(44 + 16_000, 16_000, 1, Some(8));
+    assert!((d8 - 1.0).abs() < 1e-6, "expected 1.0s for 8-bit WAV, got {}", d8);
+
+    // Streaming 24-bit WAV with unknown data chunk size (0xFFFFFFFF) triggers fallback in read_audio_metadata
+    let mut temp = NamedTempFile::new().unwrap();
+    let sample_rate = 16_000u32;
+    let channels = 1u16;
+    let bits_per_sample = 24u16;
+    let block_align = channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * block_align as u32;
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&u32::MAX.to_le_bytes());
+    header.extend_from_slice(b"WAVE");
+    header.extend_from_slice(b"fmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&channels.to_le_bytes());
+    header.extend_from_slice(&sample_rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&block_align.to_le_bytes());
+    header.extend_from_slice(&bits_per_sample.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&u32::MAX.to_le_bytes());
+    temp.write_all(&header).unwrap();
+    temp.write_all(&vec![0u8; 48_000]).unwrap();
+    temp.flush().unwrap();
+
+    let meta = read_audio_metadata(temp.path()).expect("read streaming 24-bit wav metadata");
+    assert!(
+        (meta.duration_secs - 1.0).abs() < 0.02,
+        "streaming 24-bit WAV duration must be ~1.0s (not 1.5s), got {}",
+        meta.duration_secs
+    );
+}
+
+#[test]
+fn test_detect_audio_format_non_existent_file_returns_not_found() {
+    let err = detect_audio_format("non_existent_audio_probe_99999.wav").unwrap_err();
+    assert!(matches!(err, AudioError::FileNotFound(_)));
+}

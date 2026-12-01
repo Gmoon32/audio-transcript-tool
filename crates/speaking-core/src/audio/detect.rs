@@ -78,11 +78,14 @@ pub fn detect_audio_format_from_extension<P: AsRef<Path>>(path: P) -> AudioForma
 /// Detects audio container format from file magic bytes, falling back to extension.
 pub fn detect_audio_format<P: AsRef<Path>>(path: P) -> Result<AudioFormat, AudioError> {
     let path_ref = path.as_ref();
-    if !path_ref.exists() {
-        return Err(AudioError::FileNotFound(path_ref.display().to_string()));
-    }
 
-    let mut file = File::open(path_ref).map_err(AudioError::IoError)?;
+    let mut file = File::open(path_ref).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AudioError::FileNotFound(path_ref.display().to_string())
+        } else {
+            AudioError::IoError(e)
+        }
+    })?;
     let mut buffer = [0u8; PROBE_BUFFER_SIZE];
     let bytes_read = file.read(&mut buffer).map_err(AudioError::IoError)?;
 

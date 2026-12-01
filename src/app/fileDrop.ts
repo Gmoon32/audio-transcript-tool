@@ -29,6 +29,10 @@ export const BLOCKED_DROP_EXTENSIONS = [
   'vbs',
   'ps1',
   'com',
+  'app',
+  'pkg',
+  'dylib',
+  'command',
 ] as const;
 
 const AUDIO_EXT_SET = new Set<string>(AUDIO_DROP_EXTENSIONS);

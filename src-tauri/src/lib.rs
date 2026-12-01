@@ -151,9 +151,16 @@ pub fn run() {
             let app_dir = resolve_persistent_app_dir(app);
             let db_path = app_dir.join("studio.db");
             let docs_dir = app_dir.join("documents");
+            // Bundled resources (e.g. `Contents/Resources` on macOS) may ship models.
+            let resource_dir = app.path().resource_dir().ok();
 
-            let app_state = AppState::new(db_path, docs_dir, 2)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            let app_state = AppState::new(
+                db_path,
+                docs_dir,
+                crate::state::TRANSCRIPTION_JOB_CONCURRENCY,
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
+            .with_resource_dir(resource_dir);
             app.manage(app_state);
 
             setup_app(app)?;

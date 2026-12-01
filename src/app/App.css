@@ -54,11 +54,15 @@
   --deck-accent: var(--caramel);
   --paper-rule: #DCCAB175;
   --notebook-binding: #899575;
-  --font-sans: "Aptos", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Aptos", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   --font-heading: Georgia, "Times New Roman", serif;
 }
 
 @layer base {
+  html, body {
+    overscroll-behavior: none;
+  }
+
   html, body, #root {
     height: 100%;
     margin: 0;
@@ -709,6 +713,15 @@
 }
 
 * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-color: var(--border-strong);
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover { background-color: var(--text-muted); }
 .no-scrollbar { scrollbar-width: none; }
 .no-scrollbar::-webkit-scrollbar { display: none; }
 .safe-area-pt { padding-top: env(safe-area-inset-top, 0px); }

@@ -20,6 +20,7 @@ import {
   unloadTranslation,
   type HonestModelStatus,
 } from './api';
+import { copyTextToClipboard } from '../../utils/clipboard';
 
 interface ModelMonitorPopoverProps {
   className?: string;
@@ -46,6 +47,16 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
   const [copiedModelsPath, setCopiedModelsPath] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const statusRequestRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const syncStatus = useCallback(async () => {
     const request = ++statusRequestRef.current;
@@ -427,13 +438,17 @@ export const ModelMonitorPopover: React.FC<ModelMonitorPopoverProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        void navigator.clipboard
-                          ?.writeText(status.modelsDir ?? '')
-                          .then(() => {
-                            setCopiedModelsPath(true);
-                            window.setTimeout(() => setCopiedModelsPath(false), 1800);
-                          })
-                          .catch(() => {});
+                        void copyTextToClipboard(status.modelsDir ?? '').then((ok) => {
+                          if (!ok) return;
+                          setCopiedModelsPath(true);
+                          if (copyTimerRef.current !== null) {
+                            clearTimeout(copyTimerRef.current);
+                          }
+                          copyTimerRef.current = setTimeout(() => {
+                            setCopiedModelsPath(false);
+                            copyTimerRef.current = null;
+                          }, 1800);
+                        });
                       }}
                       className="shrink-0 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
                     >

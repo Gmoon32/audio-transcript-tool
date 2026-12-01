@@ -1,0 +1,178 @@
+name: macOS Test DMG Build
+
+on:
+  push:
+    branches:
+      - 'test/**'
+  workflow_dispatch:
+
+concurrency:
+  group: macos-test-build-${{ github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-dmg:
+    name: Test & Build macOS (aarch64 DMG)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CMAKE_OSX_ARCHITECTURES: "arm64"
+      CMAKE_OSX_DEPLOYMENT_TARGET: "11.0"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      WHISPER_DONT_GENERATE_BINDINGS: "1"
+      GGML_NATIVE: "OFF"
+      GGML_CCACHE: "OFF"
+      GGML_CPU_ARM_ARCH: "armv8.2-a+dotprod+fp16"
+      CI: "true"
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install Rust toolchain (pinned to rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: '1.100.0'
+          targets: aarch64-apple-darwin
+
+      - name: Ensure CMake on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null || brew install cmake
+          echo "CMAKE=$(command -v cmake)" >> "$GITHUB_ENV"
+
+      - name: Cache Rust workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: '. -> target'
+          key: macos-test-dmg
+
+      - name: Cache ONNX Runtime prebuilt static archives (ort-sys)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/Library/Caches/ort.pyke.io
+          key: ort-dfbin-macos-aarch64-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Verify frontend, release scripts & legacy PDF.js worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/check-version-sync.mjs
+          node --test scripts/release-scripts.test.mjs
+
+          npm test 2>&1 | tee /tmp/npm-test.log
+          if grep -qE 'Math\.sumPrecise|Please use the legacy build' /tmp/npm-test.log; then
+            echo "::error::Found non-legacy pdfjs-dist warnings in npm test output"
+            exit 1
+          fi
+
+          npx tsc --noEmit
+          npm run build
+          ls -lh dist/assets/pdf.worker-*.js
+
+      - name: Check & test Rust workspace natively on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --workspace
+          cargo test --workspace
+
+      - name: Build macOS ARM64 .app and .dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tauri build --target aarch64-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Verify .app binary, dylibs, signature & .dmg mount
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_ROOT=""
+          for candidate in "target/aarch64-apple-darwin/release/bundle" "src-tauri/target/aarch64-apple-darwin/release/bundle"; do
+            if [[ -d "$candidate" ]]; then
+              BUNDLE_ROOT="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$BUNDLE_ROOT" ]]; then
+            echo "::error::Could not locate macOS bundle directory under target/ or src-tauri/target/"
+            exit 1
+          fi
+
+          APP_PATH=$(find "$BUNDLE_ROOT/macos" -maxdepth 1 -type d -name '*.app' | head -n1 || true)
+          DMG_PATH=$(find "$BUNDLE_ROOT/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n1 || true)
+          if [[ -z "$APP_PATH" || -z "$DMG_PATH" ]]; then
+            echo "::error::Missing .app ($APP_PATH) or .dmg ($DMG_PATH) under $BUNDLE_ROOT"
+            exit 1
+          fi
+
+          BIN_PATH="$APP_PATH/Contents/MacOS/ielts-speaking-studio"
+          if [[ ! -f "$BIN_PATH" ]]; then
+            BIN_PATH=$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f -perm +111 | head -n1 || true)
+          fi
+          if [[ -z "$BIN_PATH" || ! -f "$BIN_PATH" ]]; then
+            echo "::error::No executable binary found inside $APP_PATH/Contents/MacOS"
+            exit 1
+          fi
+
+          echo "=== Mach-O architecture ==="
+          FILE_OUT=$(file "$BIN_PATH")
+          echo "$FILE_OUT"
+          if ! grep -q "arm64" <<< "$FILE_OUT"; then
+            echo "::error::Expected arm64 binary, got: $FILE_OUT"
+            exit 1
+          fi
+
+          echo "=== Linked libraries (otool -L) ==="
+          OTOOL_OUT=$(otool -L "$BIN_PATH")
+          echo "$OTOOL_OUT"
+          if grep -E '/opt/homebrew/|/usr/local/' <<< "$OTOOL_OUT"; then
+            echo "::error::Found non-system Homebrew/local dynamic library dependency!"
+            exit 1
+          fi
+
+          echo "=== Code signature verification ==="
+          if [[ -d "$APP_PATH/Contents/_CodeSignature" ]]; then
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          else
+            codesign --verify --strict --verbose=2 "$BIN_PATH"
+            echo "Note: .app bundle has no _CodeSignature directory (unsigned CI build without Developer ID)."
+          fi
+
+          echo "=== Mounting DMG to verify bundle contents ==="
+          mkdir -p /tmp/dmg-verify
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint /tmp/dmg-verify
+          ls -la /tmp/dmg-verify
+          if [[ ! -d "/tmp/dmg-verify/IELTS Listening Studio.app" ]]; then
+            hdiutil detach /tmp/dmg-verify || true
+            echo "::error::IELTS Listening Studio.app not found inside mounted DMG"
+            exit 1
+          fi
+          hdiutil detach /tmp/dmg-verify
+
+          mkdir -p "$RUNNER_TEMP/macos-installer"
+          cp "$DMG_PATH" "$RUNNER_TEMP/macos-installer/"
+          FINAL_DMG="$RUNNER_TEMP/macos-installer/$(basename "$DMG_PATH")"
+          echo "=== Final DMG checksum & size ==="
+          ls -lh "$FINAL_DMG"
+          shasum -a 256 "$FINAL_DMG"
+
+      - name: Upload macOS ARM64 DMG artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-arm64-dmg
+          path: ${{ runner.temp }}/macos-installer/*.dmg
+          if-no-files-found: error
+          retention-days: 14

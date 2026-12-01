@@ -871,11 +871,13 @@ async fn test_resolve_opus_model_dir_requires_all_model_files() {
     ]);
     assert_eq!(selected, complete_dir);
 
-    let fallback = AppState::select_opus_model_dir(&[empty_dir, partial_dir]);
-    assert_eq!(
+    let fallback = AppState::select_opus_model_dir(&[empty_dir.clone(), partial_dir]);
+    // Never fall back to a CWD-relative "models/..." path (CWD hijack / wrong dir on macOS).
+    assert_ne!(
         fallback,
         std::path::PathBuf::from("models").join("opus-mt-en-vi")
     );
+    assert_eq!(fallback, empty_dir);
 }
 
 #[tokio::test]
@@ -1632,5 +1634,127 @@ async fn test_get_model_status_reports_models_dir_and_availability() {
     let updated = get_model_status_inner(&state).await.expect("updated status");
     assert!(updated.whisper_models_found.iter().any(|m| m == "ggml-tiny.en.bin"));
     assert!(updated.translation_available);
+}
+
+#[tokio::test]
+async fn test_start_transcription_unloads_opus_mt_before_loading_whisper() {
+    let temp_dir = tempdir().expect("create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 1).expect("AppState");
+
+    let wav_bytes = build_minimal_wav(16_000, 300);
+    let imported = import_audio_bytes_inner("speech.wav".to_string(), &wav_bytes, &state)
+        .await
+        .expect("import wav");
+
+    // Mark OPUS-MT loaded in RAM before starting Whisper transcription.
+    state
+        .resource_manager
+        .on_translation_loaded("opus-mt-en-vi-int8")
+        .await;
+    assert!(state.resource_manager.is_translation_loaded());
+
+    let empty_models_dir = temp_dir.path().join("empty_models");
+    fs::create_dir_all(&empty_models_dir).expect("create empty models dir");
+
+    let resp = start_transcription_with_model_dirs(
+        Some(imported.file_path),
+        None,
+        None,
+        Some("base.en".to_string()),
+        None,
+        None,
+        &state,
+        vec![empty_models_dir],
+    )
+    .await
+    .expect("start_transcription_with_model_dirs");
+
+    for _ in 0..40 {
+        let status = state
+            .job_manager
+            .get_job_status(resp.job_id)
+            .await
+            .expect("job status");
+        if matches!(status, JobState::Failed { .. } | JobState::Completed | JobState::Cancelled) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    assert!(
+        !state.resource_manager.is_translation_loaded(),
+        "OPUS-MT translation model must be unloaded before attempting Whisper load"
+    );
+}
+
+#[tokio::test]
+async fn test_import_audio_macos_transcoding_writes_playable_wav_atomically() {
+    use ielts_speaking_studio_lib::commands::{
+        convert_audio_file_to_wav_atomic, import_audio_bytes_with_platform,
+        import_audio_with_options,
+    };
+
+    let temp_dir = tempdir().expect("create temp dir");
+    let state = AppState::new_in_memory(temp_dir.path(), 1).expect("AppState");
+
+    // 1. Direct cross-platform helper produces a canonical PCM16 WAV with zero leftover .tmp files
+    let wav_bytes = build_minimal_wav(22_050, 250);
+    let source_wave = temp_dir.path().join("recording.wave");
+    fs::write(&source_wave, &wav_bytes).expect("write .wave");
+    let direct_wav = temp_dir.path().join("direct_out.wav");
+    convert_audio_file_to_wav_atomic(&source_wave, &direct_wav)
+        .expect("convert_audio_file_to_wav_atomic should succeed");
+    let raw_out = fs::read(&direct_wav).expect("read direct_out.wav");
+    assert_eq!(&raw_out[0..4], b"RIFF");
+    assert_eq!(&raw_out[8..12], b"WAVE");
+
+    // 2. import_audio_with_options with is_macos=false preserves original path (zero-copy)
+    let non_macos = import_audio_with_options(
+        source_wave.to_string_lossy().to_string(),
+        Some(state.audio_dir.clone()),
+        false,
+    )
+    .await
+    .expect("non-macOS import");
+    assert_eq!(non_macos.file_path, source_wave.to_string_lossy().to_string());
+
+    // 3. import_audio_with_options with is_macos=true transcodes .wave into a playable .wav copy
+    let macos_imported = import_audio_with_options(
+        source_wave.to_string_lossy().to_string(),
+        Some(state.audio_dir.clone()),
+        true,
+    )
+    .await
+    .expect("macOS path import should transcode .wave to .wav");
+    assert!(
+        macos_imported.file_path.ends_with(".wav"),
+        "expected playable .wav copy on macOS, got {}",
+        macos_imported.file_path
+    );
+    assert_ne!(
+        macos_imported.file_path,
+        source_wave.to_string_lossy().to_string()
+    );
+    let macos_out = fs::read(&macos_imported.file_path).expect("read macos .wav copy");
+    assert_eq!(&macos_out[0..4], b"RIFF");
+    assert_eq!(macos_imported.format, "Wav");
+
+    // 4. import_audio_bytes_with_platform on macOS saves .wave input as playable .wav atomically
+    let bytes_imported = import_audio_bytes_with_platform(
+        "dropped.wave".to_string(),
+        &wav_bytes,
+        &state,
+        true,
+    )
+    .await
+    .expect("macOS bytes import should save playable .wav");
+    assert!(bytes_imported.file_path.ends_with(".wav"));
+    assert_eq!(bytes_imported.format, "Wav");
+    let leftovers: Vec<_> = fs::read_dir(&state.audio_dir)
+        .expect("read audio_dir")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "atomic WAV write must leave zero .tmp files");
 }
 

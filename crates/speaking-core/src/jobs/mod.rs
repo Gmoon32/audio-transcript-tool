@@ -119,6 +119,7 @@ impl JobManager {
         let now = Utc::now();
         let mut cancelled_ids = Vec::new();
         let mut notifications = Vec::new();
+        let mut to_persist = Vec::new();
 
         {
             let mut jobs_guard = self.jobs.write().await;
@@ -136,9 +137,7 @@ impl JobManager {
                             updated_at: now,
                         };
                         record.job.progress = progress.clone();
-                        if let Some(ref db) = self.db {
-                            let _ = db.save_job(&record.job);
-                        }
+                        to_persist.push(record.job.clone());
                         cancelled_ids.push(job_id);
                         notifications.push(progress);
                     }
@@ -159,6 +158,9 @@ impl JobManager {
                 }
             }
         }
+
+        // Write lock released above; persist off the async runtime.
+        Self::persist_jobs(self.db.clone(), to_persist).await;
 
         for progress in notifications {
             let _ = self.progress_tx.send(progress);
@@ -208,9 +210,7 @@ impl JobManager {
             finished_at: None,
         };
 
-        if let Some(ref db) = self.db {
-            let _ = db.save_job(&job);
-        }
+        Self::persist_jobs(self.db.clone(), vec![job.clone()]).await;
 
         {
             let mut jobs_guard = self.jobs.write().await;
@@ -348,9 +348,7 @@ impl JobManager {
             finished_at: None,
         };
 
-        if let Some(ref db) = self.db {
-            let _ = db.save_job(&job);
-        }
+        Self::persist_jobs(self.db.clone(), vec![job.clone()]).await;
 
         {
             let mut jobs_guard = self.jobs.write().await;
@@ -472,9 +470,10 @@ impl JobManager {
                     updated_at: now,
                 };
                 record.job.progress = progress.clone();
-                if let Some(ref db) = self.db {
-                    let _ = db.save_job(&record.job);
-                }
+                let snapshot = record.job.clone();
+                // Release the write lock before touching SQLite.
+                drop(jobs_guard);
+                Self::persist_jobs(self.db.clone(), vec![snapshot]).await;
                 let _ = self.progress_tx.send(progress);
                 Ok(())
             }
@@ -498,6 +497,28 @@ impl JobManager {
 
     // --- Helper functions for state updates ---
 
+    /// Persists job snapshots to SQLite on the blocking thread pool.
+    ///
+    /// Callers MUST release `jobs.write()` before awaiting this so a slow/locked SQLite
+    /// write never blocks status readers or other job workers on the async runtime.
+    async fn persist_jobs(
+        db: Option<Arc<crate::storage::Database>>,
+        jobs: Vec<TranscriptionJob>,
+    ) {
+        let Some(db) = db else {
+            return;
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for job in &jobs {
+                let _ = db.save_job(job);
+            }
+        })
+        .await;
+    }
+
     async fn update_progress(
         jobs_map: &Arc<RwLock<HashMap<Uuid, JobRecord>>>,
         progress_tx: &broadcast::Sender<JobProgress>,
@@ -516,19 +537,18 @@ impl JobManager {
             updated_at: now,
         };
 
-        {
+        let snapshot = {
             let mut guard = jobs_map.write().await;
-            if let Some(record) = guard.get_mut(&job_id) {
+            guard.get_mut(&job_id).map(|record| {
                 record.job.state = JobState::Running {
                     progress: progress_val,
                     stage,
                 };
                 record.job.progress = progress.clone();
-                if let Some(db_ref) = db {
-                    let _ = db_ref.save_job(&record.job);
-                }
-            }
-        }
+                record.job.clone()
+            })
+        };
+        Self::persist_jobs(db.clone(), snapshot.into_iter().collect()).await;
 
         let _ = progress_tx.send(progress);
     }
@@ -548,17 +568,16 @@ impl JobManager {
             updated_at: now,
         };
 
-        {
+        let snapshot = {
             let mut guard = jobs_map.write().await;
-            if let Some(record) = guard.get_mut(&job_id) {
+            guard.get_mut(&job_id).map(|record| {
                 record.job.state = JobState::Completed;
                 record.job.finished_at = Some(now);
                 record.job.progress = progress.clone();
-                if let Some(db_ref) = db {
-                    let _ = db_ref.save_job(&record.job);
-                }
-            }
-        }
+                record.job.clone()
+            })
+        };
+        Self::persist_jobs(db.clone(), snapshot.into_iter().collect()).await;
 
         let _ = progress_tx.send(progress);
     }
@@ -578,17 +597,16 @@ impl JobManager {
             updated_at: now,
         };
 
-        {
+        let snapshot = {
             let mut guard = jobs_map.write().await;
-            if let Some(record) = guard.get_mut(&job_id) {
+            guard.get_mut(&job_id).map(|record| {
                 record.job.state = JobState::Cancelled;
                 record.job.finished_at = Some(now);
                 record.job.progress = progress.clone();
-                if let Some(db_ref) = db {
-                    let _ = db_ref.save_job(&record.job);
-                }
-            }
-        }
+                record.job.clone()
+            })
+        };
+        Self::persist_jobs(db.clone(), snapshot.into_iter().collect()).await;
 
         let _ = progress_tx.send(progress);
     }
@@ -609,17 +627,16 @@ impl JobManager {
             updated_at: now,
         };
 
-        {
+        let snapshot = {
             let mut guard = jobs_map.write().await;
-            if let Some(record) = guard.get_mut(&job_id) {
+            guard.get_mut(&job_id).map(|record| {
                 record.job.state = JobState::Failed { error };
                 record.job.finished_at = Some(now);
                 record.job.progress = progress.clone();
-                if let Some(db_ref) = db {
-                    let _ = db_ref.save_job(&record.job);
-                }
-            }
-        }
+                record.job.clone()
+            })
+        };
+        Self::persist_jobs(db.clone(), snapshot.into_iter().collect()).await;
 
         let _ = progress_tx.send(progress);
     }
@@ -805,6 +822,53 @@ mod tests {
         let loaded_finished = db.get_job(job_id).expect("job in db finished");
         assert_eq!(loaded_finished.state, JobState::Completed);
         assert!(loaded_finished.finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cancel_paths_persist_to_database_and_release_write_lock() {
+        let db = Arc::new(crate::storage::Database::open_in_memory().expect("db open"));
+        let manager = JobManager::with_database(1, db.clone());
+
+        let _blocker = manager
+            .submit_custom_job("blocker".to_string(), |flag, _tx, _id| {
+                Box::pin(async move {
+                    for _ in 0..40 {
+                        if flag.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .expect("blocker submit");
+        let queued_a = manager
+            .submit_transcription_job("a.wav".to_string(), "base.en".to_string(), None)
+            .await
+            .expect("submit a");
+        let queued_b = manager
+            .submit_transcription_job("b.wav".to_string(), "base.en".to_string(), None)
+            .await
+            .expect("submit b");
+
+        manager.cancel_job(queued_a).await.expect("cancel a");
+        assert_eq!(db.get_job(queued_a).expect("a in db").state, JobState::Cancelled);
+
+        // The write lock must be released after cancel_job persisted (no deadlock on read).
+        let read = tokio::time::timeout(Duration::from_millis(500), manager.list_jobs())
+            .await
+            .expect("jobs map must not stay write-locked");
+        assert_eq!(read.len(), 3);
+
+        let cancelled = manager.cancel_all_active().await;
+        assert!(cancelled.contains(&queued_b));
+        assert_eq!(db.get_job(queued_b).expect("b in db").state, JobState::Cancelled);
+
+        let count = tokio::time::timeout(Duration::from_millis(500), manager.active_job_count())
+            .await
+            .expect("jobs map must not stay write-locked after cancel_all_active");
+        assert!(count <= 1);
     }
 
     #[tokio::test]

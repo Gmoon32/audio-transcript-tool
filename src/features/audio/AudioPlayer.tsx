@@ -83,6 +83,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   const progressBarRef = useRef<HTMLSpanElement | null>(null);
   const thumbRef = useRef<HTMLSpanElement | null>(null);
   const rangeInputRef = useRef<HTMLInputElement | null>(null);
+  const isScrubbingRef = useRef<boolean>(false);
+  const stopScrubbingCleanupRef = useRef<(() => void) | null>(null);
   const showMillisecondsRef = useRef<boolean>(showMilliseconds);
   showMillisecondsRef.current = showMilliseconds;
 
@@ -118,7 +120,9 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
         thumbRef.current.style.left = `${progressPercent}%`;
       }
       if (rangeInputRef.current) {
-        rangeInputRef.current.value = String(timeMs);
+        if (!isScrubbingRef.current) {
+          rangeInputRef.current.value = String(timeMs);
+        }
         rangeInputRef.current.setAttribute(
           'aria-valuetext',
           formatTime(timeMs, showMillisecondsRef.current),
@@ -129,6 +133,47 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
     syncScrubberDom();
     return clock.subscribe(syncScrubberDom);
   }, [clock, durationMs, showMilliseconds]);
+
+  useEffect(() => {
+    return () => {
+      stopScrubbingCleanupRef.current?.();
+      stopScrubbingCleanupRef.current = null;
+    };
+  }, []);
+
+  const stopScrubbing = useCallback(() => {
+    stopScrubbingCleanupRef.current?.();
+    stopScrubbingCleanupRef.current = null;
+    if (!isScrubbingRef.current) return;
+    isScrubbingRef.current = false;
+    if (rangeInputRef.current) {
+      rangeInputRef.current.value = String(clock.getTimeMs());
+    }
+  }, [clock]);
+
+  const startScrubbing = useCallback(() => {
+    if (isScrubbingRef.current) return;
+    isScrubbingRef.current = true;
+
+    const handleEnd = () => {
+      stopScrubbing();
+    };
+    window.addEventListener('pointerup', handleEnd);
+    window.addEventListener('pointercancel', handleEnd);
+    window.addEventListener('mouseup', handleEnd);
+    window.addEventListener('touchend', handleEnd);
+    window.addEventListener('touchcancel', handleEnd);
+    window.addEventListener('blur', handleEnd);
+
+    stopScrubbingCleanupRef.current = () => {
+      window.removeEventListener('pointerup', handleEnd);
+      window.removeEventListener('pointercancel', handleEnd);
+      window.removeEventListener('mouseup', handleEnd);
+      window.removeEventListener('touchend', handleEnd);
+      window.removeEventListener('touchcancel', handleEnd);
+      window.removeEventListener('blur', handleEnd);
+    };
+  }, [stopScrubbing]);
 
   const togglePlay = playback?.togglePlay;
   const handlePlayPause = useCallback(() => {
@@ -310,6 +355,14 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
               max={durationMs || 100}
               defaultValue={initialTimeMs}
               disabled={!hasAudioSource}
+              onPointerDown={startScrubbing}
+              onMouseDown={startScrubbing}
+              onTouchStart={startScrubbing}
+              onPointerUp={stopScrubbing}
+              onPointerCancel={stopScrubbing}
+              onMouseUp={stopScrubbing}
+              onTouchEnd={stopScrubbing}
+              onBlur={stopScrubbing}
               onChange={handleScrubChange}
               data-playback-shortcut
               aria-label="Audio playback scrubber"

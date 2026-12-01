@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use ort::{
@@ -18,18 +18,51 @@ use crate::translation::normalizer::TranslationNormalizer;
 /// Process-wide singleton ONNX Runtime environment.
 /// `ort` v2 allows only one `Environment` per process; keeping it in a `OnceLock`
 /// guarantees safe model `unload()` + reload and multi-engine instantiation.
-static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+/// Process-wide ORT environment. Stored as `Mutex<Option<_>>` (instead of a `OnceLock` holding
+/// a `Result`) so a transient init failure (e.g. dylib not yet extracted, AV scanner lock)
+/// is retried on the next call rather than cached forever.
+static ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);
+
+/// Maximum encoder input length. MarianMT/OPUS-MT has 512 positional embeddings; capping at
+/// 510 keeps headroom so overly long inputs never index past the embedding table.
+pub(crate) const MAX_ENCODER_TOKENS: usize = 510;
+
+/// Returns the cached value in `slot`, or runs `init` and caches it only on success.
+pub(crate) fn get_or_init_retryable<T: Clone, E>(
+    slot: &Mutex<Option<T>>,
+    init: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(value) = guard.as_ref() {
+        return Ok(value.clone());
+    }
+    let value = init()?;
+    *guard = Some(value.clone());
+    Ok(value)
+}
+
+/// Truncates encoder input ids to `MAX_ENCODER_TOKENS`, keeping the trailing EOS token
+/// when the original sequence was EOS-terminated.
+pub(crate) fn cap_encoder_tokens(mut ids: Vec<i64>) -> Vec<i64> {
+    if ids.len() <= MAX_ENCODER_TOKENS {
+        return ids;
+    }
+    let ended_with_eos = ids.last() == Some(&OpusMtEngine::EOS_TOKEN);
+    ids.truncate(MAX_ENCODER_TOKENS);
+    if ended_with_eos {
+        if let Some(last) = ids.last_mut() {
+            *last = OpusMtEngine::EOS_TOKEN;
+        }
+    }
+    ids
+}
 
 pub(crate) fn get_ort_environment() -> Result<Environment, TranslationError> {
-    let res = ORT_ENV.get_or_init(|| {
+    get_or_init_retryable(&ORT_ENV, || {
         ort::init()
             .build()
-            .map_err(|e| format!("Failed to init ORT environment: {}", e))
-    });
-    match res {
-        Ok(env) => Ok(env.clone()),
-        Err(msg) => Err(TranslationError::Ort(msg.clone())),
-    }
+            .map_err(|e| TranslationError::Ort(format!("Failed to init ORT environment: {}", e)))
+    })
 }
 
 /// Abstract translation engine trait.
@@ -225,12 +258,23 @@ impl OpusMtEngine {
 
     /// Lazily loads the ONNX sessions and tokenizer if not already loaded.
     fn ensure_loaded(&self, intra_threads: usize) -> Result<(), TranslationError> {
+        self.lock_and_ensure_loaded(intra_threads).map(|_| ())
+    }
+
+    /// Acquires the sessions lock and lazily loads the sessions while holding it, returning
+    /// the held guard. Callers that run inference MUST use this guard instead of calling
+    /// `ensure_loaded()` and re-locking, which would let a concurrent `unload()` slip in
+    /// between the two lock acquisitions (TOCTOU).
+    fn lock_and_ensure_loaded(
+        &self,
+        intra_threads: usize,
+    ) -> Result<MutexGuard<'_, Option<OpusSessions>>, TranslationError> {
         let mut guard = self.sessions.lock().map_err(|e| {
             TranslationError::Internal(format!("Failed to acquire sessions lock: {}", e))
         })?;
 
         if guard.is_some() {
-            return Ok(());
+            return Ok(guard);
         }
 
         let encoder_path = self.models_dir.join("encoder_model_quantized.onnx");
@@ -291,7 +335,7 @@ impl OpusMtEngine {
             tokenizer,
         });
 
-        Ok(())
+        Ok(guard)
     }
 
     /// Computes a deterministic SHA256 cache key for source text and model name.
@@ -311,10 +355,7 @@ impl OpusMtEngine {
         num_beams: usize,
         max_tokens_opt: Option<usize>,
     ) -> Result<(String, usize), TranslationError> {
-        self.ensure_loaded(self.intra_threads)?;
-        let mut guard = self.sessions.lock().map_err(|e| {
-            TranslationError::Internal(format!("Failed to acquire sessions lock: {}", e))
-        })?;
+        let mut guard = self.lock_and_ensure_loaded(self.intra_threads)?;
         let sessions = guard.as_mut().ok_or_else(|| {
             TranslationError::Internal("Sessions not initialized".to_string())
         })?;
@@ -341,7 +382,8 @@ impl OpusMtEngine {
             .encode(input_text, true)
             .map_err(|e| TranslationError::Tokenizer(format!("Tokenizer encode error: {}", e)))?;
 
-        let input_ids_vec: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
+        let input_ids_vec: Vec<i64> =
+            cap_encoder_tokens(encoding.get_ids().iter().map(|&id| id as i64).collect());
         let seq_len = input_ids_vec.len();
         if seq_len == 0 {
             return Ok(DecodedPass {
@@ -749,7 +791,8 @@ impl OpusMtEngine {
             .encode(input_text, true)
             .map_err(|e| TranslationError::Tokenizer(format!("Tokenizer encode error: {}", e)))?;
 
-        let input_ids_vec: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
+        let input_ids_vec: Vec<i64> =
+            cap_encoder_tokens(encoding.get_ids().iter().map(|&id| id as i64).collect());
         let seq_len = input_ids_vec.len();
         if seq_len == 0 {
             return Ok(DecodedPass {
@@ -2178,11 +2221,7 @@ impl TranslationEngine for OpusMtEngine {
 
         // 3. Ensure ONNX sessions loaded
         let threads = options.intra_threads.unwrap_or(self.intra_threads);
-        self.ensure_loaded(threads)?;
-
-        let mut guard = self.sessions.lock().map_err(|e| {
-            TranslationError::Internal(format!("Failed to acquire sessions lock: {}", e))
-        })?;
+        let mut guard = self.lock_and_ensure_loaded(threads)?;
         let sessions = guard.as_mut().ok_or_else(|| {
             TranslationError::Internal("Sessions not initialized after ensure_loaded".to_string())
         })?;
@@ -2285,6 +2324,69 @@ impl TranslationEngine for MockTranslationEngine {
 #[cfg(test)]
 mod engine_unit_tests {
     use super::*;
+
+    #[test]
+    fn test_retryable_env_init_retries_after_transient_failure_then_caches() {
+        let slot: Mutex<Option<u32>> = Mutex::new(None);
+        let mut calls = 0u32;
+
+        let first: Result<u32, String> = get_or_init_retryable(&slot, || {
+            calls += 1;
+            Err("transient dylib load failure".to_string())
+        });
+        assert!(first.is_err());
+
+        // A failed init must NOT be cached permanently: the next call retries.
+        let second: Result<u32, String> = get_or_init_retryable(&slot, || {
+            calls += 1;
+            Ok(42)
+        });
+        assert_eq!(second, Ok(42));
+
+        // Once successful, the value is cached and init is not called again.
+        let third: Result<u32, String> = get_or_init_retryable(&slot, || {
+            calls += 1;
+            Ok(7)
+        });
+        assert_eq!(third, Ok(42));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn test_cap_encoder_tokens_truncates_to_max_and_preserves_eos() {
+        assert_eq!(MAX_ENCODER_TOKENS, 510);
+
+        let short = vec![5i64, 6, 7, OpusMtEngine::EOS_TOKEN];
+        assert_eq!(cap_encoder_tokens(short.clone()), short);
+
+        let mut long: Vec<i64> = (1..=1000).map(|i| i as i64).collect();
+        long.push(OpusMtEngine::EOS_TOKEN);
+        let capped = cap_encoder_tokens(long);
+        assert_eq!(capped.len(), MAX_ENCODER_TOKENS);
+        assert_eq!(*capped.last().unwrap(), OpusMtEngine::EOS_TOKEN);
+        assert_eq!(capped[0], 1);
+        assert_eq!(capped[MAX_ENCODER_TOKENS - 2], (MAX_ENCODER_TOKENS - 1) as i64);
+
+        let no_eos: Vec<i64> = (1..=600).map(|i| i as i64).collect();
+        let capped_no_eos = cap_encoder_tokens(no_eos);
+        assert_eq!(capped_no_eos.len(), MAX_ENCODER_TOKENS);
+        assert_eq!(*capped_no_eos.last().unwrap(), MAX_ENCODER_TOKENS as i64);
+    }
+
+    #[test]
+    fn test_lock_and_ensure_loaded_reports_missing_model_and_keeps_sessions_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = OpusMtEngine::new(dir.path());
+        match engine.lock_and_ensure_loaded(1) {
+            Err(TranslationError::ModelNotFound(_)) => {}
+            Err(other) => panic!("Expected ModelNotFound, got {:?}", other),
+            Ok(_) => panic!("Expected ModelNotFound, got loaded sessions"),
+        }
+        assert!(!engine.is_loaded());
+        // The lock must have been released on error (no deadlock on next access).
+        engine.unload();
+        assert!(!engine.is_loaded());
+    }
 
     #[test]
     fn test_strip_carrier_artifacts_utf8_lowercase_expansion_no_panic() {

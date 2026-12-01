@@ -6,7 +6,98 @@
 
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import type { PlaybackRate, UseAudioPlaybackReturn } from './types';
-import { createPlaybackClock } from './playbackClock';
+import { createPlaybackClock } from './playbackClock.ts';
+
+/**
+ * Returns finite positive duration in whole milliseconds, or null for
+ * non-finite (e.g. WKWebView `Infinity` / `NaN`) or non-positive durations.
+ */
+export function parseFinitePositiveDurationMs(durationSeconds: number): number | null {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    return null;
+  }
+  const durationMs = Math.round(durationSeconds * 1000);
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    return null;
+  }
+  return durationMs;
+}
+
+/**
+ * Applies `targetMs` to `audio.currentTime` only when `readyState >= 1`,
+ * returning `null` if applied or `targetMs` if queued until `loadedmetadata`
+ * (or if Safari throws `InvalidStateError`).
+ */
+export function applyOrQueueAudioSeek(
+  audio: { readyState: number; currentTime: number },
+  targetMs: number,
+): number | null {
+  const safeMs = Number.isFinite(targetMs) && targetMs > 0 ? targetMs : 0;
+  if (audio.readyState < 1) {
+    return safeMs;
+  }
+  try {
+    audio.currentTime = safeMs / 1000;
+    return null;
+  } catch {
+    return safeMs;
+  }
+}
+
+/**
+ * Formats an HTMLMediaElement `MediaError` into a user-friendly message,
+ * mapping `MediaError.code` 1-4 when Safari/WKWebView leaves `message` empty.
+ */
+export function formatMediaErrorMessage(
+  error: { code?: number; message?: string } | null | undefined,
+): string {
+  const rawMessage = typeof error?.message === 'string' ? error.message.trim() : '';
+  if (rawMessage) {
+    return rawMessage;
+  }
+
+  switch (error?.code) {
+    case 1:
+      return 'Audio loading was aborted.';
+    case 2:
+      return 'A network or file read error occurred while loading the audio.';
+    case 3:
+      return 'The audio file could not be decoded or may be corrupted.';
+    case 4:
+      return 'This audio format or source is not supported.';
+    default:
+      return 'Failed to load audio source.';
+  }
+}
+
+/**
+ * Maps `audio.play()` rejection errors, distinguishing `NotSupportedError` from
+ * `NotAllowedError` and returning `null` when playback was cancelled by `AbortError`.
+ */
+export function formatPlayErrorMessage(err: unknown): string | null {
+  const errObj =
+    err && typeof err === 'object' ? (err as { name?: unknown; message?: unknown }) : null;
+  const name = typeof errObj?.name === 'string' ? errObj.name : '';
+  const message =
+    err instanceof Error
+      ? err.message.trim()
+      : typeof errObj?.message === 'string'
+        ? errObj.message.trim()
+        : typeof err === 'string'
+          ? err.trim()
+          : '';
+
+  if (name === 'AbortError') {
+    return null;
+  }
+  if (name === 'NotSupportedError') {
+    return 'This audio format or source is not supported for playback.';
+  }
+  if (name === 'NotAllowedError') {
+    return 'Unable to play audio. User interaction may be required.';
+  }
+  return message || 'Unable to play audio.';
+}
 
 interface UseAudioPlaybackOptions {
   src?: string | null;
@@ -82,12 +173,17 @@ export function useAudioPlayback({
   initialVolume = 1.0,
   autoPlay = false,
 }: UseAudioPlaybackOptions = {}): UseAudioPlaybackReturn {
+  const safeInitialDurationMs =
+    Number.isFinite(initialDurationMs) && initialDurationMs > 0 ? initialDurationMs : 0;
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const lastClockNotifiedMsRef = useRef<number>(-1);
   const previousBlobUrlRef = useRef<string | null>(null);
   const prevSrcPropRef = useRef<string | null | undefined>(src);
-  const durationMsRef = useRef<number>(initialDurationMs);
+  const durationMsRef = useRef<number>(safeInitialDurationMs);
+  const playbackRateRef = useRef<PlaybackRate>(1.0);
+  const pendingSeekMsRef = useRef<number | null>(null);
   const isPlayingRef = useRef<boolean>(false);
   const isBufferingRef = useRef<boolean>(false);
 
@@ -104,7 +200,7 @@ export function useAudioPlayback({
   const [audioSource, setAudioSource] = useState<string | null>(src);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [clock] = useState(createPlaybackClock);
-  const [durationMs, setDurationMs] = useState<number>(initialDurationMs);
+  const [durationMs, setDurationMs] = useState<number>(safeInitialDurationMs);
   const [playbackRate, setPlaybackRateState] = useState<PlaybackRate>(1.0);
   const [volume, setVolumeState] = useState<number>(initialVolume);
   const [isMuted, setIsMuted] = useState<boolean>(false);
@@ -115,11 +211,12 @@ export function useAudioPlayback({
   const listenersRef = useRef<Set<PlaybackTimeListener>>(new Set());
 
   const clampTimeMs = useCallback((ms: number): number => {
+    const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
     const dur = durationMsRef.current;
-    if (dur > 0) {
-      return Math.max(0, Math.min(ms, dur));
+    if (Number.isFinite(dur) && dur > 0) {
+      return Math.min(safeMs, dur);
     }
-    return Math.max(0, ms);
+    return safeMs;
   }, []);
 
   const emitClock = useCallback(
@@ -149,7 +246,9 @@ export function useAudioPlayback({
         return anchor.lastEmittedMs;
       }
 
-      const rawAudioMs = clampTimeMs(audio.currentTime * 1000);
+      const rawAudioMs = Number.isFinite(audio.currentTime)
+        ? clampTimeMs(audio.currentTime * 1000)
+        : anchor.lastEmittedMs;
       const rate = audio.playbackRate || 1.0;
 
       if (audio.paused || isBufferingRef.current) {
@@ -233,21 +332,37 @@ export function useAudioPlayback({
     }
 
     const onLoadedMetadata = () => {
-      if (audio) {
-        const dur = Math.round(audio.duration * 1000);
-        if (dur && !isNaN(dur) && dur > 0) {
-          durationMsRef.current = dur;
-          setDurationMs(dur);
-        }
-        isBufferingRef.current = false;
-        setIsBuffering(false);
-        setError(null);
+      if (!audio) return;
+      const dur = parseFinitePositiveDurationMs(audio.duration);
+      if (dur !== null) {
+        durationMsRef.current = dur;
+        setDurationMs(dur);
       }
+
+      const savedRate = playbackRateRef.current;
+      audio.defaultPlaybackRate = savedRate;
+      audio.playbackRate = savedRate;
+      anchorRef.current.rate = savedRate;
+
+      if (pendingSeekMsRef.current !== null) {
+        const targetMs = clampTimeMs(pendingSeekMsRef.current);
+        pendingSeekMsRef.current = applyOrQueueAudioSeek(audio, targetMs);
+        if (pendingSeekMsRef.current === null) {
+          const playingNow = !audio.paused && !isBufferingRef.current;
+          const ms = resetAnchor(targetMs, playingNow, false);
+          emitClock(ms, isPlayingRef.current, true);
+        }
+      }
+
+      isBufferingRef.current = false;
+      setIsBuffering(false);
+      setError(null);
     };
 
     const onDurationChange = () => {
-      if (audio && audio.duration && !isNaN(audio.duration)) {
-        const dur = Math.round(audio.duration * 1000);
+      if (!audio) return;
+      const dur = parseFinitePositiveDurationMs(audio.duration);
+      if (dur !== null) {
         durationMsRef.current = dur;
         setDurationMs(dur);
       }
@@ -281,6 +396,7 @@ export function useAudioPlayback({
     const onEnded = () => {
       isPlayingRef.current = false;
       isBufferingRef.current = false;
+      pendingSeekMsRef.current = null;
       setIsPlaying(false);
       setIsEnded(true);
       setIsBuffering(false);
@@ -289,7 +405,8 @@ export function useAudioPlayback({
         rafIdRef.current = null;
       }
       if (audio) {
-        const endMs = Math.round(audio.duration * 1000) || durationMsRef.current || 0;
+        const finiteDur = parseFinitePositiveDurationMs(audio.duration);
+        const endMs = finiteDur ?? (durationMsRef.current > 0 ? durationMsRef.current : 0);
         const ms = resetAnchor(endMs, false, false);
         emitClock(ms, false, true);
       }
@@ -304,6 +421,7 @@ export function useAudioPlayback({
     const onPlaying = () => {
       isPlayingRef.current = true;
       isBufferingRef.current = false;
+      setIsPlaying(true);
       setIsBuffering(false);
       if (audio) {
         const now = performance.now();
@@ -360,8 +478,9 @@ export function useAudioPlayback({
       }
       if (audio?.error) {
         console.warn('Audio playback error:', audio.error);
-        setError(audio.error.message || 'Failed to load audio source');
+        setError(formatMediaErrorMessage(audio.error));
       }
+      pendingSeekMsRef.current = null;
       isBufferingRef.current = false;
       isPlayingRef.current = false;
       anchorRef.current.isAdvancing = false;
@@ -420,7 +539,9 @@ export function useAudioPlayback({
 
   // Synchronize playbackRate state to HTMLAudioElement without tearing down listeners
   useEffect(() => {
+    playbackRateRef.current = playbackRate;
     if (audioRef.current) {
+      audioRef.current.defaultPlaybackRate = playbackRate;
       audioRef.current.playbackRate = playbackRate;
     }
   }, [playbackRate]);
@@ -450,11 +571,15 @@ export function useAudioPlayback({
 
     const tick = () => {
       const audio = audioRef.current;
-      if (audio && !audio.paused) {
+      if (!audio || !isPlayingRef.current) {
+        rafIdRef.current = null;
+        return;
+      }
+      if (!audio.paused && !audio.seeking && !isBufferingRef.current) {
         const ms = sampleClockMs(performance.now());
         emitClock(ms, true);
-        rafIdRef.current = requestAnimationFrame(tick);
       }
+      rafIdRef.current = requestAnimationFrame(tick);
     };
 
     rafIdRef.current = requestAnimationFrame(tick);
@@ -478,6 +603,7 @@ export function useAudioPlayback({
         audio.removeAttribute('src');
         audio.load();
       }
+      pendingSeekMsRef.current = null;
       isPlayingRef.current = false;
       isBufferingRef.current = false;
       durationMsRef.current = 0;
@@ -490,8 +616,13 @@ export function useAudioPlayback({
       return;
     }
 
+    const savedRate = playbackRateRef.current;
     audio.src = audioSource;
+    audio.defaultPlaybackRate = savedRate;
+    audio.playbackRate = savedRate;
     audio.load();
+    audio.defaultPlaybackRate = savedRate;
+    audio.playbackRate = savedRate;
     isPlayingRef.current = false;
     isBufferingRef.current = false;
     const ms = resetAnchor(0, false, false);
@@ -509,17 +640,20 @@ export function useAudioPlayback({
 
   // Handle src prop change from parent only when the prop itself changes
   useEffect(() => {
+    const safePropDurationMs =
+      Number.isFinite(initialDurationMs) && initialDurationMs > 0 ? initialDurationMs : 0;
     if (src !== prevSrcPropRef.current) {
       prevSrcPropRef.current = src;
+      pendingSeekMsRef.current = null;
       if (src !== undefined) {
         setAudioSource(src);
       }
-      const nextDuration = src ? Math.max(0, initialDurationMs) : 0;
+      const nextDuration = src ? safePropDurationMs : 0;
       durationMsRef.current = nextDuration;
       setDurationMs(nextDuration);
-    } else if (src && durationMsRef.current === 0 && initialDurationMs > 0) {
-      durationMsRef.current = initialDurationMs;
-      setDurationMs(initialDurationMs);
+    } else if (src && durationMsRef.current === 0 && safePropDurationMs > 0) {
+      durationMsRef.current = safePropDurationMs;
+      setDurationMs(safePropDurationMs);
     }
   }, [src, initialDurationMs]);
 
@@ -536,7 +670,10 @@ export function useAudioPlayback({
       setIsBuffering(false);
     } catch (err) {
       console.warn('Failed to play audio:', err);
-      setError('Unable to play audio. User interaction may be required.');
+      const message = formatPlayErrorMessage(err);
+      if (message !== null) {
+        setError(message);
+      }
       isPlayingRef.current = false;
       isBufferingRef.current = false;
       setIsPlaying(false);
@@ -568,12 +705,13 @@ export function useAudioPlayback({
   const seek = useCallback(
     (timeMs: number) => {
       const audio = audioRef.current;
-      const dur = durationMsRef.current;
-      const clampedMs = Math.max(0, dur > 0 ? Math.min(timeMs, dur) : timeMs);
+      const clampedMs = clampTimeMs(timeMs);
       const advancing = Boolean(audio && !audio.paused && !isBufferingRef.current);
 
       if (audio) {
-        audio.currentTime = clampedMs / 1000;
+        pendingSeekMsRef.current = applyOrQueueAudioSeek(audio, clampedMs);
+      } else {
+        pendingSeekMsRef.current = null;
       }
 
       const now = performance.now();
@@ -582,14 +720,14 @@ export function useAudioPlayback({
         basePerfMs: now,
         lastRawAudioMs: clampedMs,
         lastEmittedMs: clampedMs,
-        rate: audio?.playbackRate || 1.0,
+        rate: audio?.playbackRate || playbackRateRef.current || 1.0,
         isAdvancing: advancing,
         hasAudioTickedSincePlay: false,
       };
 
       emitClock(clampedMs, isPlayingRef.current, true);
     },
-    [emitClock],
+    [clampTimeMs, emitClock],
   );
 
   // Jump relative milliseconds using the live interpolated clock
@@ -608,8 +746,10 @@ export function useAudioPlayback({
       anchorRef.current.baseAudioMs = currentMs;
       anchorRef.current.basePerfMs = performance.now();
       anchorRef.current.rate = rate;
+      playbackRateRef.current = rate;
       setPlaybackRateState(rate);
       if (audioRef.current) {
+        audioRef.current.defaultPlaybackRate = rate;
         audioRef.current.playbackRate = rate;
       }
     },
@@ -662,8 +802,9 @@ export function useAudioPlayback({
       previousBlobUrlRef.current = null;
     }
 
+    pendingSeekMsRef.current = null;
     setAudioSource(newSrc);
-    const nextDuration = initialDurMs > 0 ? initialDurMs : 0;
+    const nextDuration = Number.isFinite(initialDurMs) && initialDurMs > 0 ? initialDurMs : 0;
     durationMsRef.current = nextDuration;
     setDurationMs(nextDuration);
   }, []);
@@ -671,9 +812,16 @@ export function useAudioPlayback({
   // Reset audio playback state
   const reset = useCallback(() => {
     const audio = audioRef.current;
+    pendingSeekMsRef.current = null;
     if (audio) {
       audio.pause();
-      audio.currentTime = 0;
+      if (audio.readyState >= 1) {
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // Ignore Safari InvalidStateError on unloaded/error element
+        }
+      }
       if (audio.hasAttribute('src')) {
         audio.removeAttribute('src');
         audio.load();

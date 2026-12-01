@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use speaking_core::alignment::{align_words_with_options, AlignmentOptions, SpokenEnglishMode};
 use speaking_core::audio::{
-    decode_and_resample, detect_audio_format, detect_audio_format_from_bytes, read_audio_metadata,
+    decode_and_resample, decode_audio, detect_audio_format, detect_audio_format_from_bytes,
+    read_audio_metadata, write_wav_pcm16_atomic,
 };
 use speaking_core::models::audio::AudioFormat;
 use speaking_core::models::documents::{DocumentAnnotation, DocumentAnnotationInput, DocumentMetadata};
@@ -606,11 +607,77 @@ pub fn percent_decode_utf8(input: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+fn extract_raw_extension(raw_name: &str) -> Option<String> {
+    let base = raw_name.rsplit(['/', '\\']).next().unwrap_or("");
+    let (_, ext) = base.rsplit_once('.')?;
+    let trimmed = ext.replace('\0', "").trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.contains(' ') {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn needs_macos_wav_transcode(ext: Option<&str>, format: AudioFormat) -> bool {
+    matches!(ext, Some("ogg" | "oga" | "wave")) || format == AudioFormat::Ogg
+}
+
+fn atomic_write_bytes(dest_path: &Path, bytes: &[u8]) -> Result<(), CommandError> {
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let stem = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let temp_path = parent.join(format!(".{}.{}.tmp", stem, Uuid::new_v4()));
+    if let Err(err) = std::fs::write(&temp_path, bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(CommandError::from(err));
+    }
+    speaking_core::storage::atomic_replace_file(&temp_path, dest_path).map_err(CommandError::from)
+}
+
+/// Decodes an audio file via `decode_audio` and writes a playable mono 16-bit PCM WAV
+/// atomically via `write_wav_pcm16_atomic`. Used on macOS when importing `.ogg` or `.wave`
+/// files so WKWebView has a reliable, standards-compliant WAV source.
+pub fn convert_audio_file_to_wav_atomic(
+    source_path: &Path,
+    dest_wav_path: &Path,
+) -> Result<(), speaking_core::errors::AudioError> {
+    let (samples, sample_rate) = decode_audio(source_path)?;
+    write_wav_pcm16_atomic(dest_wav_path, &samples, sample_rate)
+}
+
+fn refresh_translation_engine_blocking(
+    translation_engine: &crate::state::ManagedTranslationEngine,
+    app_dir: &Path,
+    resource_dir: Option<&Path>,
+    database: &Arc<speaking_core::storage::Database>,
+) -> bool {
+    let resolved = AppState::resolve_opus_model_dir_with_resources(app_dir, resource_dir);
+    translation_engine.refresh_dir_if_needed(resolved, database)
+}
+
 /// Core testable implementation of `import_audio_bytes`.
 pub async fn import_audio_bytes_inner(
     file_name: String,
     bytes: &[u8],
     state: &AppState,
+) -> Result<ImportAudioBytesResponse, CommandError> {
+    import_audio_bytes_with_platform(file_name, bytes, state, cfg!(target_os = "macos")).await
+}
+
+/// Platform-parameterised implementation of `import_audio_bytes`. When `is_macos` is true and
+/// the payload is `.ogg`/`.wave`, decodes via `decode_audio` and saves a playable `.wav` copy
+/// via `write_wav_pcm16_atomic`.
+pub async fn import_audio_bytes_with_platform(
+    file_name: String,
+    bytes: &[u8],
+    state: &AppState,
+    is_macos: bool,
 ) -> Result<ImportAudioBytesResponse, CommandError> {
     ensure_not_updating(state)?;
 
@@ -622,19 +689,53 @@ pub async fn import_audio_bytes_inner(
         ));
     }
 
-    let (display_name, safe_disk_name) = sanitize_audio_file_name(&file_name, bytes)?;
+    let original_ext = extract_raw_extension(&file_name);
+    let (mut display_name, safe_disk_name) = sanitize_audio_file_name(&file_name, bytes)?;
     let audio_dir = state.audio_dir.clone();
     let owned_bytes = bytes.to_vec();
 
     tokio::task::spawn_blocking(move || {
-        // Hash in-memory buffer directly instead of re-reading from disk after writing
-        let sha256 = speaking_core::storage::cache::compute_sha256(&owned_bytes);
-
         std::fs::create_dir_all(&audio_dir)?;
         let audio_id = Uuid::new_v4();
-        let saved_path = audio_dir.join(format!("{}_{}", audio_id, safe_disk_name));
+        let detected_fmt = detect_audio_format_from_bytes(&owned_bytes);
+        let should_transcode =
+            is_macos && needs_macos_wav_transcode(original_ext.as_deref(), detected_fmt);
 
-        std::fs::write(&saved_path, &owned_bytes)?;
+        let (saved_path, sha256) = if should_transcode {
+            let wav_disk_name = {
+                let path = Path::new(&safe_disk_name);
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("recording");
+                format!("{}.wav", stem)
+            };
+            let wav_dest = audio_dir.join(format!("{}_{}", audio_id, wav_disk_name));
+            let raw_temp = audio_dir.join(format!(".{}_raw.tmp", audio_id));
+            if let Err(err) = std::fs::write(&raw_temp, &owned_bytes) {
+                let _ = std::fs::remove_file(&raw_temp);
+                return Err(CommandError::from(err));
+            }
+            let convert_res = convert_audio_file_to_wav_atomic(&raw_temp, &wav_dest);
+            let _ = std::fs::remove_file(&raw_temp);
+            convert_res.map_err(CommandError::from)?;
+
+            if let Some(stem) = Path::new(&display_name).file_stem().and_then(|s| s.to_str()) {
+                if !stem.is_empty() {
+                    display_name = format!("{}.wav", stem);
+                }
+            }
+            let hash = speaking_core::storage::cache::compute_file_sha256(&wav_dest)
+                .unwrap_or_else(|_| speaking_core::storage::cache::compute_sha256(&owned_bytes));
+            (wav_dest, hash)
+        } else {
+            let saved_path = audio_dir.join(format!("{}_{}", audio_id, safe_disk_name));
+            atomic_write_bytes(&saved_path, &owned_bytes)?;
+            // Hash in-memory buffer directly instead of re-reading from disk after writing
+            let hash = speaking_core::storage::cache::compute_sha256(&owned_bytes);
+            (saved_path, hash)
+        };
 
         let metadata = match read_audio_metadata(&saved_path) {
             Ok(meta) => meta,
@@ -864,6 +965,7 @@ pub async fn start_transcription_with_model_dirs(
 
     let database = state.database.clone();
     let resource_manager = state.resource_manager.clone();
+    let translation_engine = state.translation_engine.clone();
     let job_runtime = state.job_runtime.clone();
     let worker_audio_path = target_path.clone();
     let worker_model_name = model_name.clone();
@@ -909,23 +1011,66 @@ pub async fn start_transcription_with_model_dirs(
                         return Ok(());
                     }
 
-                    // Verify audio file exists before decoding
-                    if !Path::new(&worker_audio_path).is_file() {
-                        return Err(format!("Audio file not found on disk: {}", worker_audio_path));
-                    }
+                    // Open audio directly off the async runtime without `.exists()` / `.is_file()`
+                    // pre-checks so macOS TCC PermissionDenied is never masked as missing file.
+                    let check_audio_path = PathBuf::from(&worker_audio_path);
+                    tokio::task::spawn_blocking(move || {
+                        let file = std::fs::File::open(&check_audio_path).map_err(|err| {
+                            if err.kind() == std::io::ErrorKind::NotFound {
+                                format!("Audio file not found on disk: {}", check_audio_path.display())
+                            } else {
+                                format!(
+                                    "Cannot open audio file '{}': {}",
+                                    check_audio_path.display(),
+                                    err
+                                )
+                            }
+                        })?;
+                        let meta = file.metadata().map_err(|err| {
+                            format!(
+                                "Cannot inspect audio file '{}': {}",
+                                check_audio_path.display(),
+                                err
+                            )
+                        })?;
+                        if !meta.is_file() {
+                            return Err(format!(
+                                "Audio path is not a regular file: {}",
+                                check_audio_path.display()
+                            ));
+                        }
+                        Ok::<_, String>(())
+                    })
+                    .await
+                    .map_err(|e| format!("Audio preflight task failed: {}", e))??;
+
+                    // Unload OPUS-MT ONNX sessions before loading Whisper so unified/low RAM
+                    // devices never hold both translation and ASR models resident together.
+                    let te_unload = translation_engine.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        te_unload.unload();
+                    })
+                    .await;
+                    resource_manager.on_translation_unloaded().await;
 
                     // 1. Locate a real local Whisper GGML `.bin` model on disk
                     let requested_kind = parse_whisper_model_kind(&worker_model_name);
-                    let (resolved_dir, resolved_model_path, resolved_kind) =
-                        match find_local_whisper_model(&model_search_dirs, &requested_kind) {
-                            Some(found) => found,
-                            None => {
-                                return Err(
-                                    "Whisper model file not found. Place ggml-base.en.bin (or ggml-tiny.en.bin) in the project's models/ folder to enable offline transcription."
-                                        .to_string(),
-                                );
-                            }
-                        };
+                    let search_dirs_clone = model_search_dirs.clone();
+                    let requested_kind_clone = requested_kind.clone();
+                    let found_model = tokio::task::spawn_blocking(move || {
+                        find_local_whisper_model(&search_dirs_clone, &requested_kind_clone)
+                    })
+                    .await
+                    .map_err(|e| format!("Whisper model lookup task failed: {}", e))?;
+                    let (resolved_dir, resolved_model_path, resolved_kind) = match found_model {
+                        Some(found) => found,
+                        None => {
+                            return Err(
+                                "Whisper model file not found. Place ggml-base.en.bin (or ggml-tiny.en.bin) in the project's models/ folder to enable offline transcription."
+                                    .to_string(),
+                            );
+                        }
+                    };
 
                     if cancel_flag.load(Ordering::SeqCst) {
                         return Ok(());
@@ -1226,6 +1371,17 @@ pub async fn start_transcription_with_model_dirs(
 
 /// Core testable implementation of path-based zero-copy `import_audio`.
 pub async fn import_audio_inner(raw_path: String) -> Result<ImportAudioResponse, CommandError> {
+    import_audio_with_options(raw_path, None, false).await
+}
+
+/// Platform-parameterised path-based `import_audio`. On macOS (`is_macos = true`), `.ogg` /
+/// `.wave` inputs are decoded via `decode_audio` and saved atomically as a playable `.wav`
+/// copy inside `transcode_dir` via `write_wav_pcm16_atomic` for WKWebView.
+pub async fn import_audio_with_options(
+    raw_path: String,
+    transcode_dir: Option<PathBuf>,
+    is_macos: bool,
+) -> Result<ImportAudioResponse, CommandError> {
     if raw_path.trim().is_empty() {
         return Err(CommandError::new(
             "AUDIO_INVALID_INPUT",
@@ -1236,13 +1392,16 @@ pub async fn import_audio_inner(raw_path: String) -> Result<ImportAudioResponse,
 
     tokio::task::spawn_blocking(move || {
         let path_buf = PathBuf::from(&raw_path);
-        if !path_buf.exists() {
-            return Err(CommandError::from(speaking_core::errors::AudioError::FileNotFound(
-                path_buf.display().to_string(),
-            )));
-        }
-
-        let fs_meta = std::fs::metadata(&path_buf)?;
+        // Inspect metadata directly without `.exists()` so TCC PermissionDenied is not masked.
+        let fs_meta = std::fs::metadata(&path_buf).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                CommandError::from(speaking_core::errors::AudioError::FileNotFound(
+                    path_buf.display().to_string(),
+                ))
+            } else {
+                CommandError::from(err)
+            }
+        })?;
         if fs_meta.is_dir() || !fs_meta.is_file() {
             return Err(CommandError::new(
                 "AUDIO_UNSUPPORTED_FORMAT",
@@ -1251,8 +1410,11 @@ pub async fn import_audio_inner(raw_path: String) -> Result<ImportAudioResponse,
             ));
         }
 
-        if let Some(ext) = path_buf.extension().and_then(|s| s.to_str()) {
-            let ext_lower = ext.to_ascii_lowercase();
+        let original_ext = path_buf
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ref ext_lower) = original_ext {
             if !ALLOWED_AUDIO_EXTENSIONS.contains(&ext_lower.as_str()) {
                 return Err(CommandError::new(
                     "AUDIO_UNSUPPORTED_FORMAT",
@@ -1279,15 +1441,41 @@ pub async fn import_audio_inner(raw_path: String) -> Result<ImportAudioResponse,
             ));
         }
 
-        let metadata = read_audio_metadata(&path_buf)?;
+        let mut metadata = read_audio_metadata(&path_buf)?;
+        let should_transcode =
+            is_macos && needs_macos_wav_transcode(original_ext.as_deref(), metadata.format);
 
-        let file_name = path_buf
+        let mut final_path = path_buf.clone();
+        let mut final_file_path_str = raw_path;
+        let mut final_file_name = path_buf
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "recording.wav".to_string());
 
-        let sha256 = speaking_core::storage::cache::compute_file_sha256(&path_buf).unwrap_or_default();
+        if should_transcode {
+            let out_dir = transcode_dir
+                .or_else(|| path_buf.parent().map(Path::to_path_buf))
+                .unwrap_or_else(std::env::temp_dir);
+            std::fs::create_dir_all(&out_dir)?;
+            let audio_id = Uuid::new_v4();
+            let stem = path_buf
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("recording");
+            let wav_name = format!("{}.wav", stem);
+            let wav_dest = out_dir.join(format!("{}_{}", audio_id, wav_name));
+            convert_audio_file_to_wav_atomic(&path_buf, &wav_dest)?;
+            metadata = read_audio_metadata(&wav_dest)?;
+            final_file_path_str = wav_dest.to_string_lossy().to_string();
+            final_file_name = wav_name;
+            final_path = wav_dest;
+        }
+
+        let sha256 =
+            speaking_core::storage::cache::compute_file_sha256(&final_path).unwrap_or_default();
         let duration_ms = if metadata.duration_secs.is_finite() && metadata.duration_secs > 0.0 {
             (metadata.duration_secs * 1000.0).round() as u64
         } else {
@@ -1296,7 +1484,7 @@ pub async fn import_audio_inner(raw_path: String) -> Result<ImportAudioResponse,
 
         Ok(ImportAudioResponse {
             id: Uuid::new_v4(),
-            file_name,
+            file_name: final_file_name,
             format: format!("{:?}", metadata.format),
             duration_ms,
             sample_rate: metadata.sample_rate,
@@ -1304,24 +1492,30 @@ pub async fn import_audio_inner(raw_path: String) -> Result<ImportAudioResponse,
             file_size_bytes: metadata.file_size_bytes,
             sha256,
             created_at: Utc::now(),
-            file_path: raw_path,
+            file_path: final_file_path_str,
         })
     })
     .await
     .map_err(|e| CommandError::new("TASK_ERROR", format!("Audio import task failed: {}", e), None))?
 }
 
-/// 1. `import_audio`: Validates and probes input audio on disk (zero-copy), returning normalized metadata + `filePath`.
+/// 1. `import_audio`: Validates and probes input audio on disk, returning normalized metadata + `filePath`.
 #[tauri::command]
 pub async fn import_audio(
     file_path: Option<String>,
     path: Option<String>,
+    state: State<'_, AppState>,
 ) -> Result<ImportAudioResponse, CommandError> {
     let raw_path = file_path
         .or(path)
         .ok_or_else(|| CommandError::new("AUDIO_INVALID_INPUT", "Missing filePath parameter", None))?;
 
-    import_audio_inner(raw_path).await
+    import_audio_with_options(
+        raw_path,
+        Some(state.audio_dir.clone()),
+        cfg!(target_os = "macos"),
+    )
+    .await
 }
 
 /// 1b. `import_audio_bytes`: Accepts Tauri v2 raw binary `InvokeBody::Raw` bytes + `x-file-name` header
@@ -1418,7 +1612,16 @@ pub async fn get_transcription_status(
     let transcript_id = if let Some(tid) = runtime.as_ref().and_then(|r| r.transcript_id) {
         Some(tid)
     } else if let Some(sid) = runtime.as_ref().and_then(|r| r.session_id).or(job.session_id) {
-        state.database.get_transcript_by_session(sid).ok().flatten().map(|t| t.id)
+        let db = state.database.clone();
+        tokio::task::spawn_blocking(move || {
+            db.get_transcript_by_session(sid)
+                .ok()
+                .flatten()
+                .map(|t| t.id)
+        })
+        .await
+        .ok()
+        .flatten()
     } else {
         None
     };
@@ -1822,10 +2025,14 @@ pub async fn get_document_metadata(
         .or(id)
         .ok_or_else(|| CommandError::new("INVALID_ARGUMENT", "Missing documentId parameter", None))?;
 
-    let meta = state
-        .document_manager
-        .get_document_metadata(target_id)
-        .map_err(CommandError::from)?;
+    let document_manager = state.document_manager.clone();
+    let meta = tokio::task::spawn_blocking(move || {
+        document_manager
+            .get_document_metadata(target_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))??;
 
     let page_count = meta.page_count.unwrap_or(1);
     let paragraph_count = page_count.max(1) * 4;
@@ -2187,13 +2394,26 @@ pub async fn translate_text_inner(
         .clone()
         .unwrap_or_else(|| "opus-mt-en-vi-int8".to_string());
 
-    state.refresh_translation_engine_if_needed();
-    let engine = state.translation_engine.engine();
-    let task_res = tokio::task::spawn_blocking(move || engine.translate(&text, &opts))
-        .await
-        .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
+    let translation_engine = state.translation_engine.clone();
+    let app_dir = state.app_dir.clone();
+    let resource_dir = state.resource_dir.clone();
+    let database = state.database.clone();
+    let (task_res, is_loaded) = tokio::task::spawn_blocking(move || {
+        refresh_translation_engine_blocking(
+            &translation_engine,
+            &app_dir,
+            resource_dir.as_deref(),
+            &database,
+        );
+        let engine = translation_engine.engine();
+        let res = engine.translate(&text, &opts);
+        let loaded = translation_engine.is_loaded();
+        (res, loaded)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
 
-    if state.translation_engine.is_loaded() {
+    if is_loaded {
         state.resource_manager.on_translation_loaded(&model_name).await;
     }
 
@@ -2228,19 +2448,34 @@ pub async fn translate_transcript_inner(
         .unwrap_or_else(|| "opus-mt-en-vi-int8".to_string());
 
     let transcript = resolve_transcript_inner(Some(session_id), None, state).await?;
-    state.refresh_translation_engine_if_needed();
-    let engine = state.translation_engine.engine();
+    let translation_engine = state.translation_engine.clone();
+    let app_dir = state.app_dir.clone();
+    let resource_dir = state.resource_dir.clone();
+    let database = state.database.clone();
     let sentences = transcript.sentences;
 
-    let task_res = tokio::task::spawn_blocking(move || {
+    let (task_res, is_loaded) = tokio::task::spawn_blocking(move || {
+        refresh_translation_engine_blocking(
+            &translation_engine,
+            &app_dir,
+            resource_dir.as_deref(),
+            &database,
+        );
+        let engine = translation_engine.engine();
         let mut translated_sentences = Vec::with_capacity(sentences.len());
         let mut cached_count = 0usize;
         let mut db_records = Vec::with_capacity(sentences.len());
 
         for (idx, sentence) in sentences.into_iter().enumerate() {
-            let res = engine
-                .translate(&sentence.text, &opts)
-                .map_err(CommandError::from)?;
+            let res = match engine.translate(&sentence.text, &opts) {
+                Ok(r) => r,
+                Err(err) => {
+                    return (
+                        Err(CommandError::from(err)),
+                        translation_engine.is_loaded(),
+                    );
+                }
+            };
             if res.cached {
                 cached_count += 1;
             }
@@ -2257,12 +2492,15 @@ pub async fn translate_transcript_inner(
             });
         }
 
-        Ok::<_, CommandError>((translated_sentences, cached_count, db_records))
+        (
+            Ok::<_, CommandError>((translated_sentences, cached_count, db_records)),
+            translation_engine.is_loaded(),
+        )
     })
     .await
     .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
 
-    if state.translation_engine.is_loaded() {
+    if is_loaded {
         state.resource_manager.on_translation_loaded(&model_name).await;
     }
 
@@ -2378,7 +2616,12 @@ pub async fn get_transcript_translation(
 pub async fn unload_translation_model(
     state: State<'_, AppState>,
 ) -> Result<bool, CommandError> {
-    state.translation_engine.unload();
+    let translation_engine = state.translation_engine.clone();
+    tokio::task::spawn_blocking(move || {
+        translation_engine.unload();
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
     state.resource_manager.on_translation_unloaded().await;
     Ok(true)
 }
@@ -2425,12 +2668,29 @@ fn collect_downloaded_whisper_models(search_dirs: &[PathBuf]) -> Vec<String> {
 pub async fn get_model_status_inner(
     state: &AppState,
 ) -> Result<ModelStatusResponse, CommandError> {
-    state.refresh_translation_engine_if_needed();
+    let search_dirs = state.resolve_model_search_dirs();
+    let translation_engine = state.translation_engine.clone();
+    let app_dir = state.app_dir.clone();
+    let resource_dir = state.resource_dir.clone();
+    let database = state.database.clone();
+
+    let (whisper_models_found, opus_files_present) = tokio::task::spawn_blocking(move || {
+        refresh_translation_engine_blocking(
+            &translation_engine,
+            &app_dir,
+            resource_dir.as_deref(),
+            &database,
+        );
+        let found = collect_downloaded_whisper_models(&search_dirs);
+        let opus_ok = AppState::has_required_opus_files(&translation_engine.current_models_dir());
+        (found, opus_ok)
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
+
     let status = state.resource_manager.get_memory_status().await;
     let models_dir = state.app_dir.join("models").to_string_lossy().to_string();
-    let whisper_models_found = collect_downloaded_whisper_models(&state.resolve_model_search_dirs());
-    let translation_available = status.translation_loaded
-        || AppState::has_required_opus_files(&state.translation_engine.current_models_dir());
+    let translation_available = status.translation_loaded || opus_files_present;
 
     Ok(ModelStatusResponse {
         whisper_loaded: status.whisper_loaded,
@@ -2476,12 +2736,24 @@ pub async fn preload_translation_model(
     state: State<'_, AppState>,
 ) -> Result<bool, CommandError> {
     ensure_not_updating(&state)?;
-    state.refresh_translation_engine_if_needed();
 
-    let engine = state.translation_engine.engine();
-    let res = tokio::task::spawn_blocking(move || engine.preload())
-        .await
-        .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
+    let translation_engine = state.translation_engine.clone();
+    let app_dir = state.app_dir.clone();
+    let resource_dir = state.resource_dir.clone();
+    let database = state.database.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        refresh_translation_engine_blocking(
+            &translation_engine,
+            &app_dir,
+            resource_dir.as_deref(),
+            &database,
+        );
+        let engine = translation_engine.engine();
+        engine.preload()
+    })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", e.to_string(), None))?;
 
     res.map_err(CommandError::from)?;
     state.resource_manager.on_translation_loaded("opus-mt-en-vi-int8").await;

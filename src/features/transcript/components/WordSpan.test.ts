@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
-import type { Word } from '../types.ts';
+import type { Transcript, Word } from '../types.ts';
 import { hasTextSelectionInside } from '../utils/useTranscriptTextSelection.ts';
 
 const SAMPLE_WORD: Word = {
@@ -50,7 +50,7 @@ test('WordSpan and transcript fallback spans render selectable karaoke spans wit
   });
 
   try {
-    const { WordSpan } = (await viteServer.ssrLoadModule(
+    const { WordSpan, handleWordContextMenuEvent } = (await viteServer.ssrLoadModule(
       '/src/features/transcript/components/WordSpan.tsx',
     )) as {
       WordSpan: React.ComponentType<{
@@ -60,6 +60,20 @@ test('WordSpan and transcript fallback spans render selectable karaoke spans wit
         onSeek: (timeMs: number) => void;
         showConfidenceWarning?: boolean;
       }>;
+      handleWordContextMenuEvent: (
+        e: { currentTarget: Element; preventDefault: () => void; stopPropagation: () => void },
+        word: Word,
+        onTranslateWord?: (w: Word) => void,
+      ) => boolean;
+    };
+    const { TranscriptRenderer, scheduleObjectUrlRevoke } = (await viteServer.ssrLoadModule(
+      '/src/features/transcript/components/TranscriptRenderer.tsx',
+    )) as {
+      TranscriptRenderer: React.ComponentType<{
+        transcript: Transcript;
+        onSeek: (ms: number) => void;
+      }>;
+      scheduleObjectUrlRevoke: (url: string, delayMs?: number) => void;
     };
     const { FullScriptView } = (await viteServer.ssrLoadModule(
       '/src/features/transcript/components/FullScriptView.tsx',
@@ -122,6 +136,159 @@ test('WordSpan and transcript fallback spans render selectable karaoke spans wit
       }),
     );
     assertSelectableKaraokeSpans(timelineHtml, 'TimelineView fallback');
+
+    // Verify WordSpan context menu preserves multi-word selection containing the word
+    const prevWindow = globalThis.window;
+    try {
+      const targetWordEl = { id: 'word-el', contains: () => false } as unknown as Element;
+      const otherWordEl = { id: 'other-el', contains: () => false } as unknown as Element;
+      let selectionObj: {
+        isCollapsed: boolean;
+        rangeCount: number;
+        toString: () => string;
+        containsNode: (n: unknown, partial: boolean) => boolean;
+      } = {
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => 'Powerplay strategy today',
+        containsNode: (n, partial) => partial && n === targetWordEl,
+      };
+      (globalThis as unknown as { window: { getSelection: () => typeof selectionObj } }).window = {
+        getSelection: () => selectionObj,
+      };
+
+      const translated: Word[] = [];
+      let prevented = 0;
+      let stopped = 0;
+
+      // Multi-word selection containing target word -> bypassed & preserved
+      const handledMulti = handleWordContextMenuEvent(
+        {
+          currentTarget: targetWordEl,
+          preventDefault: () => {
+            prevented += 1;
+          },
+          stopPropagation: () => {
+            stopped += 1;
+          },
+        },
+        SAMPLE_WORD,
+        (w) => translated.push(w),
+      );
+      assert.equal(handledMulti, false);
+      assert.equal(prevented, 0);
+      assert.equal(stopped, 0);
+      assert.equal(translated.length, 0);
+
+      // Right-clicking word outside multi-word selection -> translates single word
+      const handledOutside = handleWordContextMenuEvent(
+        {
+          currentTarget: otherWordEl,
+          preventDefault: () => {
+            prevented += 1;
+          },
+          stopPropagation: () => {
+            stopped += 1;
+          },
+        },
+        SAMPLE_WORD,
+        (w) => translated.push(w),
+      );
+      assert.equal(handledOutside, true);
+      assert.equal(prevented, 1);
+      assert.equal(stopped, 1);
+      assert.deepEqual(translated, [SAMPLE_WORD]);
+
+      // Single-word selection -> translates single word normally
+      selectionObj = {
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => 'Powerplay',
+        containsNode: () => true,
+      };
+      const handledSingle = handleWordContextMenuEvent(
+        {
+          currentTarget: targetWordEl,
+          preventDefault: () => {
+            prevented += 1;
+          },
+          stopPropagation: () => {
+            stopped += 1;
+          },
+        },
+        SAMPLE_WORD,
+        (w) => translated.push(w),
+      );
+      assert.equal(handledSingle, true);
+      assert.equal(translated.length, 2);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as unknown as { window?: unknown }).window;
+      } else {
+        (globalThis as unknown as { window: unknown }).window = prevWindow;
+      }
+    }
+
+    // Verify TranscriptRenderer avoids select-none ancestor around transcript body and defers URL.revokeObjectURL
+    const sampleTranscript: Transcript = {
+      id: 'tr-1',
+      sessionId: 'sess-1',
+      audioFileId: 'aud-1',
+      audioSha256: 'abc',
+      fullText: 'Powerplay today.',
+      sentences: [
+        {
+          id: 's-1',
+          text: 'Powerplay today.',
+          startMs: 0,
+          endMs: 1200,
+          words: [SAMPLE_WORD],
+        },
+      ],
+      words: [],
+      silences: [],
+      version: 1,
+      mode: 'raw_asr',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    };
+
+    const transcriptHtml = renderToStaticMarkup(
+      React.createElement(TranscriptRenderer, {
+        transcript: sampleTranscript,
+        onSeek: () => {},
+      }),
+    );
+    const beforeTranscriptBody = transcriptHtml.split('data-transcript-content="true"')[0];
+    const rootDivMatch = beforeTranscriptBody.match(/^<div class="([^"]*)"/);
+    assert.ok(rootDivMatch, 'Expected TranscriptRenderer root div');
+    assert.doesNotMatch(
+      rootDivMatch[1],
+      /\bselect-none\b/,
+      'TranscriptRenderer root wrapper must not apply select-none around selectable transcript content',
+    );
+    assert.match(beforeTranscriptBody, /\bselect-text\b/);
+
+    const prevSetTimeout = globalThis.setTimeout;
+    const prevRevokeObjectURL = URL.revokeObjectURL;
+    const scheduledDelays: number[] = [];
+    const revokedUrls: string[] = [];
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number) => {
+      scheduledDelays.push(delay ?? 0);
+      fn();
+      return 1 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    URL.revokeObjectURL = (url: string) => {
+      revokedUrls.push(url);
+    };
+    try {
+      scheduleObjectUrlRevoke('blob:http://localhost/export-1');
+      assert.deepEqual(scheduledDelays, [10_000]);
+      assert.deepEqual(revokedUrls, ['blob:http://localhost/export-1']);
+    } finally {
+      globalThis.setTimeout = prevSetTimeout;
+      URL.revokeObjectURL = prevRevokeObjectURL;
+    }
   } finally {
     await viteServer.close();
   }

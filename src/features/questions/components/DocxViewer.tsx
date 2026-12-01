@@ -8,6 +8,54 @@ interface DocxViewerProps {
   zoom: number;
 }
 
+export interface DocxScaledLayout {
+  zoomRatio: number;
+  wrapperStyle: React.CSSProperties | undefined;
+  sheetStyle: React.CSSProperties | undefined;
+}
+
+const DOCX_MAX_SHEET_WIDTH_PX = 760;
+
+/**
+ * Computes WebKit-safe transform scaling with matching layout dimensions so zooming
+ * avoids non-standard CSS `zoom` and does not clip or leave dead scroll space.
+ */
+export function computeDocxLayoutScale(
+  unscaledWidth: number,
+  unscaledHeight: number,
+  zoom: number,
+): DocxScaledLayout {
+  const zoomRatio = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  if (zoomRatio === 1) {
+    return {
+      zoomRatio: 1,
+      wrapperStyle: undefined,
+      sheetStyle: undefined,
+    };
+  }
+
+  const hasMeasuredSize = unscaledWidth > 0 && unscaledHeight > 0;
+  return {
+    zoomRatio,
+    wrapperStyle: hasMeasuredSize
+      ? {
+          width: `${Math.round(unscaledWidth * zoomRatio)}px`,
+          height: `${Math.round(unscaledHeight * zoomRatio)}px`,
+        }
+      : undefined,
+    sheetStyle: hasMeasuredSize
+      ? {
+          width: `${unscaledWidth}px`,
+          transform: `scale(${zoomRatio})`,
+          transformOrigin: 'top left',
+        }
+      : {
+          transform: `scale(${zoomRatio})`,
+          transformOrigin: 'top center',
+        },
+  };
+}
+
 const DOCX_FLOW_STYLES = `
 .docx-flow-root {
   font-size: 14px;
@@ -50,10 +98,6 @@ const DOCX_FLOW_STYLES = `
   margin-top: 0.25em !important;
   margin-bottom: 0.4em !important;
   line-height: 1.65 !important;
-}
-.docx-flow-root section.docx > article > p {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 3lh;
 }
 .docx-flow-root p:has(> strong:only-child),
 .docx-flow-root h1,
@@ -102,21 +146,28 @@ const DOCX_FLOW_STYLES = `
 `;
 
 export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const sheetRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [sheetSize, setSheetSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
 
   useEffect(() => {
     let isCancelled = false;
     setLoading(true);
     setError(null);
+    const activeContainer = containerRef.current;
 
     const renderDocx = async () => {
-      if (!containerRef.current) return;
+      if (!activeContainer) return;
 
       if (!data || data.byteLength === 0) {
         if (!isCancelled) {
-          containerRef.current.replaceChildren();
+          activeContainer.replaceChildren();
           setError('DOCX file is empty (0 bytes) or unreadable.');
           setLoading(false);
         }
@@ -133,6 +184,7 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
           breakPages: false,
           renderHeaders: true,
           renderFooters: true,
+          useBase64URL: true,
         });
 
         if (!isCancelled && containerRef.current) {
@@ -153,13 +205,53 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
 
     return () => {
       isCancelled = true;
+      activeContainer?.replaceChildren();
     };
   }, [data]);
 
-  const zoomRatio = zoom > 0 ? zoom : 1;
+  useEffect(() => {
+    const scrollEl = scrollContainerRef.current;
+    const sheetEl = sheetRef.current;
+    if (!scrollEl || !sheetEl || loading || error) return;
+
+    const measure = () => {
+      const style = getComputedStyle(scrollEl);
+      const available = Math.max(
+        240,
+        Math.floor(
+          scrollEl.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+        ),
+      );
+      const width = Math.min(available, DOCX_MAX_SHEET_WIDTH_PX);
+      const height = sheetEl.offsetHeight;
+      if (width > 0 && height > 0) {
+        setSheetSize((prev) =>
+          prev.width === width && prev.height === height ? prev : { width, height },
+        );
+      }
+    };
+
+    measure();
+
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+
+    const observer = new ResizeObserver(measure);
+    observer.observe(scrollEl);
+    observer.observe(sheetEl);
+    return () => observer.disconnect();
+  }, [loading, error]);
+
+  const { wrapperStyle, sheetStyle } = computeDocxLayoutScale(
+    sheetSize.width,
+    sheetSize.height,
+    zoom,
+  );
 
   return (
-    <div className="h-full overflow-auto bg-[var(--bg-canvas)] p-4 sm:p-6">
+    <div ref={scrollContainerRef} className="h-full overflow-auto bg-[var(--bg-canvas)] p-4 sm:p-6">
       <style>{DOCX_FLOW_STYLES}</style>
 
       {loading && (
@@ -183,15 +275,18 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({ data, zoom }) => {
 
       {!error && (
         <div
-          className={`document-sheet mx-auto w-full max-w-[760px] overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-7 ${
+          style={wrapperStyle}
+          className={`mx-auto ${wrapperStyle ? 'relative' : 'w-full max-w-[760px]'} ${
             loading ? 'hidden' : 'block'
           }`}
         >
           <div
-            ref={containerRef}
-            style={zoomRatio !== 1 ? { zoom: zoomRatio } : undefined}
-            className="docx-flow-root w-full"
-          />
+            ref={sheetRef}
+            style={sheetStyle}
+            className="document-sheet w-full max-w-[760px] overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-7"
+          >
+            <div ref={containerRef} className="docx-flow-root w-full" />
+          </div>
         </div>
       )}
     </div>

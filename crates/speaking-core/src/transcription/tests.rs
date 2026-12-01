@@ -824,18 +824,147 @@ fn test_shift_and_merge_chunk_segments_preserves_monotonic_global_timestamps() {
 
 #[test]
 fn test_compute_worker_layout_scales_beyond_four_threads_and_respects_model_ram() {
-    use crate::transcription::engine::compute_worker_layout;
+    use crate::transcription::engine::{compute_worker_layout, compute_worker_layout_for_platform};
 
+    // ---- Non-macOS: existing scaling is preserved ----
     // Single chunk on 16-core machine removes old .min(4) cap
-    let (w1, t1) = compute_worker_layout(1, &ModelKind::TinyEn, 16);
+    let (w1, t1) = compute_worker_layout_for_platform(1, &ModelKind::TinyEn, 16, false);
     assert_eq!(w1, 1);
     assert!(t1 > 4, "Expected >4 threads for single chunk on 16 CPUs, got {}", t1);
 
     // Multi-chunk TinyEn on 48-core machine fans out workers x threads
-    let (w48, t48) = compute_worker_layout(40, &ModelKind::TinyEn, 48);
+    let (w48, t48) = compute_worker_layout_for_platform(40, &ModelKind::TinyEn, 48, false);
     assert!(w48 >= 6 && t48 >= 2, "Expected >=6 workers x >=2 threads, got {}x{}", w48, t48);
 
     // MediumEn stays RAM-safe on 4-core/8-thread laptop
-    let (wm, tm) = compute_worker_layout(10, &ModelKind::MediumEn, 8);
+    let (wm, tm) = compute_worker_layout_for_platform(10, &ModelKind::MediumEn, 8, false);
     assert!(wm <= 2 && tm >= 2, "Expected <=2 workers for MediumEn on 8 CPUs, got {}x{}", wm, tm);
+
+    // ---- macOS: workers are capped at 2 (unified memory / Metal contention) ----
+    let (mw1, mt1) = compute_worker_layout_for_platform(1, &ModelKind::TinyEn, 16, true);
+    assert_eq!(mw1, 1);
+    assert!(mt1 >= 1);
+
+    let (mw48, mt48) = compute_worker_layout_for_platform(40, &ModelKind::TinyEn, 48, true);
+    assert!(
+        (1..=2).contains(&mw48) && mt48 >= 1,
+        "Expected <=2 workers on macOS, got {}x{}",
+        mw48,
+        mt48
+    );
+
+    let (mwm, _) = compute_worker_layout_for_platform(10, &ModelKind::MediumEn, 8, true);
+    assert!(mwm <= 2, "Expected <=2 workers for MediumEn on macOS, got {}", mwm);
+
+    // The runtime wrapper must match the current platform's branch exactly.
+    for (chunks, model, cpus) in [
+        (1usize, ModelKind::TinyEn, 16usize),
+        (40, ModelKind::TinyEn, 48),
+        (10, ModelKind::MediumEn, 8),
+    ] {
+        assert_eq!(
+            compute_worker_layout(chunks, &model, cpus),
+            compute_worker_layout_for_platform(chunks, &model, cpus, cfg!(target_os = "macos"))
+        );
+    }
+}
+
+#[test]
+fn test_run_parallel_workers_returns_results_in_input_order() {
+    use crate::transcription::engine::run_parallel_workers;
+
+    let out = run_parallel_workers(
+        25,
+        4,
+        None,
+        || Ok(()),
+        |_state: &mut (), idx: usize| Ok(idx * 10),
+    )
+    .expect("parallel workers should succeed");
+    assert_eq!(out, (0..25).map(|i| i * 10).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_run_parallel_workers_sibling_failure_aborts_remaining_work() {
+    use crate::errors::transcription::TranscriptionError;
+    use crate::transcription::engine::run_parallel_workers;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let processed = AtomicUsize::new(0);
+    let res = run_parallel_workers(
+        200,
+        2,
+        None,
+        || Ok(()),
+        |_state: &mut (), idx: usize| {
+            processed.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                return Err(TranscriptionError::InferenceFailed("boom".to_string()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(idx)
+        },
+    );
+    match res {
+        Err(TranscriptionError::InferenceFailed(msg)) => assert_eq!(msg, "boom"),
+        other => panic!("Expected InferenceFailed(boom), got {:?}", other),
+    }
+    let count = processed.load(Ordering::SeqCst);
+    assert!(
+        count < 20,
+        "Sibling worker should stop picking up chunks after a failure, processed {}",
+        count
+    );
+}
+
+#[test]
+fn test_run_parallel_workers_propagates_worker_panic_as_error() {
+    use crate::errors::transcription::TranscriptionError;
+    use crate::transcription::engine::run_parallel_workers;
+
+    let res = run_parallel_workers(
+        10,
+        3,
+        None,
+        || Ok(()),
+        |_state: &mut (), idx: usize| {
+            if idx == 3 {
+                panic!("simulated whisper worker crash");
+            }
+            Ok(idx)
+        },
+    );
+    match res {
+        Err(TranscriptionError::Internal(msg)) => {
+            assert!(msg.contains("panicked"), "unexpected message: {}", msg);
+            assert!(msg.contains("simulated whisper worker crash"), "unexpected message: {}", msg);
+        }
+        other => panic!("Expected Internal panic error, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_run_parallel_workers_honours_external_cancel_flag() {
+    use crate::errors::transcription::TranscriptionError;
+    use crate::transcription::engine::run_parallel_workers;
+    use std::sync::atomic::AtomicBool;
+
+    let cancel = AtomicBool::new(true);
+    let res = run_parallel_workers(8, 2, Some(&cancel), || Ok(()), |_s: &mut (), idx: usize| Ok(idx));
+    assert!(matches!(res, Err(TranscriptionError::Cancelled)), "got {:?}", res);
+}
+
+#[test]
+fn test_run_parallel_workers_state_init_failure_is_reported() {
+    use crate::errors::transcription::TranscriptionError;
+    use crate::transcription::engine::run_parallel_workers;
+
+    let res: Result<Vec<usize>, TranscriptionError> = run_parallel_workers(
+        8,
+        2,
+        None,
+        || Err(TranscriptionError::InferenceFailed("no state".to_string())),
+        |_s: &mut (), idx: usize| Ok(idx),
+    );
+    assert!(matches!(res, Err(TranscriptionError::InferenceFailed(_))), "got {:?}", res);
 }

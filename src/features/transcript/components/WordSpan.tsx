@@ -1,7 +1,10 @@
 import React, { memo, useCallback } from 'react';
 import type { TimelineWordPayload, Word } from '../types';
 import { formatTimeMs } from '../utils/binarySearch';
-import { hasTextSelectionInside } from '../utils/useTranscriptTextSelection';
+import {
+  hasMultiWordSelectionContaining,
+  hasTextSelectionInside,
+} from '../utils/useTranscriptTextSelection';
 import {
   splitTextByHighlights,
   type SearchMatch,
@@ -89,6 +92,30 @@ export const HighlightedText: React.FC<{
 function hasActiveTranscriptSelection(target: Element): boolean {
   const transcriptRoot = target.closest('[data-transcript-content]');
   return hasTextSelectionInside(transcriptRoot ?? target);
+}
+
+/**
+ * Handles right-click / Ctrl+Click on a transcript word span.
+ * Preserves any existing multi-word `window.getSelection()` containing `currentTarget`
+ * instead of hijacking context menu or collapsing translation to the single word.
+ */
+export function handleWordContextMenuEvent(
+  e: {
+    currentTarget: Element;
+    preventDefault: () => void;
+    stopPropagation: () => void;
+  },
+  word: Word | TimelineWordPayload,
+  onTranslateWord?: (word: Word | TimelineWordPayload) => void,
+): boolean {
+  if (!onTranslateWord) return false;
+  if (hasMultiWordSelectionContaining(e.currentTarget)) {
+    return false;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+  onTranslateWord(word);
+  return true;
 }
 
 export interface FallbackKaraokeSpanProps {
@@ -189,11 +216,7 @@ export const WordSpan: React.FC<WordSpanProps> = memo(({
   };
 
   const handleContextMenu = (e: React.MouseEvent) => {
-    if (onTranslateWord) {
-      e.preventDefault();
-      e.stopPropagation();
-      onTranslateWord(word);
-    }
+    handleWordContextMenuEvent(e, word, onTranslateWord);
   };
 
   const isLowConfidence = showConfidenceWarning && word.confidence < 0.70;

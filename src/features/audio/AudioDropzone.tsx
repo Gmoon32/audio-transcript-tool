@@ -23,6 +23,21 @@ import {
 
 const AUDIO_ACCEPT_ATTR = `${ALLOWED_AUDIO_EXTENSIONS.map((ext) => `.${ext}`).join(',')},audio/*`;
 
+function getAudioErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'string' && err) return err;
+  if (
+    err &&
+    typeof err === 'object' &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string' &&
+    (err as { message: string }).message
+  ) {
+    return (err as { message: string }).message;
+  }
+  return fallback;
+}
+
 export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
   onAudioImported,
   onError,
@@ -78,7 +93,7 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
         onAudioImported(metadata, audioUrl);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to decode audio file';
+      const msg = getAudioErrorMessage(err, 'Failed to decode audio file');
       setErrorMessage(msg);
       onError?.(msg);
     } finally {
@@ -95,9 +110,11 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
     setErrorMessage(null);
     try {
       if (isTauri()) {
+        let selected: string | string[] | null = null;
+        let dialogSucceeded = false;
         try {
           const { open: openFileDialog } = await import('@tauri-apps/plugin-dialog');
-          const selected = await openFileDialog({
+          selected = await openFileDialog({
             multiple: false,
             directory: false,
             filters: [
@@ -107,23 +124,23 @@ export const AudioDropzone: React.FC<AudioDropzoneProps> = ({
               },
             ],
           });
-
-          if (selected && typeof selected === 'string') {
-            const { metadata, sourceUrl } = await importAudio(selected);
-            onAudioImported(metadata, sourceUrl);
-            return;
-          }
+          dialogSucceeded = true;
         } catch (dialogErr) {
           console.warn('Tauri openFileDialog failed, falling back to browser picker:', dialogErr);
           fileInputRef.current?.click();
           return;
         }
+
+        if (dialogSucceeded && selected && typeof selected === 'string') {
+          const { metadata, sourceUrl } = await importAudio(selected);
+          onAudioImported(metadata, sourceUrl);
+        }
       } else {
         fileInputRef.current?.click();
       }
     } catch (err) {
-      console.error('File dialog failed:', err);
-      const msg = err instanceof Error ? err.message : 'Failed to import audio file';
+      console.error('Audio import failed:', err);
+      const msg = getAudioErrorMessage(err, 'Failed to import audio file');
       setErrorMessage(msg);
       onError?.(msg);
     } finally {

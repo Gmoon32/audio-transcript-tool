@@ -44,10 +44,17 @@ interface ImportAudioIpcResponse {
 export const ALLOWED_AUDIO_EXTENSIONS = ['mp3', 'wav', 'wave', 'm4a', 'ogg', 'flac', 'aac'];
 
 /**
+ * Normalizes macOS APFS NFD filenames to Unicode NFC for consistent display & storage.
+ */
+export function normalizeAudioFileName(fileName: string): string {
+  return fileName.normalize('NFC');
+}
+
+/**
  * Checks whether the given filename ends with a supported audio extension.
  */
 export function isAudioExtensionAllowed(fileName: string): boolean {
-  const ext = fileName.split('.').pop()?.toLowerCase() || '';
+  const ext = normalizeAudioFileName(fileName).split('.').pop()?.toLowerCase() || '';
   return ALLOWED_AUDIO_EXTENSIONS.includes(ext);
 }
 
@@ -251,7 +258,9 @@ export async function extractWebAudioMetadata(
   fileOrBlob: File | Blob,
   customName?: string,
 ): Promise<{ metadata: AudioMetadata; audioUrl: string }> {
-  const fileName = customName || (fileOrBlob instanceof File ? fileOrBlob.name : 'audio_track.wav');
+  const fileName = normalizeAudioFileName(
+    customName || (fileOrBlob instanceof File ? fileOrBlob.name : 'audio_track.wav'),
+  );
 
   // Strict extension check
   if (!isAudioExtensionAllowed(fileName)) {
@@ -413,7 +422,9 @@ export async function importAudio(
 
   const metadata: AudioMetadata = {
     id: res.id,
-    fileName: res.fileName || res.file_name || resolvedPath.split(/[/\\]/).pop() || 'audio_track',
+    fileName: normalizeAudioFileName(
+      res.fileName || res.file_name || resolvedPath.split(/[/\\]/).pop() || 'audio_track',
+    ),
     format: res.format,
     durationMs: res.durationMs ?? res.duration_ms ?? 0,
     sampleRate: res.sampleRate ?? res.sample_rate ?? 16000,
@@ -437,9 +448,11 @@ export async function importAudio(
 export async function importAudioBytes(
   file: File,
 ): Promise<{ metadata: AudioMetadata; sourceUrl: string }> {
+  const normalizedName = normalizeAudioFileName(file.name);
+
   // Strict extension check
-  if (!isAudioExtensionAllowed(file.name)) {
-    const ext = file.name.split('.').pop()?.toLowerCase() || 'unknown';
+  if (!isAudioExtensionAllowed(normalizedName)) {
+    const ext = normalizedName.split('.').pop()?.toLowerCase() || 'unknown';
     throw new Error(
       `Unsupported audio format (.${ext}). Supported formats: MP3, WAV, M4A, OGG, FLAC, AAC.`,
     );
@@ -455,7 +468,7 @@ export async function importAudioBytes(
       const bytes = new Uint8Array(buffer);
       const res = await invoke<ImportAudioIpcResponse>('import_audio_bytes', bytes, {
         headers: {
-          'x-file-name': encodeURIComponent(file.name),
+          'x-file-name': encodeURIComponent(normalizedName),
         },
       });
 
@@ -474,8 +487,8 @@ export async function importAudioBytes(
 
       const metadata: AudioMetadata = {
         id: res.id,
-        fileName: res.fileName || res.file_name || file.name,
-        format: res.format || file.name.split('.').pop()?.toUpperCase() || 'WAV',
+        fileName: normalizeAudioFileName(res.fileName || res.file_name || normalizedName),
+        format: res.format || normalizedName.split('.').pop()?.toUpperCase() || 'WAV',
         durationMs: res.durationMs ?? res.duration_ms ?? 0,
         sampleRate: res.sampleRate ?? res.sample_rate ?? 16000,
         channels: res.channels ?? 1,

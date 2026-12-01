@@ -1,10 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.mjs?url';
+import {
+  isBenignPdfError,
+  openPdfDocument,
+  type PDFDocumentProxy,
+  type PdfDocumentSession,
+  type RenderTask,
+} from '../utils/pdfjs';
 import { AlertTriangle } from '../../../ui/icons';
 
-// Configure Vite Web Worker for offline-first pdfjs-dist rendering
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+export const MAX_CANVAS_PIXELS = 16_777_216;
 
 interface PdfViewerProps {
   documentId: string;
@@ -12,6 +16,65 @@ interface PdfViewerProps {
   currentPage: number;
   zoom: number;
   onPageCountLoaded?: (pages: number) => void;
+}
+
+/**
+ * Caps canvas backing-store pixel area to MAX_CANVAS_PIXELS so high-zoom Retina rendering
+ * stays within macOS WKWebView Metal/IOSurface allocation limits while preserving aspect ratio.
+ */
+export function computeCappedCanvasMetrics(
+  viewportWidth: number,
+  viewportHeight: number,
+  devicePixelRatio: number,
+  maxPixels: number = MAX_CANVAS_PIXELS,
+): { width: number; height: number; renderScale: number } {
+  const safeDpr = Math.min(
+    Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1,
+    2.0,
+  );
+  const safeWidth = Math.max(1, viewportWidth);
+  const safeHeight = Math.max(1, viewportHeight);
+  const desiredPixels = safeWidth * safeDpr * (safeHeight * safeDpr);
+  const capFactor = desiredPixels > maxPixels ? Math.sqrt(maxPixels / desiredPixels) : 1;
+  let renderScale = safeDpr * capFactor;
+  let width = Math.max(1, Math.floor(safeWidth * renderScale));
+  let height = Math.max(1, Math.floor(safeHeight * renderScale));
+
+  if (width * height > maxPixels) {
+    const clampRatio = Math.sqrt(maxPixels / (width * height));
+    width = Math.max(1, Math.floor(width * clampRatio));
+    height = Math.max(1, Math.floor(height * clampRatio));
+    renderScale = Math.min(width / safeWidth, height / safeHeight);
+  }
+
+  return { width, height, renderScale };
+}
+
+/**
+ * Releases canvas GPU/IOSurface backing memory immediately on cleanup/unmount.
+ */
+export function releaseCanvasElement(
+  canvas: { width: number; height: number } | null | undefined,
+): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function clearFrameCanvases(
+  frame: HTMLDivElement | null,
+  exceptCanvas?: HTMLCanvasElement,
+): void {
+  if (!frame) return;
+  const existing = frame.querySelectorAll('canvas');
+  for (const canvas of existing) {
+    if (canvas !== exceptCanvas) {
+      releaseCanvasElement(canvas);
+    }
+  }
+  if (!exceptCanvas) {
+    frame.replaceChildren();
+  }
 }
 
 function formatPdfLoadError(err: unknown): string {
@@ -40,19 +103,41 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   zoom,
   onPageCountLoaded,
 }) => {
-  const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(0);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pageFrameRef = useRef<HTMLDivElement>(null);
-  const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
-  const loadingTaskRef = useRef<pdfjsLib.PDFDocumentLoadingTask | null>(null);
+  const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const renderTaskRef = useRef<RenderTask | null>(null);
+  const sessionRef = useRef<PdfDocumentSession | null>(null);
   const renderSeqRef = useRef<number>(0);
 
   const onPageCountLoadedRef = useRef(onPageCountLoaded);
   onPageCountLoadedRef.current = onPageCountLoaded;
+
+  const cancelActiveRenderTask = () => {
+    if (renderTaskRef.current) {
+      try {
+        renderTaskRef.current.cancel();
+      } catch {
+        // Ignored
+      }
+      renderTaskRef.current = null;
+    }
+  };
+
+  // Release all canvas backing stores on component unmount.
+  useEffect(() => {
+    return () => {
+      cancelActiveRenderTask();
+      releaseCanvasElement(activeCanvasRef.current);
+      activeCanvasRef.current = null;
+      clearFrameCanvases(pageFrameRef.current);
+    };
+  }, []);
 
   // Resize the existing canvas with CSS during a split drag and redraw at rest.
   useEffect(() => {
@@ -102,21 +187,22 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     };
   }, []);
 
-  // 1. Load PDF Document from Uint8Array offline-first (no external CDNs)
+  // 1. Load PDF Document from Uint8Array offline-first using legacy PDF.js + dedicated module worker
   useEffect(() => {
     let isCancelled = false;
-    let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
+    let loadedDoc: PDFDocumentProxy | null = null;
+    let activeSession: PdfDocumentSession | null = null;
+
     setLoading(true);
     setError(null);
     setPdfDoc(null);
+    releaseCanvasElement(activeCanvasRef.current);
+    activeCanvasRef.current = null;
+    clearFrameCanvases(pageFrameRef.current);
 
-    if (loadingTaskRef.current) {
-      try {
-        loadingTaskRef.current.destroy().catch(() => {});
-      } catch {
-        // Ignored
-      }
-      loadingTaskRef.current = null;
+    if (sessionRef.current) {
+      void sessionRef.current.dispose(null);
+      sessionRef.current = null;
     }
 
     if (!data || data.byteLength === 0) {
@@ -129,13 +215,19 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       try {
         // Clone buffer to prevent detached ArrayBuffer issues inside PDF.js worker
         const bufferCopy = data.slice();
-        const loadingTask = pdfjsLib.getDocument({
+        const session = await openPdfDocument({
           data: bufferCopy,
           useSystemFonts: true,
         });
-        loadingTaskRef.current = loadingTask;
+        activeSession = session;
 
-        const doc = await loadingTask.promise;
+        if (isCancelled) {
+          void session.dispose(null);
+          return;
+        }
+        sessionRef.current = session;
+
+        const doc = await session.loadingTask.promise;
         loadedDoc = doc;
 
         if (!isCancelled) {
@@ -143,11 +235,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           onPageCountLoadedRef.current?.(doc.numPages);
           setLoading(false);
         } else {
-          doc.cleanup().catch(() => {});
-          loadingTask.destroy().catch(() => {});
+          if (sessionRef.current === session) {
+            sessionRef.current = null;
+          }
+          void session.dispose(doc);
         }
       } catch (err: unknown) {
-        if (!isCancelled) {
+        if (!isCancelled && !isBenignPdfError(err)) {
           console.error('[PdfViewer] Failed to load PDF:', err);
           setError(formatPdfLoadError(err));
           setLoading(false);
@@ -159,37 +253,40 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
     return () => {
       isCancelled = true;
-      if (loadedDoc) {
-        loadedDoc.cleanup().catch(() => {});
+      cancelActiveRenderTask();
+      releaseCanvasElement(activeCanvasRef.current);
+      activeCanvasRef.current = null;
+      clearFrameCanvases(pageFrameRef.current);
+      const sessionToDispose = activeSession ?? sessionRef.current;
+      if (sessionRef.current === sessionToDispose) {
+        sessionRef.current = null;
       }
-      if (loadingTaskRef.current) {
-        loadingTaskRef.current.destroy().catch(() => {});
-        loadingTaskRef.current = null;
+      if (sessionToDispose) {
+        void sessionToDispose.dispose(loadedDoc);
+      } else if (loadedDoc) {
+        void loadedDoc.cleanup().catch(() => {});
       }
     };
   }, [data]);
 
-  // 2. Render Active PDF Page to Canvas with Auto-Fit, Cancellation & DPR Capping (max 2.0)
+  // 2. Render Active PDF Page to Canvas with Auto-Fit, Cancellation & Pixel Area Cap
   useEffect(() => {
     if (!pdfDoc) return;
 
+    let isEffectDisposed = false;
     renderSeqRef.current += 1;
     const currentSeq = renderSeqRef.current;
 
-    if (renderTaskRef.current) {
-      try {
-        renderTaskRef.current.cancel();
-      } catch {
-        // Ignored
-      }
-      renderTaskRef.current = null;
-    }
+    cancelActiveRenderTask();
+
+    let pendingCanvas: HTMLCanvasElement | null = null;
+    let attachedToDom = false;
 
     const renderPage = async () => {
       try {
         const safePage = Math.max(1, Math.min(currentPage, pdfDoc.numPages));
         const page = await pdfDoc.getPage(safePage);
-        if (currentSeq !== renderSeqRef.current) return;
+        if (isEffectDisposed || currentSeq !== renderSeqRef.current) return;
 
         const unscaledViewport = page.getViewport({ scale: 1.0 });
         const contentWidth = containerWidth || 640;
@@ -200,37 +297,58 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         );
         const effectiveScale = baseFitScale * zoom;
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
         const viewport = page.getViewport({ scale: effectiveScale });
+        const { width, height, renderScale } = computeCappedCanvasMetrics(
+          viewport.width,
+          viewport.height,
+          window.devicePixelRatio || 1,
+        );
 
         // Keep the previous canvas visible until the new bitmap is ready.
         const canvas = document.createElement('canvas');
+        pendingCanvas = canvas;
         canvas.className = 'block h-auto w-full';
-        canvas.width = Math.floor(viewport.width * dpr);
-        canvas.height = Math.floor(viewport.height * dpr);
+        canvas.width = width;
+        canvas.height = height;
 
         const ctx = canvas.getContext('2d', { alpha: false });
-        if (!ctx) return;
-
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (!ctx) {
+          releaseCanvasElement(canvas);
+          return;
+        }
 
         const task = page.render({
           canvas,
-          canvasContext: ctx,
           viewport,
+          transform: renderScale !== 1 ? [renderScale, 0, 0, renderScale, 0, 0] : undefined,
         });
         renderTaskRef.current = task;
 
         await task.promise;
 
-        if (currentSeq === renderSeqRef.current) {
+        if (!isEffectDisposed && currentSeq === renderSeqRef.current) {
           renderTaskRef.current = null;
           const frame = pageFrameRef.current;
-          frame?.style.setProperty('--pdf-fit-limit', `${unscaledViewport.width * 1.5}px`);
-          frame?.replaceChildren(canvas);
+          if (frame) {
+            if (activeCanvasRef.current && activeCanvasRef.current !== canvas) {
+              releaseCanvasElement(activeCanvasRef.current);
+            }
+            clearFrameCanvases(frame, canvas);
+            frame.style.setProperty('--pdf-fit-limit', `${unscaledViewport.width * 1.5}px`);
+            frame.replaceChildren(canvas);
+            activeCanvasRef.current = canvas;
+            attachedToDom = true;
+          } else {
+            releaseCanvasElement(canvas);
+          }
+        } else {
+          releaseCanvasElement(canvas);
         }
       } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'RenderingCancelledException') {
+        if (!attachedToDom) {
+          releaseCanvasElement(pendingCanvas);
+        }
+        if (isEffectDisposed || isBenignPdfError(err)) {
           return;
         }
         if (currentSeq === renderSeqRef.current) {
@@ -243,14 +361,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     renderPage();
 
     return () => {
-      if (renderTaskRef.current) {
-        try {
-          renderTaskRef.current.cancel();
-        } catch {
-          // Ignored
-        }
-        renderTaskRef.current = null;
-      }
+      isEffectDisposed = true;
+      cancelActiveRenderTask();
     };
   }, [pdfDoc, currentPage, zoom, containerWidth]);
 

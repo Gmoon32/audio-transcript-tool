@@ -1,5 +1,41 @@
 import { useEffect, useRef, useCallback } from 'react';
 
+export const PROGRAMMATIC_SCROLL_TOLERANCE_PX = 6;
+
+export function isScrollPositionOutOfBounds(
+  scrollTop: number,
+  scrollHeight: number,
+  clientHeight: number,
+): boolean {
+  const maxScroll = Math.max(0, scrollHeight - clientHeight);
+  return scrollTop < 0 || scrollTop > maxScroll;
+}
+
+export function shouldIgnoreScrollEvent(params: {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  expectedScrollTop: number;
+  now: number;
+  programmaticScrollUntil: number;
+}): boolean {
+  if (
+    isScrollPositionOutOfBounds(
+      params.scrollTop,
+      params.scrollHeight,
+      params.clientHeight,
+    )
+  ) {
+    return true;
+  }
+
+  return (
+    params.now <= params.programmaticScrollUntil &&
+    Math.abs(params.scrollTop - params.expectedScrollTop) <=
+      PROGRAMMATIC_SCROLL_TOLERANCE_PX
+  );
+}
+
 export interface SmoothAutoScrollOptions {
   /** Scrollable container ref. */
   containerRef: React.RefObject<HTMLDivElement | null>;
@@ -80,10 +116,16 @@ export function useSmoothAutoScroll({
 
     const onScroll = () => {
       const now = performance.now();
-      // Ignore scroll events produced by our own rAF step or snap
+      // Ignore macOS rubber-band overscroll and our own rAF step/snap events
       if (
-        now <= programmaticScrollUntilRef.current &&
-        Math.abs(container.scrollTop - expectedScrollTopRef.current) <= 2.5
+        shouldIgnoreScrollEvent({
+          scrollTop: container.scrollTop,
+          scrollHeight: container.scrollHeight,
+          clientHeight: container.clientHeight,
+          expectedScrollTop: expectedScrollTopRef.current,
+          now,
+          programmaticScrollUntil: programmaticScrollUntilRef.current,
+        })
       ) {
         return;
       }

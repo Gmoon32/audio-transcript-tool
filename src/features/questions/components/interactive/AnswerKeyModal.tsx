@@ -1,10 +1,68 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
+import {
+  classifyDroppedPath,
+  extractExtension,
+  extractFileName,
+  getRelatedTargetPosition,
+  hasFileTransfer,
+  stepDragEnterCounter,
+  stepDragLeaveCounter,
+  type PanelDragState,
+} from '../../../../app/fileDrop';
+import { registerModalFileDropHandler } from '../../../../app/modalFileDrop';
+import { deleteDocument, importDocument, readDocumentContent } from '../../api';
 import {
   extractAnswerKeyTextFromDocx,
   parseAnswerKey,
   type ParsedTest,
 } from '../../parser';
 import { getAllQuestionNumbers } from './storage';
+
+const ANSWER_KEY_EXTENSIONS = new Set(['txt', 'md', 'text', 'docx']);
+
+function decodeAnswerKeyBytes(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+  }
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+async function readKeyFileBytesFromPath(filePath: string): Promise<Uint8Array> {
+  try {
+    const assetUrl = convertFileSrc(filePath);
+    const response = await fetch(assetUrl);
+    if (response.ok) {
+      return new Uint8Array(await response.arrayBuffer());
+    }
+  } catch {
+    // Fall back to Tauri backend IPC below if asset protocol fetch is unavailable
+  }
+
+  const imported = await importDocument(filePath, null);
+  try {
+    return await readDocumentContent(imported.id);
+  } finally {
+    await deleteDocument(imported.id).catch(() => {});
+  }
+}
+
+function getErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'string' && err) return err;
+  if (
+    err &&
+    typeof err === 'object' &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string'
+  ) {
+    return (err as { message: string }).message;
+  }
+  return String(err);
+}
 
 interface AnswerKeyModalProps {
   parsedTest: ParsedTest;
@@ -15,15 +73,15 @@ interface AnswerKeyModalProps {
   onClose: () => void;
 }
 
-const SAMPLE_PLACEHOLDER = `1. đáp án 1
-2. đáp án 2
-3. đáp án 3
+const SAMPLE_PLACEHOLDER = `1. answer 1
+2. answer 2
+3. answer 3
 ...
 18. B
 19. G
 20. E
 25-26. B, D
-40. Đáp án 40`;
+40. answer 40`;
 
 export const AnswerKeyModal: React.FC<AnswerKeyModalProps> = ({
   parsedTest,
@@ -37,10 +95,11 @@ export const AnswerKeyModal: React.FC<AnswerKeyModalProps> = ({
   const [uploadedFilename, setUploadedFilename] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isReadingFile, setIsReadingFile] = useState<boolean>(false);
-  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [dragState, setDragState] = useState<PanelDragState>('none');
   const [showPreviewTable, setShowPreviewTable] = useState<boolean>(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const readingFileRef = useRef(false);
+  const dragCounterRef = useRef(0);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -75,14 +134,35 @@ export const AnswerKeyModal: React.FC<AnswerKeyModalProps> = ({
     return sortedEntries.filter((e) => !expectedSet.has(e.questionNumber)).length;
   }, [expectedSet, sortedEntries]);
 
+  const extractAndApplyBytes = useCallback(
+    async (fileName: string, ext: string, bytes: Uint8Array) => {
+      const normalizedName = fileName.normalize('NFC');
+      if (bytes.byteLength === 0) {
+        setUploadError(`"${normalizedName}" is empty (0 bytes).`);
+        return;
+      }
+      const extracted =
+        ext === 'docx'
+          ? await extractAnswerKeyTextFromDocx(bytes)
+          : decodeAnswerKeyBytes(bytes);
+
+      if (!extracted.trim()) {
+        setUploadError(`"${normalizedName}" did not contain readable text.`);
+      } else {
+        setDraftText(extracted);
+        setUploadedFilename(normalizedName);
+      }
+    },
+    [],
+  );
+
   const processKeyFile = async (file: File) => {
     if (readingFileRef.current) return;
     setUploadError(null);
-    const lower = file.name.toLowerCase();
-    const isDocx = lower.endsWith('.docx');
-    const isText = lower.endsWith('.txt') || lower.endsWith('.md') || lower.endsWith('.text');
+    const normalizedName = file.name.normalize('NFC');
+    const ext = extractExtension(normalizedName);
 
-    if (!isDocx && !isText) {
+    if (!ANSWER_KEY_EXTENSIONS.has(ext)) {
       setUploadError('Please upload a .txt, .md, or .docx answer key file.');
       return;
     }
@@ -90,27 +170,121 @@ export const AnswerKeyModal: React.FC<AnswerKeyModalProps> = ({
     readingFileRef.current = true;
     setIsReadingFile(true);
     try {
-      let extracted = '';
-      if (isDocx) {
-        const buf = await file.arrayBuffer();
-        extracted = await extractAnswerKeyTextFromDocx(new Uint8Array(buf));
-      } else {
-        extracted = await file.text();
-      }
-
-      if (!extracted.trim()) {
-        setUploadError(`"${file.name}" did not contain readable text.`);
-      } else {
-        setDraftText(extracted);
-        setUploadedFilename(file.name);
-      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await extractAndApplyBytes(normalizedName, ext, bytes);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setUploadError(`Could not read "${file.name}": ${msg}`);
+      setUploadError(`Could not read "${normalizedName}": ${getErrorMessage(err)}`);
     } finally {
       readingFileRef.current = false;
       setIsReadingFile(false);
     }
+  };
+
+  const processKeyPath = useCallback(
+    async (filePath: string) => {
+      if (readingFileRef.current) return;
+      setUploadError(null);
+
+      const fileName = (extractFileName(filePath) || filePath).normalize('NFC');
+      const ext = extractExtension(filePath);
+
+      if (!ANSWER_KEY_EXTENSIONS.has(ext)) {
+        const classified = classifyDroppedPath(filePath);
+        if (classified.kind === 'blocked') {
+          setUploadError(
+            `Blocked file type '.${classified.extension}' (${fileName}). Please select a .txt, .md, or .docx answer key file.`,
+          );
+        } else {
+          setUploadError('Please upload a .txt, .md, or .docx answer key file.');
+        }
+        return;
+      }
+
+      readingFileRef.current = true;
+      setIsReadingFile(true);
+      try {
+        const bytes = await readKeyFileBytesFromPath(filePath);
+        await extractAndApplyBytes(fileName, ext, bytes);
+      } catch (err: unknown) {
+        setUploadError(`Could not read "${fileName}": ${getErrorMessage(err)}`);
+      } finally {
+        readingFileRef.current = false;
+        setIsReadingFile(false);
+      }
+    },
+    [extractAndApplyBytes],
+  );
+
+  const processKeyPathRef = useRef(processKeyPath);
+  processKeyPathRef.current = processKeyPath;
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    const resolveHoverState = (paths: readonly string[]): PanelDragState => {
+      if (!paths || paths.length === 0) return 'none';
+      const hasSupported = paths.some((p) => ANSWER_KEY_EXTENSIONS.has(extractExtension(p)));
+      return hasSupported ? 'valid' : 'invalid';
+    };
+
+    return registerModalFileDropHandler({
+      onDragEnter: (paths) => {
+        setDragState(resolveHoverState(paths));
+      },
+      onDragOver: (paths) => {
+        setDragState((prev) => {
+          const next = resolveHoverState(paths);
+          return prev === next ? prev : next;
+        });
+      },
+      onDragLeave: () => {
+        setDragState('none');
+      },
+      onDrop: async (paths) => {
+        setDragState('none');
+        if (!paths || paths.length === 0) return;
+        const supported = paths.find((p) => ANSWER_KEY_EXTENSIONS.has(extractExtension(p)));
+        await processKeyPathRef.current(supported ?? paths[0]);
+      },
+    });
+  }, []);
+
+  const handleChooseFileClick = async () => {
+    if (readingFileRef.current) return;
+    setUploadError(null);
+
+    if (isTauri()) {
+      let selected: string | string[] | null = null;
+      let dialogSucceeded = false;
+      try {
+        const { open: openFileDialog } = await import('@tauri-apps/plugin-dialog');
+        selected = await openFileDialog({
+          multiple: false,
+          directory: false,
+          filters: [
+            {
+              name: 'Answer Key Files (TXT, MD, DOCX)',
+              extensions: ['txt', 'md', 'text', 'docx'],
+            },
+          ],
+        });
+        dialogSucceeded = true;
+      } catch (dialogErr) {
+        console.warn(
+          '[AnswerKeyModal] Tauri openFileDialog failed, falling back to browser picker:',
+          dialogErr,
+        );
+        fileInputRef.current?.click();
+        return;
+      }
+
+      if (dialogSucceeded && typeof selected === 'string' && selected.length > 0) {
+        await processKeyPath(selected);
+      }
+      return;
+    }
+
+    fileInputRef.current?.click();
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -120,10 +294,45 @@ export const AnswerKeyModal: React.FC<AnswerKeyModalProps> = ({
     e.target.value = '';
   };
 
-  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
-    setIsDragging(false);
+    const relatedPosition = getRelatedTargetPosition(e.currentTarget, e.relatedTarget);
+    dragCounterRef.current = stepDragEnterCounter(dragCounterRef.current, relatedPosition);
+    setDragState('valid');
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = readingFileRef.current ? 'none' : 'copy';
+    if (dragCounterRef.current === 0) {
+      dragCounterRef.current = 1;
+    }
+    if (dragState === 'none') {
+      setDragState('valid');
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const relatedPosition = getRelatedTargetPosition(e.currentTarget, e.relatedTarget);
+    dragCounterRef.current = stepDragLeaveCounter(dragCounterRef.current, relatedPosition);
+    if (dragCounterRef.current === 0) {
+      setDragState('none');
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = 0;
+    setDragState('none');
     const file = e.dataTransfer.files?.[0];
     if (file) {
       await processKeyFile(file);
@@ -159,7 +368,7 @@ export const AnswerKeyModal: React.FC<AnswerKeyModalProps> = ({
               Import or Paste Answer Key
             </h2>
             <p className="mt-0.5 text-xs text-studio-muted">
-              Supports <code className="font-mono text-studio-secondary">1. đáp án 1</code>, ranges{' '}
+              Supports <code className="font-mono text-studio-secondary">1. answer 1</code>, ranges{' '}
               <code className="font-mono text-studio-secondary">25-26. B, D</code>, alternatives{' '}
               <code className="font-mono text-studio-secondary">canteen / cafeteria</code>, and optional{' '}
               <code className="font-mono text-studio-secondary">(the) park</code>.
@@ -189,16 +398,18 @@ export const AnswerKeyModal: React.FC<AnswerKeyModalProps> = ({
 
           {/* File Upload Dropzone */}
           <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setIsDragging(true);
-            }}
-            onDragLeave={() => setIsDragging(false)}
+            data-testid="answer-key-dropzone"
+            data-drag-state={dragState}
+            onDragEnter={handleDragEnter}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
             onDrop={handleDrop}
             className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border-2 border-dashed px-4 py-3 transition-colors ${
-              isDragging
+              dragState === 'valid'
                 ? 'border-studio-accent bg-studio-accent-soft'
-                : 'border-studio-line bg-studio-subtle/60 hover:border-studio-edge'
+                : dragState === 'invalid'
+                  ? 'border-[#C93B2B] bg-[#FEF2F2]'
+                  : 'border-studio-line bg-studio-subtle/60 hover:border-studio-edge'
             }`}
           >
             <input
@@ -212,18 +423,23 @@ export const AnswerKeyModal: React.FC<AnswerKeyModalProps> = ({
               <p className="text-xs font-semibold text-studio-ink">
                 {isReadingFile
                   ? 'Extracting answer key...'
-                  : uploadedFilename
-                    ? `Loaded: ${uploadedFilename}`
-                    : 'Upload answer key file (.txt, .md, or .docx)'}
+                  : dragState === 'invalid'
+                    ? 'Unsupported file type for answer key'
+                    : uploadedFilename
+                      ? `Loaded: ${uploadedFilename}`
+                      : 'Upload answer key file (.txt, .md, or .docx)'}
               </p>
               <p className="text-[11px] text-studio-muted">
-                Drag and drop a file here, or pick one from your computer
+                {dragState === 'invalid'
+                  ? 'Drop a .txt, .md, or .docx file instead.'
+                  : 'Drag and drop a file here, or pick one from your computer'}
               </p>
             </div>
             <button
               type="button"
+              data-testid="choose-answer-key-btn"
               disabled={isReadingFile}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={handleChooseFileClick}
               className="rounded-md border border-studio-edge bg-studio-paper px-3 py-1.5 text-xs font-semibold text-studio-ink shadow-xs hover:bg-studio-subtle disabled:opacity-50"
             >
               {isReadingFile ? 'Reading...' : 'Choose File'}

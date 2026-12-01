@@ -723,6 +723,39 @@ pub(crate) fn compute_worker_layout(
     model_kind: &ModelKind,
     logical_cpus: usize,
 ) -> (usize, i32) {
+    compute_worker_layout_for_platform(
+        num_chunks,
+        model_kind,
+        logical_cpus,
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// Platform-parameterised worker layout. On macOS, Whisper workers are capped at 2 because
+/// unified memory and Metal/Accelerate contention make additional parallel contexts slower
+/// and risk memory pressure; other platforms keep the existing CPU/RAM based scaling.
+pub(crate) fn compute_worker_layout_for_platform(
+    num_chunks: usize,
+    model_kind: &ModelKind,
+    logical_cpus: usize,
+    is_macos: bool,
+) -> (usize, i32) {
+    let (workers, threads_per_worker) =
+        compute_worker_layout_default(num_chunks, model_kind, logical_cpus);
+    if !is_macos || workers <= 2 {
+        return (workers, threads_per_worker);
+    }
+    const MACOS_MAX_WORKERS: usize = 2;
+    let cpus = logical_cpus.max(1);
+    let threads = (cpus / MACOS_MAX_WORKERS).clamp(1, 4) as i32;
+    (MACOS_MAX_WORKERS, threads)
+}
+
+fn compute_worker_layout_default(
+    num_chunks: usize,
+    model_kind: &ModelKind,
+    logical_cpus: usize,
+) -> (usize, i32) {
     let cpus = logical_cpus.max(1);
     if num_chunks <= 1 {
         // Remove the legacy .min(4) cap on multi-core CPUs while avoiding GGML thread thrashing.
@@ -1098,6 +1131,154 @@ unsafe extern "C" fn whisper_progress_trampoline(
     }));
 }
 
+/// Sets the shared `worker_failed` flag if the owning worker thread unwinds from a panic,
+/// so sibling workers stop picking up new chunks.
+struct WorkerPanicGuard<'a> {
+    worker_failed: &'a AtomicBool,
+}
+
+impl Drop for WorkerPanicGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.worker_failed.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+/// Runs `num_items` work items across `workers` scoped threads, each owning its own state
+/// created by `init_state`. Results are returned in input order.
+///
+/// - When any worker fails (error or panic), `worker_failed` is set so siblings abort
+///   instead of continuing to burn CPU on chunks whose output will be discarded.
+/// - Poisoned result mutexes are recovered rather than unwrapped.
+/// - A panicking worker is surfaced as `TranscriptionError::Internal` instead of being
+///   silently ignored at `join()`.
+pub(crate) fn run_parallel_workers<S, T, Init, Work>(
+    num_items: usize,
+    workers: usize,
+    cancel: Option<&AtomicBool>,
+    init_state: Init,
+    work: Work,
+) -> Result<Vec<T>, TranscriptionError>
+where
+    T: Send,
+    Init: Fn() -> Result<S, TranscriptionError> + Sync,
+    Work: Fn(&mut S, usize) -> Result<T, TranscriptionError> + Sync,
+{
+    let workers = workers.max(1).min(num_items.max(1));
+    let next_idx = AtomicUsize::new(0);
+    let worker_failed = Arc::new(AtomicBool::new(false));
+    let slot_results: Vec<std::sync::Mutex<Option<Result<T, TranscriptionError>>>> =
+        (0..num_items).map(|_| std::sync::Mutex::new(None)).collect();
+    let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Acquire));
+
+    let join_outcomes: Vec<std::thread::Result<Result<(), TranscriptionError>>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let worker_failed = Arc::clone(&worker_failed);
+                let next_idx = &next_idx;
+                let slot_results = &slot_results;
+                let init_state = &init_state;
+                let work = &work;
+                handles.push(scope.spawn(move || -> Result<(), TranscriptionError> {
+                    let _guard = WorkerPanicGuard {
+                        worker_failed: &worker_failed,
+                    };
+                    let mut state = match init_state() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            worker_failed.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                    };
+                    loop {
+                        if is_cancelled() {
+                            return Err(TranscriptionError::Cancelled);
+                        }
+                        if worker_failed.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= num_items {
+                            return Ok(());
+                        }
+                        let res = work(&mut state, idx);
+                        let is_err = res.is_err();
+                        if is_err {
+                            worker_failed.store(true, Ordering::Release);
+                        }
+                        *slot_results[idx]
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(res);
+                        if is_err {
+                            return Ok(());
+                        }
+                    }
+                }));
+            }
+            handles.into_iter().map(|h| h.join()).collect()
+        });
+
+    // A panic is the most severe failure: report it first.
+    let mut first_worker_err: Option<TranscriptionError> = None;
+    for outcome in join_outcomes {
+        match outcome {
+            Err(payload) => {
+                return Err(TranscriptionError::Internal(format!(
+                    "Transcription worker panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                )));
+            }
+            Ok(Err(err)) => {
+                if first_worker_err.is_none() {
+                    first_worker_err = Some(err);
+                }
+            }
+            Ok(Ok(())) => {}
+        }
+    }
+
+    let mut collected = Vec::with_capacity(num_items);
+    let mut saw_cancelled = false;
+    let mut missing = false;
+    for slot in slot_results {
+        match slot.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            Some(Ok(value)) => collected.push(value),
+            Some(Err(TranscriptionError::Cancelled)) => saw_cancelled = true,
+            // Real chunk failures take precedence over cancellation side-effects.
+            Some(Err(err)) => return Err(err),
+            None => missing = true,
+        }
+    }
+
+    if let Some(err) = first_worker_err {
+        if !matches!(err, TranscriptionError::Cancelled) {
+            return Err(err);
+        }
+        saw_cancelled = true;
+    }
+    if saw_cancelled || is_cancelled() {
+        return Err(TranscriptionError::Cancelled);
+    }
+    if missing {
+        return Err(TranscriptionError::Internal(
+            "Worker exited without producing chunk result".to_string(),
+        ));
+    }
+    Ok(collected)
+}
+
 unsafe extern "C" fn whisper_abort_trampoline(user_data: *mut c_void) -> bool {
     if user_data.is_null() {
         return false;
@@ -1407,88 +1588,37 @@ impl TranscriptionEngine for WhisperEngine {
             }
             results
         } else {
-            let next_idx = AtomicUsize::new(0);
-            let slot_results: Vec<std::sync::Mutex<Option<Result<(u64, Vec<RawSegment>), TranscriptionError>>>> =
-                (0..chunks.len())
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(|| {
-                        let mut state = match self.context.create_state() {
-                            Ok(s) => s,
-                            Err(e) => {
-                                return Err(TranscriptionError::InferenceFailed(e.to_string()));
-                            }
-                        };
-                        loop {
-                            if cancel_ref.is_some_and(|f| f.load(Ordering::Acquire)) {
-                                return Err(TranscriptionError::Cancelled);
-                            }
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= chunks.len() {
-                                break;
-                            }
-                            let chunk = &chunks[idx];
-                            let slice = &audio_samples[chunk.start_sample..chunk.end_sample];
-                            let start_ms =
-                                ((chunk.start_sample as u64) * 1000) / WHISPER_SAMPLE_RATE as u64;
-                            let end_ms =
-                                ((chunk.end_sample as u64) * 1000) / WHISPER_SAMPLE_RATE as u64;
-                            let local_energy = global_energy
-                                .as_ref()
-                                .and_then(|env| env.slice_ms(start_ms, end_ms));
-                            let res = self
-                                .run_chunk(
-                                    &mut state,
-                                    chunk,
-                                    slice,
-                                    local_energy.as_ref(),
-                                    options,
-                                    threads_per_worker,
-                                    cancel_ref,
-                                    &tracker,
-                                )
-                                .map(|segs| (start_ms, segs));
-                            let is_err = res.is_err();
-                            *slot_results[idx].lock().unwrap() = Some(res);
-                            if is_err {
-                                break;
-                            }
-                        }
-                        Ok(())
-                    }));
-                }
-
-                for h in handles {
-                    if let Ok(Err(err)) = h.join() {
-                        if matches!(err, TranscriptionError::Cancelled) {
-                            return Err(TranscriptionError::Cancelled);
-                        }
-                        return Err(err);
-                    }
-                }
-                Ok(())
-            })?;
-
-            let mut collected = Vec::with_capacity(chunks.len());
-            for slot in slot_results {
-                match slot.into_inner().unwrap() {
-                    Some(Ok(pair)) => collected.push(pair),
-                    Some(Err(err)) => return Err(err),
-                    None => {
-                        if cancel_ref.is_some_and(|f| f.load(Ordering::Acquire)) {
-                            return Err(TranscriptionError::Cancelled);
-                        }
-                        return Err(TranscriptionError::Internal(
-                            "Worker exited without producing chunk result".to_string(),
-                        ));
-                    }
-                }
-            }
-            collected
+            run_parallel_workers(
+                chunks.len(),
+                workers,
+                cancel_ref,
+                || {
+                    self.context
+                        .create_state()
+                        .map_err(|e| TranscriptionError::InferenceFailed(e.to_string()))
+                },
+                |state, idx| {
+                    let chunk = &chunks[idx];
+                    let slice = &audio_samples[chunk.start_sample..chunk.end_sample];
+                    let start_ms =
+                        ((chunk.start_sample as u64) * 1000) / WHISPER_SAMPLE_RATE as u64;
+                    let end_ms = ((chunk.end_sample as u64) * 1000) / WHISPER_SAMPLE_RATE as u64;
+                    let local_energy = global_energy
+                        .as_ref()
+                        .and_then(|env| env.slice_ms(start_ms, end_ms));
+                    self.run_chunk(
+                        state,
+                        chunk,
+                        slice,
+                        local_energy.as_ref(),
+                        options,
+                        threads_per_worker,
+                        cancel_ref,
+                        &tracker,
+                    )
+                    .map(|segs| (start_ms, segs))
+                },
+            )?
         };
 
         let segments = merge_chunk_segments(chunk_outputs);

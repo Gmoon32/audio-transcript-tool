@@ -299,7 +299,8 @@ fn test_document_manager_with_shared_database() {
 fn test_cross_platform_path_traversal_sanitization() {
     assert_eq!(sanitize_filename(".."), "document");
     assert_eq!(sanitize_filename("."), "document");
-    assert_eq!(sanitize_filename("..."), "file...");
+    assert_eq!(sanitize_filename("..."), "document");
+    assert_eq!(sanitize_filename("...hidden.txt"), "file...hidden.txt");
     assert_eq!(
         sanitize_filename("dir1/dir2\\..\\..\\secret.pdf"),
         "secret.pdf"
@@ -654,4 +655,125 @@ fn test_pdf_page_count_objstm_and_incremental_revisions() {
     let (_, _, corrupt_fallback_pages) =
         detect_and_validate(corrupt_objstm_pdf, Some("corrupt-objstm.pdf")).expect("validate");
     assert_eq!(corrupt_fallback_pages, Some(2));
+}
+
+#[test]
+fn test_sanitize_filename_preserves_nfd_combining_marks_and_hardens_windows_names() {
+    // 1. Preserve macOS APFS NFD combining diacritics across all 4 combining ranges
+    assert_eq!(
+        sanitize_filename("QUY\u{0301}_BA\u{0300}I_TA\u{0323}\u{0302}P.docx"),
+        "QUY\u{0301}_BA\u{0300}I_TA\u{0323}\u{0302}P.docx"
+    );
+    assert_eq!(
+        sanitize_filename("ext\u{1DC0}_sym\u{20D0}_half\u{FE20}.txt"),
+        "ext\u{1DC0}_sym\u{20D0}_half\u{FE20}.txt"
+    );
+
+    // 2. Strip trailing dots and spaces
+    assert_eq!(sanitize_filename("report.pdf..."), "report.pdf");
+    assert_eq!(sanitize_filename("notes.txt   "), "notes.txt");
+    assert_eq!(sanitize_filename("draft. . "), "draft");
+
+    // 3. Prefix Windows reserved device names with '_'
+    assert_eq!(sanitize_filename("CON"), "_CON");
+    assert_eq!(sanitize_filename("con.txt"), "_con.txt");
+    assert_eq!(sanitize_filename("PRN.pdf"), "_PRN.pdf");
+    assert_eq!(sanitize_filename("AUX"), "_AUX");
+    assert_eq!(sanitize_filename("NUL. "), "_NUL");
+    assert_eq!(sanitize_filename("com1.docx"), "_com1.docx");
+    assert_eq!(sanitize_filename("COM9"), "_COM9");
+    assert_eq!(sanitize_filename("lpt1.md"), "_lpt1.md");
+    assert_eq!(sanitize_filename("LPT9.tar.gz"), "_LPT9.tar.gz");
+    assert_eq!(sanitize_filename("console.txt"), "console.txt");
+}
+
+#[test]
+fn test_rejects_macho_magic_bytes_and_macos_extensions() {
+    let dir = tempdir().expect("tempdir");
+    let manager = DocumentManager::new(dir.path());
+
+    // macOS dangerous extensions
+    for ext in ["app", "pkg", "dylib", "command", "APP", "Dylib"] {
+        let filename = format!("payload.{}", ext);
+        let err = manager
+            .import_document_bytes(&filename, b"arbitrary content", None)
+            .expect_err(&format!("extension .{} must be rejected", ext));
+        assert!(
+            err.to_string().contains("prohibited extension"),
+            "expected prohibited extension error for {}, got: {}",
+            filename,
+            err
+        );
+    }
+
+    // Mach-O 32/64/Fat magic bytes disguised as .pdf or .txt
+    let macho_headers: [&[u8]; 6] = [
+        &[0xFE, 0xED, 0xFA, 0xCE, 0x00, 0x00, 0x00, 0x0C],
+        &[0xCE, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01],
+        &[0xFE, 0xED, 0xFA, 0xCF, 0x00, 0x00, 0x00, 0x0C],
+        &[0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01],
+        &[0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x02],
+        &[0xBE, 0xBA, 0xFE, 0xCA, 0x02, 0x00, 0x00, 0x00],
+    ];
+    for (idx, magic) in macho_headers.iter().enumerate() {
+        let err = manager
+            .import_document_bytes(&format!("spoofed_{}.pdf", idx), magic, None)
+            .expect_err("Mach-O binary spoofed as .pdf must be rejected");
+        assert!(
+            err.to_string().contains("Mach-O"),
+            "expected Mach-O rejection message, got: {}",
+            err
+        );
+    }
+}
+
+#[test]
+fn test_get_document_path_and_delete_document_fail_closed_when_canonicalize_fails() {
+    let dir = tempdir().expect("tempdir");
+    let storage_dir = dir.path().join("nested").join("storage");
+    let manager = DocumentManager::new(&storage_dir);
+
+    let meta = manager
+        .import_document_bytes("safe.txt", b"hello world", None)
+        .expect("import");
+
+    // 1. Tamper stored_filename to point to an existing file outside sandbox
+    let outside_file = dir.path().join("outside.txt");
+    std::fs::write(&outside_file, b"must not be deleted").expect("write outside");
+
+    let mut tampered = meta.clone();
+    tampered.stored_filename = "../../outside.txt".to_string();
+    manager
+        .database()
+        .save_document_metadata(&tampered)
+        .expect("save tampered metadata");
+
+    assert!(
+        manager.get_document_path(meta.id).is_err(),
+        "get_document_path must fail closed for sandbox escape"
+    );
+    assert!(
+        manager.delete_document(meta.id).is_err(),
+        "delete_document must fail closed for sandbox escape"
+    );
+    assert!(
+        outside_file.exists(),
+        "delete_document must NEVER delete a file outside the sandbox"
+    );
+
+    // 2. Restore normal metadata, then remove documents_dir so docs_dir.canonicalize() fails
+    manager
+        .database()
+        .save_document_metadata(&meta)
+        .expect("restore valid metadata");
+    std::fs::remove_dir_all(manager.documents_dir()).expect("remove documents_dir");
+
+    assert!(
+        manager.get_document_path(meta.id).is_err(),
+        "get_document_path must fail closed when canonicalize() fails"
+    );
+    assert!(
+        manager.delete_document(meta.id).is_err(),
+        "delete_document must fail closed when docs_dir.canonicalize() fails"
+    );
 }

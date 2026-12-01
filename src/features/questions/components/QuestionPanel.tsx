@@ -12,6 +12,7 @@ import {
   BLOCKED_DROP_EXTENSIONS,
   DOCUMENT_DROP_EXTENSIONS,
   classifyHtml5DocumentHover,
+  extractExtension,
   getRelatedTargetPosition,
   hasFileTransfer,
   stepDragEnterCounter,
@@ -47,6 +48,112 @@ const LazyAnswerView = React.lazy(() =>
 
 const ALLOWED_EXTENSIONS = DOCUMENT_DROP_EXTENSIONS.map((ext) => `.${ext}`);
 const BLOCKED_EXTENSIONS = BLOCKED_DROP_EXTENSIONS.map((ext) => `.${ext}`);
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  if (typeof err === 'string' && err.trim().length > 0) {
+    return err;
+  }
+  return fallback;
+}
+
+/**
+ * Validates a document filename or path by inspecting only the basename extension,
+ * correctly ignoring dots in parent directories, dotfiles, and trailing dots.
+ */
+export function validateDocumentExtension(filename: string): { valid: boolean; error?: string } {
+  const ext = extractExtension(filename.normalize('NFC'));
+  const dottedExt = ext ? `.${ext}` : '';
+  if (BLOCKED_EXTENSIONS.includes(dottedExt)) {
+    return {
+      valid: false,
+      error: `Blocked file type '${dottedExt}'. Executables, archives, and system images (.exe, .iso, .zip, .dll) are prohibited.`,
+    };
+  }
+  if (!ALLOWED_EXTENSIONS.includes(dottedExt)) {
+    return {
+      valid: false,
+      error: `Unsupported format '${dottedExt || 'unknown'}'. Please import a PDF, DOCX, or TXT document.`,
+    };
+  }
+  return { valid: true };
+}
+
+/**
+ * Maps a multi-dot filename or path to its normalized document format.
+ */
+export function getDocumentFormatFromFilename(filename: string): 'Pdf' | 'Docx' | 'Txt' {
+  const ext = extractExtension(filename.normalize('NFC'));
+  if (ext === 'pdf') return 'Pdf';
+  if (ext === 'docx') return 'Docx';
+  return 'Txt';
+}
+
+/**
+ * Decodes client-read plain text / Markdown bytes supporting UTF-16 LE/BE and UTF-8 BOMs.
+ */
+export function decodeClientTextBytes(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new TextDecoder('utf-8').decode(bytes.subarray(3));
+  }
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+export type NativeDocumentDialogOutcome<T = DocumentMetadata> =
+  | { kind: 'imported'; doc: T }
+  | { kind: 'cancelled' }
+  | { kind: 'fallback' }
+  | { kind: 'error'; error: string };
+
+/**
+ * Runs native OS file dialog selection separately from backend import so backend validation
+ * or I/O errors surface directly instead of falling back to the browser <input type="file">.
+ */
+export async function runNativeDocumentDialogImport<T = DocumentMetadata>(deps: {
+  openDialog: () => Promise<string | string[] | null>;
+  importByPath: (path: string) => Promise<T>;
+}): Promise<NativeDocumentDialogOutcome<T>> {
+  let selected: string | string[] | null = null;
+  try {
+    selected = await deps.openDialog();
+  } catch (err) {
+    console.warn('[QuestionPanel] Native file dialog unavailable, falling back to browser picker:', err);
+    return { kind: 'fallback' };
+  }
+
+  if (!selected) {
+    return { kind: 'cancelled' };
+  }
+
+  const selectedPath = Array.isArray(selected) ? selected[0] : selected;
+  if (typeof selectedPath !== 'string' || selectedPath.length === 0) {
+    return { kind: 'cancelled' };
+  }
+
+  const check = validateDocumentExtension(selectedPath);
+  if (!check.valid) {
+    return { kind: 'error', error: check.error || 'Invalid file type' };
+  }
+
+  try {
+    const imported = await deps.importByPath(selectedPath);
+    return { kind: 'imported', doc: imported };
+  } catch (err) {
+    console.error('[QuestionPanel] Failed to import selected document:', err);
+    return {
+      kind: 'error',
+      error: extractErrorMessage(err, 'Failed to import selected document.'),
+    };
+  }
+}
 
 interface LocalDocContent {
   bytes: Uint8Array;
@@ -387,23 +494,7 @@ export const QuestionPanel = forwardRef<QuestionPanelHandle, QuestionPanelProps>
   }, [loadActiveDocContent]);
 
   // File Extension & Security Validation
-  const validateFileExtension = (filename: string): { valid: boolean; error?: string } => {
-    const dotIndex = filename.lastIndexOf('.');
-    const ext = dotIndex >= 0 ? filename.toLowerCase().slice(dotIndex) : '';
-    if (BLOCKED_EXTENSIONS.includes(ext)) {
-      return {
-        valid: false,
-        error: `Blocked file type '${ext}'. Executables, archives, and system images (.exe, .iso, .zip, .dll) are prohibited.`,
-      };
-    }
-    if (!ALLOWED_EXTENSIONS.includes(ext)) {
-      return {
-        valid: false,
-        error: `Unsupported format '${ext || 'unknown'}'. Please import a PDF, DOCX, or TXT document.`,
-      };
-    }
-    return { valid: true };
-  };
+  const validateFileExtension = validateDocumentExtension;
 
   // Client-side magic-byte safety check for renamed dangerous binaries
   const validateBufferSafety = (
@@ -440,38 +531,45 @@ export const QuestionPanel = forwardRef<QuestionPanelHandle, QuestionPanelProps>
   // 3. Import Document Handler (Native Tauri Dialog with Browser Picker Fallback)
   const handleImportClick = async () => {
     if (isTauriEnvironment()) {
+      let dialogModule: typeof import('@tauri-apps/plugin-dialog') | null = null;
       try {
-        const dialog = await import('@tauri-apps/plugin-dialog').catch(() => null);
-        if (dialog && typeof dialog.open === 'function') {
-          const selected = await dialog.open({
-            multiple: false,
-            filters: [
-              {
-                name: 'IELTS Question Papers (PDF, DOCX, TXT)',
-                extensions: ['pdf', 'docx', 'txt', 'text', 'md'],
-              },
-            ],
-          });
-
-          if (!selected) {
-            return;
-          }
-          if (typeof selected === 'string') {
-            const check = validateFileExtension(selected);
-            if (!check.valid) {
-              setDropError(check.error || 'Invalid file type');
-              return;
-            }
-            const imported = await importDocument(selected, sessionId);
-            setDocuments((prev) => [imported, ...prev.filter((d) => d.id !== imported.id)]);
-            setActiveDocId(imported.id);
-            setDropError(null);
-            onDocumentImportedRef.current?.(imported);
-            return;
-          }
-        }
+        dialogModule = await import('@tauri-apps/plugin-dialog');
       } catch (err) {
-        console.warn('[QuestionPanel] Native file dialog unavailable, falling back to browser picker:', err);
+        console.warn('[QuestionPanel] Native dialog plugin unavailable, falling back to browser picker:', err);
+      }
+
+      if (dialogModule && typeof dialogModule.open === 'function') {
+        const openNativeDialog = dialogModule.open;
+        const outcome = await runNativeDocumentDialogImport({
+          openDialog: () =>
+            openNativeDialog({
+              multiple: false,
+              filters: [
+                {
+                  name: 'IELTS Question Papers (PDF, DOCX, TXT)',
+                  extensions: ['pdf', 'docx', 'txt', 'text', 'md'],
+                },
+              ],
+            }),
+          importByPath: (selectedPath) => importDocument(selectedPath, sessionIdRef.current),
+        });
+
+        if (outcome.kind === 'imported') {
+          const imported = outcome.doc;
+          setDocuments((prev) => [imported, ...prev.filter((d) => d.id !== imported.id)]);
+          setActiveDocId(imported.id);
+          setDropError(null);
+          onDocumentImportedRef.current?.(imported);
+          return;
+        }
+        if (outcome.kind === 'error') {
+          setDropError(outcome.error);
+          return;
+        }
+        if (outcome.kind === 'cancelled') {
+          return;
+        }
+        // Only fall through to browser picker when native dialog itself failed ('fallback')
       }
     }
 
@@ -481,29 +579,28 @@ export const QuestionPanel = forwardRef<QuestionPanelHandle, QuestionPanelProps>
   const importSingleFile = async (
     file: File,
   ): Promise<{ doc?: DocumentMetadata; bytes?: Uint8Array; text?: string; error?: string }> => {
-    const extCheck = validateFileExtension(file.name);
+    const filename = file.name.normalize('NFC');
+    const extCheck = validateFileExtension(filename);
     if (!extCheck.valid) {
       return { error: extCheck.error || 'Invalid file type' };
     }
 
     if (file.size === 0) {
       return {
-        error: `Document '${file.name}' is empty (0 bytes). Please select a valid file.`,
+        error: `Document '${filename}' is empty (0 bytes). Please select a valid file.`,
       };
     }
 
     try {
       const buffer = await file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
-      const safetyCheck = validateBufferSafety(bytes, file.name);
+      const safetyCheck = validateBufferSafety(bytes, filename);
       if (!safetyCheck.valid) {
         return { error: safetyCheck.error || 'Unsupported or unsafe file' };
       }
 
-      const filename = file.name;
-      const ext = filename.toLowerCase().slice(filename.lastIndexOf('.'));
-      const format = ext === '.pdf' ? 'Pdf' : ext === '.docx' ? 'Docx' : 'Txt';
-      const decodedText = format === 'Txt' ? new TextDecoder('utf-8').decode(bytes) : undefined;
+      const format = getDocumentFormatFromFilename(filename);
+      const decodedText = format === 'Txt' ? decodeClientTextBytes(bytes) : undefined;
       const currentSessionId = sessionIdRef.current;
 
       const newDoc: DocumentMetadata = isTauriEnvironment()
@@ -526,11 +623,12 @@ export const QuestionPanel = forwardRef<QuestionPanelHandle, QuestionPanelProps>
       return { doc: newDoc, bytes, text: decodedText };
     } catch (err) {
       console.error('[QuestionPanel] Failed to read or persist uploaded file:', err);
-      const message =
-        err instanceof Error && err.message
-          ? err.message
-          : 'Failed to read file content. The file may be corrupted or unreadable.';
-      return { error: message };
+      return {
+        error: extractErrorMessage(
+          err,
+          'Failed to read file content. The file may be corrupted or unreadable.',
+        ),
+      };
     }
   };
 
@@ -594,11 +692,7 @@ export const QuestionPanel = forwardRef<QuestionPanelHandle, QuestionPanelProps>
         importedDocs.push(imported);
       } catch (err) {
         console.error('[QuestionPanel] Failed to import dropped document path:', err);
-        const msg =
-          err instanceof Error && err.message
-            ? err.message
-            : 'Failed to import dropped document.';
-        errors.push(msg);
+        errors.push(extractErrorMessage(err, 'Failed to import dropped document.'));
       }
     }
 

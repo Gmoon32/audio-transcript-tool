@@ -10,7 +10,7 @@ import type {
   DocumentAnnotationInput,
   DocumentFormat,
   DocumentMetadata,
-} from './types';
+} from './types.ts';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -83,7 +83,7 @@ function normalizeDocumentFormat(rawFormat?: string, filename?: string): Documen
   if (candidate === 'docx') return 'Docx';
   if (candidate === 'txt' || candidate === 'text' || candidate === 'md') return 'Txt';
 
-  const lowerName = (filename || '').toLowerCase();
+  const lowerName = (filename || '').normalize('NFC').toLowerCase();
   if (lowerName.endsWith('.pdf')) return 'Pdf';
   if (lowerName.endsWith('.docx')) return 'Docx';
   if (lowerName.endsWith('.txt') || lowerName.endsWith('.text') || lowerName.endsWith('.md')) {
@@ -112,19 +112,21 @@ export function normalizeDocumentMetadata(
   raw: RawDocumentPayload,
   fallbackSessionId?: string | null,
 ): DocumentMetadata {
-  const originalFilename =
+  const originalFilename = (
     raw.originalFilename ??
     raw.original_filename ??
     raw.fileName ??
     raw.file_name ??
-    'Untitled_Document';
+    'Untitled_Document'
+  ).normalize('NFC');
 
-  const storedFilename =
+  const storedFilename = (
     raw.storedFilename ??
     raw.stored_filename ??
     raw.storagePath ??
     raw.storage_path ??
-    originalFilename;
+    originalFilename
+  ).normalize('NFC');
 
   const format = normalizeDocumentFormat(
     raw.format ?? raw.fileType ?? raw.file_type,
@@ -370,8 +372,9 @@ export async function importDocumentBytes(
 
   const bytes = new Uint8Array(await file.arrayBuffer());
   const validSessionId = isValidUuid(sessionId) ? sessionId : null;
+  const normalizedFilename = file.name.normalize('NFC');
   const headers: Record<string, string> = {
-    'x-file-name': encodeURIComponent(file.name),
+    'x-file-name': encodeURIComponent(normalizedFilename),
   };
   if (validSessionId) {
     headers['x-session-id'] = validSessionId;

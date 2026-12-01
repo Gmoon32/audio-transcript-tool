@@ -660,3 +660,92 @@ fn test_list_queries_multi_row_ordering_and_associations() {
     let s2_docs = db.list_documents_for_session(s2).expect("s2 docs");
     assert_eq!(s2_docs.len(), 2, "s2 links d1 via session_documents and d2 via documents.session_id");
 }
+
+#[test]
+fn test_atomic_replace_file_replaces_destination_and_cleans_temp_on_failure() {
+    use crate::storage::atomic_replace_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let temp1 = dir.path().join("first.tmp");
+    let dest = dir.path().join("target.dat");
+    std::fs::write(&temp1, b"first payload").expect("write temp1");
+
+    atomic_replace_file(&temp1, &dest).expect("initial replace should succeed");
+    assert!(!temp1.exists(), "temp1 must be moved away");
+    assert_eq!(std::fs::read(&dest).expect("read dest"), b"first payload");
+
+    let temp2 = dir.path().join("second.tmp");
+    std::fs::write(&temp2, b"second payload").expect("write temp2");
+    atomic_replace_file(&temp2, &dest).expect("overwrite replace should succeed");
+    assert!(!temp2.exists(), "temp2 must be moved away");
+    assert_eq!(std::fs::read(&dest).expect("read dest"), b"second payload");
+
+    // Failure case: destination parent missing -> returns Err and cleans up temp_path
+    let temp_fail = dir.path().join("orphan.tmp");
+    std::fs::write(&temp_fail, b"orphan").expect("write temp_fail");
+    let bad_dest = dir.path().join("nonexistent_subdir").join("dest.dat");
+    assert!(atomic_replace_file(&temp_fail, &bad_dest).is_err());
+    assert!(
+        !temp_fail.exists(),
+        "temp_fail must be cleaned up when atomic_replace_file fails"
+    );
+}
+
+#[test]
+fn test_prepare_for_update_backup_fails_when_wal_checkpoint_is_busy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("studio.db");
+    let backups_dir = dir.path().join("backups");
+
+    let db = Database::open(&db_path).expect("open disk db");
+    let now = Utc::now();
+    db.save_session(&LearningSession {
+        id: Uuid::new_v4(),
+        title: "Initial session".to_string(),
+        audio_file_path: None,
+        audio_hash: None,
+        document_ids: Vec::new(),
+        transcript_id: None,
+        status: SessionStatus::Created,
+        created_at: now,
+        updated_at: now,
+        metadata: serde_json::json!({}),
+    })
+    .expect("save initial session");
+
+    // Hold an older WAL read snapshot on a separate connection while writing new frames
+    let reader = rusqlite::Connection::open(&db_path).expect("open reader connection");
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM learning_sessions;")
+        .expect("begin reader snapshot");
+
+    db.save_session(&LearningSession {
+        id: Uuid::new_v4(),
+        title: "Newer WAL session".to_string(),
+        audio_file_path: None,
+        audio_hash: None,
+        document_ids: Vec::new(),
+        transcript_id: None,
+        status: SessionStatus::Completed,
+        created_at: now,
+        updated_at: now,
+        metadata: serde_json::json!({}),
+    })
+    .expect("write WAL frame while reader snapshot is active");
+
+    let err = db
+        .prepare_for_update_backup(&backups_dir, "0.2.0")
+        .expect_err("prepare_for_update_backup must fail when wal_checkpoint busy != 0");
+    assert!(
+        err.to_string().to_lowercase().contains("busy")
+            || err.to_string().to_lowercase().contains("checkpoint"),
+        "unexpected error message: {}",
+        err
+    );
+
+    drop(reader);
+    let ok_backup = db
+        .prepare_for_update_backup(&backups_dir, "0.2.0")
+        .expect("backup should succeed once WAL reader snapshot closes");
+    assert!(ok_backup.is_file());
+}

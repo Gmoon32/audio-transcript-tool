@@ -358,3 +358,66 @@ fn test_tauri_configs_enforce_fork_safety_and_least_privilege_capabilities() {
         vec!["core:default", "dialog:allow-open", "dialog:allow-save"]
     );
 }
+
+#[test]
+fn test_evaluate_macos_in_app_install_rules_and_directory_writability() {
+    use ielts_speaking_studio_lib::commands::updater::{
+        evaluate_macos_in_app_install_with, is_directory_writable,
+    };
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    // 1. Standard writable /Applications .app on Apple Silicon (aarch64) -> allowed, checks parent dir
+    let probed_parent: RefCell<Option<PathBuf>> = RefCell::new(None);
+    let ok = evaluate_macos_in_app_install_with(
+        Path::new("/Applications/IELTS Speaking Studio.app/Contents/MacOS/ielts-speaking-studio"),
+        "aarch64",
+        |dir| {
+            *probed_parent.borrow_mut() = Some(dir.to_path_buf());
+            true
+        },
+    );
+    assert!(ok, "writable /Applications .app on aarch64 must allow in-app install");
+    assert_eq!(
+        probed_parent.borrow().as_deref(),
+        Some(Path::new("/Applications")),
+        "must probe .app parent directory"
+    );
+
+    // 2. Mounted DMG (/Volumes/) -> blocked
+    assert!(!evaluate_macos_in_app_install_with(
+        Path::new("/Volumes/IELTS Studio/IELTS Speaking Studio.app/Contents/MacOS/app"),
+        "aarch64",
+        |_| true,
+    ));
+
+    // 3. Gatekeeper AppTranslocation -> blocked
+    assert!(!evaluate_macos_in_app_install_with(
+        Path::new("/private/var/folders/xx/T/AppTranslocation/1234/d/App.app/Contents/MacOS/app"),
+        "aarch64",
+        |_| true,
+    ));
+
+    // 4. Non-writable .app parent dir -> blocked
+    assert!(!evaluate_macos_in_app_install_with(
+        Path::new("/Applications/IELTS Speaking Studio.app/Contents/MacOS/app"),
+        "aarch64",
+        |_| false,
+    ));
+
+    // 5. Intel macOS (x86_64) -> blocked
+    assert!(!evaluate_macos_in_app_install_with(
+        Path::new("/Applications/IELTS Speaking Studio.app/Contents/MacOS/app"),
+        "x86_64",
+        |_| true,
+    ));
+
+    // 6. Real is_directory_writable probe returns true for tempdir with no leftovers, false for missing
+    let temp = tempdir().expect("tempdir");
+    assert!(is_directory_writable(temp.path()));
+    assert!(
+        std::fs::read_dir(temp.path()).expect("read_dir").next().is_none(),
+        "writability probe must remove its temp file"
+    );
+    assert!(!is_directory_writable(&temp.path().join("does_not_exist")));
+}
