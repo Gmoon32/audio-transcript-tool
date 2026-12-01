@@ -280,7 +280,7 @@ jobs:
           key: release-${{ matrix.label }}
 
       - name: Cache ONNX Runtime prebuilt static archives (ort-sys)
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/ort.pyke.io
@@ -383,13 +383,13 @@ jobs:
           key: release-android-arm64
 
       - name: Cache ONNX Runtime prebuilt static archives (Android)
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ort.pyke.io
           key: ort-dfbin-android-arm64-${{ hashFiles('Cargo.lock') }}
 
       - name: Cache Gradle dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.gradle/caches
