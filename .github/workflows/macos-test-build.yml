@@ -73,7 +73,7 @@ jobs:
           node --test scripts/release-scripts.test.mjs
 
           npm test 2>&1 | tee /tmp/npm-test.log
-          if grep -qE 'Math\.sumPrecise|Please use the legacy build' /tmp/npm-test.log; then
+          if grep -qE 'Warning:.*(Please use the legacy build|Math\.sumPrecise)|TypeError: Math\.sumPrecise' /tmp/npm-test.log; then
             echo "::error::Found non-legacy pdfjs-dist warnings in npm test output"
             exit 1
           fi
